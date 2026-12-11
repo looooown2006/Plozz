@@ -1,0 +1,1019 @@
+@testable import AetherEngine
+import CoreModels
+import FeaturePlayback
+import AVFoundation
+import os
+import XCTest
+@testable import EnginePlozzigen
+
+final class AetherReleaseIntegrationTests: XCTestCase {
+    func testStreamingBoostRequiresAKnownConsistentNonObjectLayout() {
+        let plain = TrackInfo(id: 1, name: "Stereo", codec: "aac", language: "en", channels: 2,
+                              isDefault: true, sampleRate: 48_000, channelLayout: "stereo")
+        let spatial = TrackInfo(id: 2, name: "Surround", codec: "eac3", language: "en",
+                                channels: 6, isDefault: false, isAtmos: true)
+        let unprobed = TrackInfo(id: 3, name: "Alternate", codec: "eac3", language: "de", channels: 2,
+                                 isDefault: false, sampleRate: 48_000, channelLayout: "stereo")
+        XCTAssertNotNil(AetherEngine.videoMixLayout([plain]))
+        XCTAssertNil(AetherEngine.videoMixLayout([plain, spatial]))
+        XCTAssertNil(AetherEngine.videoMixLayout([plain, unprobed]))
+        XCTAssertNil(AetherEngine.videoMixLayout([]))
+    }
+
+    @MainActor
+    func testVolumeBoostSurvivesNewPlayersAndUnsupportedVideosUntilTurnedOff() async throws {
+        guard #available(tvOS 27, iOS 27, macOS 27, *) else { throw XCTSkip("Decoded HLS output requires OS 27") }
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let url = try XCTUnwrap(Bundle.module.url(
+            forResource: "quiet-aac", withExtension: "mp4", subdirectory: "Fixtures"
+        ))
+        func play(_ id: String, sharedAudio: Bool = false,
+                  _ check: (PlozzigenVideoEngine) async throws -> Void) async throws {
+            let engine = try PlozzigenVideoEngine(playbackPreferences: .init(defaults: defaults, namespace: "one"))
+            defer { engine.stop() }
+            engine.configureLiveOutput(.init(isAudible: false, sharesAudioSession: sharedAudio))
+            await engine.load(request: .init(item: .init(id: id, title: id, kind: .movie), streamURL: url),
+                              startPosition: 0)
+            try await waitForAudio { engine.status == .ready && engine.liveTelemetry?.audioDelivery != nil }
+            engine.pause()
+            try await check(engine)
+        }
+
+        try await play("first") { engine in
+            engine.setVolumeBoost(.half)
+            XCTAssertEqual(engine.volumeBoost, .half)
+            XCTAssertTrue(engine.isPaused)
+            XCTAssertEqual(PlaybackPreferencesStore(defaults: defaults, namespace: "two").loadVolumeBoost(), .off)
+            engine.configureLiveOutput(.init(isAudible: false, sharesAudioSession: true))
+            XCTAssertFalse(engine.capabilities.contains(.volumeBoost))
+            XCTAssertEqual(engine.volumeBoost, .off)
+            XCTAssertEqual(PlaybackPreferencesStore(defaults: defaults, namespace: "one").loadVolumeBoost(), .half)
+        }
+        try await play("shared", sharedAudio: true) { engine in
+            XCTAssertFalse(engine.capabilities.contains(.volumeBoost))
+            engine.setVolumeBoost(.off)
+            XCTAssertEqual(engine.volumeBoost, .off)
+            let preferences = PlaybackPreferencesStore(defaults: defaults, namespace: "one")
+            XCTAssertEqual(preferences.loadVolumeBoost(), .half)
+            // Another player changes the level while this preview is still ineligible.
+            preferences.saveVolumeBoost(.quarter)
+            engine.configureLiveOutput(.init(isAudible: false))
+            try await waitForAudio { engine.volumeBoost == .quarter }
+        }
+        try await play("next") { engine in
+            try await waitForAudio { engine.volumeBoost == .quarter }
+            engine.setVolumeBoost(.off)
+        }
+        try await play("last") { engine in
+            XCTAssertTrue(engine.capabilities.contains(.volumeBoost))
+            XCTAssertEqual(engine.volumeBoost, .off)
+            XCTAssertEqual(PlaybackPreferencesStore(defaults: defaults, namespace: "one").loadVolumeBoost(), .off)
+        }
+    }
+
+    func testSoftwareBoostRestoresUnityForHighRateSurroundAndEvictedPreroll() throws {
+        let output = AudioOutput(supportsVideoGain: true)
+        output.volume = 0
+        defer { output.stop() }
+        let rate = 192_000, channels = 8
+        let layout = try XCTUnwrap(AVAudioChannelLayout(layoutTag: kAudioChannelLayoutTag_MPEG_7_1_C))
+        let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: Double(rate),
+                                   interleaved: true, channelLayout: layout).formatDescription
+        let pcm = [Float](repeating: 0.125, count: channels * rate)
+        func enqueue(_ second: Int) throws {
+            let sample = try XCTUnwrap(pcm.withUnsafeBytes {
+                AudioSampleBuffers.make(bytes: $0, seconds: Double(second), formatDescription: format,
+                                        sampleCount: rate, compressedPacket: false)
+            })
+            XCTAssertTrue(output.enqueue(sampleBuffer: sample))
+        }
+        output.seekClock(to: .zero, rate: 0)
+        output.setPlaybackEnabled(false)
+        XCTAssertTrue(output.setVideoGain(2))
+        for second in 0..<4 { try enqueue(second) }
+        let observed = OSAllocatedUnfairLock(initialState: [(Double, Float)]())
+        output.didEnqueueSampleBufferForTesting = { buffer in
+            guard let block = buffer.dataBuffer else { return }
+            var value: Float = 0
+            guard CMBlockBufferCopyDataBytes(block, atOffset: block.dataLength - 4,
+                                             dataLength: 4, destination: &value) == noErr else { return }
+            observed.withLock { $0.append((buffer.presentationTimeStamp.seconds, value)) }
+        }
+        func checkUnity(from start: Int, through end: Int) {
+            observed.withLock { $0.removeAll() }
+            XCTAssertTrue(output.setVideoGain(1))
+            XCTAssertEqual(output.appliedVideoGain, 1)
+            let replay = observed.withLock { $0 }
+            XCTAssertEqual(replay.map(\.0), (start...end).map(Double.init))
+            XCTAssertTrue(replay.allSatisfy { $0.1 == 0.125 })
+        }
+        // A normal four-second decode lead exceeds the historical 16 MiB byte budget.
+        checkUnity(from: 0, through: 3)
+        XCTAssertTrue(output.setVideoGain(2))
+        // A timestamp discontinuity discards the old history. A new gain cannot be
+        // applied faithfully, but a mandatory shared-output reset must still reach unity.
+        try enqueue(12)
+        XCTAssertFalse(output.setVideoGain(3))
+        XCTAssertEqual(output.appliedVideoGain, 2)
+        checkUnity(from: 12, through: 12)
+        XCTAssertEqual(output.currentTime.seconds, 0)
+    }
+
+    @MainActor
+    func testLiveBoostChangesKeepPresentingVideoOnTheSameItem() async throws {
+        try await checkNativeBoostContinuity(spatial: false)
+    }
+
+    @MainActor
+    func testSpatialTrackRequiresExplicitSurroundBoostAndRestoresNativeOnTheSameItem() async throws {
+        try await checkNativeBoostContinuity(spatial: true)
+    }
+
+    @MainActor
+    func testStreamingRendererBoostsEverySpeakerAndPreservesPresentationTime() async throws {
+        guard #available(tvOS 27, iOS 27, macOS 27, *) else { throw XCTSkip("Decoded HLS output requires OS 27") }
+        for layout in [kAudioChannelLayoutTag_MPEG_5_1_A, kAudioChannelLayoutTag_MPEG_7_1_C] {
+            let speakers = try XCTUnwrap(AVAudioChannelLayout(layoutTag: layout))
+            let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000,
+                                       interleaved: true, channelLayout: speakers).formatDescription
+            let channels = Int(speakers.channelCount), frames = 512
+            let signal = (0..<channels).map { Float($0 + 1) * 0.01 }
+            let pcm = (0..<frames).flatMap { _ in signal }
+            let input = CMReadySampleBuffer(audioDataBuffer: CMReadOnlyDataBlockBuffer(pcm.withUnsafeBytes { Data($0) }),
+                                            formatDescription: format, sampleCount: frames,
+                                            presentationTimeStamp: CMTime(value: 48_000, timescale: 48_000))
+            let gain = VideoVolumeGain()
+            gain.set(2)
+            let result = await StreamingVideoGain.copyBoosted(.init(input), format: format, gain: gain, skip: 24)
+            let output = try XCTUnwrap(result)
+            XCTAssertEqual(output.outputPresentationTimeStamp.seconds, 1.0005, accuracy: 0.000001)
+            XCTAssertEqual(output.sampleCount, frames - 24)
+            let frameBytes = channels * MemoryLayout<Float>.size
+            var copied = [Float](repeating: 0, count: channels)
+            let status = copied.withUnsafeMutableBytes { dest in
+                output.content.withUnsafeBlockBuffer { block in
+                    CMBlockBufferCopyDataBytes(block, atOffset: (output.sampleCount - 1) * frameBytes,
+                                               dataLength: frameBytes, destination: dest.baseAddress!)
+                }
+            }
+            XCTAssertEqual(status, noErr)
+            for channel in 0..<channels {
+                XCTAssertEqual(copied[channel], signal[channel] * 2, accuracy: 0.00001)
+            }
+        }
+    }
+
+    @MainActor
+    private func checkNativeBoostContinuity(spatial: Bool) async throws {
+        guard #available(tvOS 27, iOS 27, macOS 27, *) else { throw XCTSkip("Decoded HLS output requires OS 27") }
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let preferences = PlaybackPreferencesStore(defaults: defaults, namespace: "native")
+        if spatial { preferences.saveVolumeBoost(.half) }
+        let url = try XCTUnwrap(Bundle.module.url(
+            forResource: spatial ? "live-boost-joc" : "live-boost-51", withExtension: "mp4", subdirectory: "Fixtures"
+        ))
+        let engine = try PlozzigenVideoEngine(playbackPreferences: preferences)
+        engine.configureLiveOutput(.init(isAudible: false))
+        defer { engine.stop() }
+        // Live H.264 uses the real native remux even when the simulator's VOD
+        // hardware-decoder probe would select the software host.
+        // The bundled spatial fixture has a synthetic JOC flag and silent 5.1 core.
+        // A local spatial reference can additionally exercise a real object stream.
+        let source = spatial ? ProcessInfo.processInfo.environment["PLOZZ_TEST_JOC_VIDEO"].map {
+            URL(fileURLWithPath: $0)
+        } ?? url : url
+        await engine.loadLive(url: source, httpHeaders: [:])
+        try await waitForAudio { engine.capabilities.contains(.volumeBoost) }
+        let player = try XCTUnwrap(engine.nowPlayingPlayer)
+        let item = try XCTUnwrap(player.currentItem)
+        player.isMuted = true
+        player.volume = 0.375
+        XCTAssertEqual(engine.capabilities.contains(.surroundVolumeBoost), spatial)
+        if spatial {
+            try await waitForAudio { engine.spatialBoostPrompt != nil }
+            let initial = try XCTUnwrap(engine.spatialBoostPrompt)
+            XCTAssertEqual(initial.level, .half)
+            engine.setVolumeBoost(.extra300)
+            XCTAssertEqual(engine.volumeBoost, .off)
+            XCTAssertNil(item.audioMix, "Neither restored gain nor an ordinary boost action can replace spatial audio")
+            engine.resolveSpatialBoost(initial, keepOn: false)
+            XCTAssertNil(engine.spatialBoostPrompt)
+            XCTAssertEqual(preferences.loadVolumeBoost(), .half)
+            XCTAssertEqual(preferences.volumeBoostForSpatialAudio, false)
+            XCTAssertNil(PlaybackPreferencesStore(defaults: defaults, namespace: "other").volumeBoostForSpatialAudio)
+            engine.resolveSpatialBoost(initial, keepOn: true)
+            XCTAssertEqual(preferences.volumeBoostForSpatialAudio, false)
+        }
+        func audioOutputs() -> [AVPlayerItemSampleBufferOutput] {
+            item.outputs.compactMap { $0 as? AVPlayerItemSampleBufferOutput }
+        }
+        XCTAssertTrue(audioOutputs().isEmpty)
+        let output = AVPlayerItemVideoOutput(pixelBufferAttributes: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
+        ])
+        item.add(output)
+        defer { item.remove(output) }
+        engine.play()
+        var previous = -1.0
+        func awaitFrame(line: UInt = #line) async throws {
+            try await waitForAudio(line: line) {
+                let time = output.itemTime(forHostTime: CACurrentMediaTime())
+                guard time.seconds > previous, output.hasNewPixelBuffer(forItemTime: time),
+                      let frame = output.copyPixelBuffer(forItemTime: time, itemTimeForDisplay: nil) else { return false }
+                // The fixture is gray throughout. An advancing clock or a new
+                // all-black pixel buffer alone would not rule out a blackout.
+                guard CVPixelBufferLockBaseAddress(frame, .readOnly) == kCVReturnSuccess else { return false }
+                defer { CVPixelBufferUnlockBaseAddress(frame, .readOnly) }
+                guard let pixels = CVPixelBufferGetBaseAddress(frame) else { return false }
+                let center = CVPixelBufferGetBytesPerRow(frame) * (CVPixelBufferGetHeight(frame) / 2)
+                    + 4 * (CVPixelBufferGetWidth(frame) / 2)
+                XCTAssertGreaterThan(pixels.load(fromByteOffset: center, as: UInt8.self), 32, line: line)
+                previous = time.seconds
+                return true
+            }
+        }
+        try await awaitFrame()
+        for level in [PlayerVolumeBoost.quarter, .double, .extra300, .off] {
+            engine.setVolumeBoost(level, replacingSpatialAudio: spatial)
+            if spatial, level == .quarter {
+                let reconsider = try XCTUnwrap(engine.spatialBoostPrompt)
+                XCTAssertTrue(audioOutputs().isEmpty)
+                XCTAssertEqual(preferences.loadVolumeBoost(), .half)
+                engine.resolveSpatialBoost(reconsider, keepOn: true)
+                XCTAssertNil(engine.spatialBoostPrompt)
+                XCTAssertEqual(preferences.volumeBoostForSpatialAudio, true)
+            }
+            if level == .quarter {
+                XCTAssertEqual(engine.volumeBoost, .off, "Attaching a decoder is not evidence of applied gain")
+            }
+            try await waitForAudio { engine.volumeBoost == level }
+            try await awaitFrame()
+            XCTAssertTrue(player.currentItem === item)
+            XCTAssertTrue(engine.nowPlayingPlayer === player)
+            XCTAssertEqual(audioOutputs().count, level == .off ? 0 : 1)
+            XCTAssertEqual(player.volume, level == .off ? 0.375 : 0)
+            XCTAssertTrue(player.isMuted)
+            if level == .double {
+                engine.pause()
+                XCTAssertEqual(engine.volumeBoost, level)
+                engine.play()
+                let start = previous
+                while previous < start + 1 { try await awaitFrame() }
+                XCTAssertEqual(engine.volumeBoost, level, "Gain must outlive the initial preroll buffer")
+                if spatial {
+                    let range = try XCTUnwrap(item.seekableTimeRanges.first?.timeRangeValue)
+                    let target = CMTimeAdd(range.start, CMTime(seconds: 1, preferredTimescale: 600))
+                    let sought = await player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+                    XCTAssertTrue(sought)
+                    previous = -1
+                    try await awaitFrame()
+                    try await waitForAudio { engine.volumeBoost == level }
+                }
+            }
+        }
+        if spatial {
+            XCTAssertEqual(preferences.volumeBoostForSpatialAudio, false)
+            XCTAssertEqual(preferences.loadVolumeBoost(), .extra300)
+            engine.setVolumeBoost(.double, replacingSpatialAudio: true)
+            let stale = try XCTUnwrap(engine.spatialBoostPrompt)
+            engine.configureLiveOutput(.init(isAudible: false, sharesAudioSession: true))
+            engine.resolveSpatialBoost(stale, keepOn: true)
+            XCTAssertTrue(audioOutputs().isEmpty)
+            engine.configureLiveOutput(.init(isAudible: false))
+            XCTAssertEqual(engine.volumeBoost, .off)
+            XCTAssertNil(engine.spatialBoostPrompt)
+            XCTAssertEqual(preferences.volumeBoostForSpatialAudio, false)
+            engine.stop()
+            for keepOn in [false, true] {
+                let next = try PlozzigenVideoEngine(playbackPreferences: .init(defaults: defaults, namespace: "native"))
+                defer { next.stop() }
+                next.configureLiveOutput(.init(isAudible: false))
+                await next.loadLive(url: source, httpHeaders: [:])
+                try await waitForAudio { next.capabilities.contains(.surroundVolumeBoost) }
+                XCTAssertNil(next.spatialBoostPrompt)
+                if keepOn {
+                    next.play()
+                    try await waitForAudio { next.volumeBoost == .half }
+                } else {
+                    XCTAssertEqual(next.volumeBoost, .off)
+                    next.setVolumeBoost(.half, replacingSpatialAudio: true)
+                    next.resolveSpatialBoost(try XCTUnwrap(next.spatialBoostPrompt), keepOn: true)
+                }
+            }
+        }
+    }
+
+    @MainActor
+    func testSoftwareBoostKeepsTheClockAndDecoderAcrossRapidChanges() async throws {
+        let url = try XCTUnwrap(Bundle.module.url(
+            forResource: "quiet-aac", withExtension: "mp4", subdirectory: "Fixtures"
+        ))
+        let engine = try AetherEngine()
+        engine.volume = 0
+        defer { engine.stop() }
+        try await engine.load(url: url, options: LoadOptions(autoplay: true, preferredDecodePath: .software))
+        try await waitForAudio { engine.supportsVideoVolumeGain && engine.clock.currentTime > 0 }
+        let generation = engine.loadGeneration
+        let host = try XCTUnwrap(engine.softwareHost)
+        let start = engine.clock.currentTime
+        for gain: Float in [1.25, 4, 2, 1] {
+            XCTAssertTrue(engine.setVideoVolumeGain(gain))
+        }
+        try await waitForAudio { engine.clock.currentTime > start + 0.5 }
+        XCTAssertEqual(engine.loadGeneration, generation)
+        XCTAssertTrue(engine.softwareHost === host)
+        XCTAssertEqual(engine.audioDelivery, .decoded)
+    }
+
+    func testSoftwareBoostChangesAlreadyQueuedAudioIncludingThePausedTail() throws {
+        let output = AudioOutput(supportsVideoGain: true)
+        output.volume = 0
+        defer { output.stop() }
+        let rate = 48_000
+        let format = try XCTUnwrap(AVAudioFormat(commonFormat: .pcmFormatFloat32,
+            sampleRate: Double(rate), channels: 2, interleaved: true)).formatDescription
+        let pcm = [Float](repeating: 0.125, count: rate * 2)
+        output.seekClock(to: CMTime(value: 3, timescale: 2), rate: 0)
+        output.setPlaybackEnabled(false)
+        for second in 0..<5 {
+            let sample = try XCTUnwrap(pcm.withUnsafeBytes {
+                AudioSampleBuffers.make(bytes: $0, seconds: Double(second), formatDescription: format,
+                                        sampleCount: rate, compressedPacket: false)
+            })
+            XCTAssertTrue(output.enqueue(sampleBuffer: sample))
+        }
+        let epoch = output.epoch, revision = output.clockCommandRevision
+        let observed = OSAllocatedUnfairLock(initialState: [(Double, Float)]())
+        output.didEnqueueSampleBufferForTesting = { buffer in
+            guard let block = CMSampleBufferGetDataBuffer(buffer) else { return }
+            var value: Float = 0
+            guard CMBlockBufferCopyDataBytes(block, atOffset: CMBlockBufferGetDataLength(block) - 4,
+                                             dataLength: 4, destination: &value) == noErr else { return }
+            observed.withLock { $0.append((buffer.presentationTimeStamp.seconds, value)) }
+        }
+        // No decoder feeds another sample. Both changes must reach the already queued tail.
+        for amplitude: Float in [2, 1] {
+            XCTAssertTrue(output.setVideoGain(amplitude))
+            let replay = observed.withLock { rows in defer { rows.removeAll() }; return rows }
+            XCTAssertEqual(replay.map(\.0), [1.5, 2, 3, 4])
+            for (_, sample) in replay { XCTAssertEqual(sample, 0.125 * amplitude, accuracy: 0.00001) }
+            XCTAssertEqual(output.epoch, epoch)
+            XCTAssertEqual(output.clockCommandRevision, revision)
+            XCTAssertEqual(output.currentTime.seconds, 1.5, accuracy: 0.0001)
+            XCTAssertEqual(output.rate, 0)
+        }
+    }
+
+    @MainActor
+    private func waitForAudio(file: StaticString = #filePath, line: UInt = #line, _ condition: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(20)
+        while !condition() {
+            guard ContinuousClock.now < deadline else {
+                XCTFail("Timed out waiting for playback.", file: file, line: line)
+                throw CancellationError()
+            }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+    }
+
+    func testMP4SubtitleNamesDoNotCollideWithGeneratedNativeRenditionSuffixes() throws {
+        let demuxer = Demuxer()
+        defer { demuxer.close() }
+        try demuxer.open(url: XCTUnwrap(Bundle.module.url(
+            forResource: "track-name-collisions", withExtension: "mp4", subdirectory: "Fixtures"
+        )))
+        let tracks = demuxer.subtitleTrackInfos()
+        XCTAssertEqual(tracks.map(\.sourceTitle), ["English", "English", "English 2"])
+        let entries = tracks.map { track in
+            AetherEngine.NativeSubtitleTrackEntry(
+                sourceStreamIndex: track.id, language: track.language, isForced: track.isForced,
+                title: track.sourceTitle, isHearingImpaired: track.isHearingImpaired
+            )
+        }
+        let infos = AetherEngine.nativeSubtitleRenditionInfos(for: entries)
+        XCTAssertEqual(infos.count, 3)
+        XCTAssertEqual(Set(infos.map(\.name)).count, 3)
+        XCTAssertEqual(infos.map(\.language), tracks.map(\.language))
+        XCTAssertEqual(infos.map(\.isForced), tracks.map(\.isForced))
+        XCTAssertEqual(infos.map(\.isHearingImpaired), tracks.map(\.isHearingImpaired))
+        let last = try XCTUnwrap(tracks.last)
+        XCTAssertEqual(infos.last?.name, AetherEngine.nativeSubtitleRenditionBaseName(
+            language: last.language, title: last.sourceTitle
+        ))
+
+        let untagged = ["English", "English", "English 2", "English 3", "English"].map {
+            AetherEngine.NativeSubtitleTrackEntry(sourceStreamIndex: 0, language: nil, title: $0)
+        }
+        XCTAssertEqual(
+            AetherEngine.nativeSubtitleRenditionInfos(for: untagged).map(\.name),
+            ["English", "English 4", "English 2", "English 3", "English 5"]
+        )
+    }
+
+    func testMP4AuthoredHandlerNamesReachTheEngine() throws {
+        for name in ["track-names", "track-metadata-name"] {
+            let demuxer = Demuxer()
+            defer { demuxer.close() }
+            try demuxer.open(url: XCTUnwrap(Bundle.module.url(
+                forResource: name, withExtension: "mp4", subdirectory: "Fixtures"
+            )))
+            XCTAssertEqual(demuxer.audioTrackInfos().map(\.name), ["Audio Description"])
+            XCTAssertEqual(demuxer.subtitleTrackInfos().map(\.name), ["Signs & Songs"])
+            let tracks = PlozzigenVideoEngine.selectableAudioTracks(from: demuxer.audioTrackInfos(), route: .loopback)
+            XCTAssertEqual(tracks.first?.sourceTitle, "Audio Description")
+            XCTAssertFalse(try XCTUnwrap(tracks.first).isVisualImpaired, "A title must not invent a disposition.")
+        }
+    }
+
+    func testMP4MuxerDefaultsStayGeneratedAndMatroskaRetainsAuthoredNamesAndFlags() throws {
+        let demuxer = Demuxer()
+        defer { demuxer.close() }
+        try demuxer.open(url: XCTUnwrap(Bundle.module.url(
+            forResource: "track-defaults", withExtension: "mp4", subdirectory: "Fixtures"
+        )))
+        XCTAssertEqual(demuxer.audioTrackInfos().map(\.name), ["ENG (aac)"])
+        XCTAssertEqual(demuxer.subtitleTrackInfos().map(\.name), ["ENG (mov_text)"])
+        let matroska = Demuxer()
+        defer { matroska.close() }
+        try matroska.open(url: XCTUnwrap(Bundle.module.url(
+            forResource: "track-names", withExtension: "mkv", subdirectory: "Fixtures"
+        )))
+        let audio = try XCTUnwrap(PlozzigenVideoEngine.selectableAudioTracks(
+            from: matroska.audioTrackInfos(), route: .loopback
+        ).first)
+        let subtitle = try XCTUnwrap(PlozzigenVideoEngine.selectableSubtitleTracks(
+            from: matroska.subtitleTrackInfos(), route: .loopback
+        ).first)
+        XCTAssertEqual(audio.sourceTitle, "Narration [Fixture]")
+        XCTAssertTrue(audio.isVisualImpaired)
+        XCTAssertFalse(audio.isCommentary)
+        XCTAssertEqual(subtitle.sourceTitle, "Signs & Songs [Fixture]")
+        XCTAssertTrue(subtitle.isForced)
+        XCTAssertTrue(subtitle.isHearingImpaired)
+    }
+
+    func testEngineTrackTitleMetadataPrecedence() {
+        XCTAssertEqual(Demuxer.resolvedTrackTitle(title: "Full", name: "Signs", handlerName: "Other"), "Full")
+        XCTAssertEqual(Demuxer.resolvedTrackTitle(title: " \n", name: "Signs & Songs", handlerName: "Other"), "Signs & Songs")
+        XCTAssertEqual(Demuxer.resolvedTrackTitle(title: "SoundHandler", name: nil, handlerName: nil), "SoundHandler")
+        for value in [nil, "", " \n", "SoundHandler", "SubtitleHandler", "VideoHandler",
+                      "TextHandler", "Core Media Audio", "GPAC ISO Subtitle Handler"] {
+            XCTAssertNil(Demuxer.resolvedTrackTitle(title: nil, name: nil, handlerName: value))
+        }
+    }
+
+    func testContainerTrackNamesReachLabelsWithoutProviderMetadata() throws {
+        let subtitleName = "Signs & Songs [MangaUK (Lyrics by Kiyoshi)]"
+        let subtitle = try XCTUnwrap(PlozzigenVideoEngine.selectableSubtitleTracks(from: [
+            TrackInfo(id: 3, name: subtitleName, codec: "ass", language: "en", isDefault: true)
+        ], route: .loopback).first)
+        XCTAssertEqual(
+            TrackLabeling.subtitleLabel(
+                displayTitle: subtitle.displayTitle, sourceTitle: subtitle.sourceTitle,
+                language: subtitle.language, codec: subtitle.codec,
+                isForced: subtitle.isForced, isImageBased: subtitle.isImageBasedSubtitle,
+                trackID: subtitle.id, locale: Locale(identifier: "en")
+            ),
+            TrackLabel(base: .content("English"), qualifiers: [.title(subtitleName)])
+        )
+        let audioName = "Commentary by Director Ridley Scott"
+        let audio = try XCTUnwrap(PlozzigenVideoEngine.selectableAudioTracks(from: [
+            TrackInfo(id: 2, name: audioName, codec: "ac3", language: "en", channels: 2, isDefault: false)
+        ], route: .loopback).first)
+        XCTAssertEqual(
+            TrackLabeling.audioLabel(
+                displayTitle: audio.displayTitle, sourceTitle: audio.sourceTitle, language: audio.language,
+                codec: audio.codec, channels: audio.channels, trackID: audio.id, locale: Locale(identifier: "en")
+            ),
+            TrackLabel(base: .content("English"), qualifiers: [.title(audioName), .format("Dolby Digital Stereo")])
+        )
+        let provider = MediaTrack(id: 3, kind: .subtitle, displayTitle: "English", sourceTitle: "Full subs", language: "en")
+        XCTAssertEqual(subtitle.enriched(withProvider: provider).sourceTitle, subtitleName)
+        let native = try XCTUnwrap(PlozzigenVideoEngine.selectableSubtitleTracks(from: [
+            TrackInfo(id: 3, name: "English", codec: "ass", language: "en", isDefault: true)
+        ], route: .remoteBypass).first)
+        XCTAssertNil(native.sourceTitle, "AVFoundation display names are not original container names.")
+        XCTAssertEqual(native.enriched(withProvider: provider).sourceTitle, "Full subs")
+    }
+
+    func testGeneratedEngineNamesDoNotBecomeContainerTitlesOrChangeBitmapRouting() throws {
+        for name in ["ENG (aac)", "Track 3 (aac)"] {
+            let track = try XCTUnwrap(PlozzigenVideoEngine.selectableAudioTracks(from: [
+                TrackInfo(id: 3, name: name, codec: "aac", language: "eng", channels: 2, isDefault: false)
+            ], route: .loopback).first)
+            XCTAssertNil(track.sourceTitle)
+            XCTAssertEqual(track.id, 3)
+            XCTAssertEqual(
+                TrackLabeling.audioLabel(
+                    displayTitle: track.displayTitle, sourceTitle: track.sourceTitle, language: track.language,
+                    codec: track.codec, channels: track.channels, trackID: track.id, locale: Locale(identifier: "en")
+                ),
+                TrackLabel(base: .content("English"), qualifiers: [.format("AAC Stereo")])
+            )
+        }
+        let track = try XCTUnwrap(PlozzigenVideoEngine.selectableSubtitleTracks(from: [
+            TrackInfo(id: 5, name: "ENG (pgssub)", codec: "pgssub", language: "eng",
+                      isDefault: true, isForced: true, isHearingImpaired: true)
+        ], route: .loopback).first)
+        XCTAssertNil(track.sourceTitle)
+        XCTAssertTrue(track.isDefault)
+        XCTAssertTrue(track.isForced)
+        XCTAssertTrue(track.isHearingImpaired)
+        XCTAssertFalse(track.isImageBasedSubtitle)
+        XCTAssertTrue(track.isBitmapSubtitle)
+    }
+
+    func testAudioSyncOnlyAdvertisesRoutesThatCanApplyTheOffset() {
+        for route in [VideoRoute.software, .loopback, .remoteBypass, .audio, .none] {
+            XCTAssertEqual(
+                PlozzigenVideoEngine.supportsAudioDelay(route: route, hasAudio: true, canReanchor: true, canReload: true),
+                route == .software || route == .loopback
+            )
+            XCTAssertFalse(PlozzigenVideoEngine.supportsAudioDelay(
+                route: route, hasAudio: false, canReanchor: true, canReload: true
+            ))
+            XCTAssertFalse(PlozzigenVideoEngine.supportsAudioDelay(
+                route: route, hasAudio: true, canReanchor: false, canReload: true
+            ))
+        }
+        XCTAssertFalse(PlozzigenVideoEngine.supportsAudioDelay(
+            route: .loopback, hasAudio: true, canReanchor: true, canReload: false
+        ))
+        XCTAssertTrue(PlozzigenVideoEngine.supportsAudioDelay(
+            route: .software, hasAudio: true, canReanchor: true, canReload: false
+        ))
+    }
+
+    func testInPlayerUpscalingExcludesPreviewDiscMenusAndSeparateAudio() {
+        var request = PlaybackRequest(
+            item: MediaItem(id: "fixture", title: "Fixture", kind: .movie),
+            streamURL: URL(string: "https://fixture.invalid/movie.mkv")!
+        )
+        XCTAssertTrue(PlozzigenVideoEngine.supportsVideoUpscalingChanges(for: request))
+        request.suppressOrdinaryWatchReporting = true
+        XCTAssertFalse(PlozzigenVideoEngine.supportsVideoUpscalingChanges(for: request))
+        request.suppressOrdinaryWatchReporting = false
+        request.discPlayback = .openMenu
+        XCTAssertFalse(PlozzigenVideoEngine.supportsVideoUpscalingChanges(for: request))
+        request.discPlayback = .playVideo
+        request.externalAudioURL = URL(string: "https://fixture.invalid/audio.m4a")!
+        XCTAssertFalse(PlozzigenVideoEngine.supportsVideoUpscalingChanges(for: request))
+    }
+
+    func testUpscalingSelectionReachesOnDemandAndLiveOptionsWithoutChangingOtherPolicies() {
+        for mode in VideoUpscaling.allCases {
+            let options = [
+                PlozzigenVideoEngine.onDemandLoadOptions(videoUpscaling: PlaybackVideoUpscaling(mode)),
+                PlozzigenVideoEngine.liveLoadOptions(
+                    httpHeaders: [:], url: URL(string: "https://media.example/live.ts")!,
+                    videoUpscaling: mode
+                ),
+                PlozzigenVideoEngine.liveLoadOptions(
+                    httpHeaders: [:], url: URL(string: "https://media.example/live.m3u8")!,
+                    videoUpscaling: mode
+                )
+            ]
+            for value in options {
+                XCTAssertEqual(value.upscalesLowResolutionVideo, mode != .off)
+                XCTAssertEqual(value.upscalesFullHDVideo, mode == .standard || mode == .animation)
+                XCTAssertEqual(value.limitsUpscalingTo720p, mode == .automatic)
+                XCTAssertEqual(value.upscaleScaler, mode == .animation ? .lineArt : .automatic)
+                XCTAssertEqual(value.objectAudioRendering, .off)
+                XCTAssertEqual(value.dolbyVisionHandling, .profile7MELOnly)
+            }
+        }
+    }
+
+    @MainActor
+    func testRequestChoiceOverridesLiveContextAndStandalonePreviewsRemainOff() throws {
+        var liveChoice = VideoUpscaling.automatic
+        let liveEngine = try PlozzigenVideoEngine(videoUpscalingPreference: { liveChoice })
+        let previewEngine = try PlozzigenVideoEngine()
+        defer {
+            liveEngine.stop()
+            previewEngine.stop()
+        }
+        for provider in [ProviderKind.jellyfin, .plex, .emby, .mediaShare, .silo] {
+            for url in [
+                URL(string: "https://media.example/movie.mkv")!,
+                URL(fileURLWithPath: "/fixture/movie.mkv")
+            ] {
+                var request = PlaybackRequest(
+                    item: MediaItem(
+                        id: "upscale", title: "Upscaling fixture", kind: .movie, genres: ["Animation"]
+                    ), streamURL: url
+                )
+                request.sourceProvider = provider
+                request.suppressOrdinaryWatchReporting = true
+                XCTAssertFalse(previewEngine.onDemandLoadOptions(for: request).upscalesLowResolutionVideo)
+                for mode in VideoUpscaling.allCases {
+                    liveChoice = mode
+                    let options = liveEngine.onDemandLoadOptions(for: request)
+                    XCTAssertEqual(options.upscalesLowResolutionVideo, mode != .off)
+                    XCTAssertEqual(options.limitsUpscalingTo720p, mode == .automatic)
+                    XCTAssertEqual(
+                        options.upscaleScaler,
+                        mode == .animation || mode == .automatic ? .lineArt : .automatic
+                    )
+                }
+                request.videoUpscaling = .off
+                XCTAssertFalse(liveEngine.onDemandLoadOptions(for: request).upscalesLowResolutionVideo)
+                request.videoUpscaling = .automatic(isAnimation: true)
+                XCTAssertTrue(previewEngine.onDemandLoadOptions(for: request).upscalesLowResolutionVideo)
+                request.videoUpscaling = .animation
+                XCTAssertEqual(previewEngine.onDemandLoadOptions(for: request).upscaleScaler, .lineArt)
+                request.discPlayback = .openMenu
+                XCTAssertFalse(liveEngine.onDemandLoadOptions(for: request).upscalesLowResolutionVideo)
+                request.discPlayback = .playVideo
+                request.externalAudioURL = URL(string: "https://media.example/audio.m4a")!
+                XCTAssertFalse(liveEngine.onDemandLoadOptions(for: request).upscalesLowResolutionVideo)
+            }
+        }
+    }
+
+    func testUpscalingModesRetainDecodedResolutionAndHDRLimits() {
+        let cases: [(PlaybackVideoUpscaling, Int, Int, Bool, Bool, UpscaleScaler?)] = [
+            (.off, 1280, 720, true, false, nil),
+            (.off, 1920, 1080, true, false, nil),
+            (.standard, 1280, 720, true, false, .automatic),
+            (.standard, 1920, 800, true, false, .lanczos),
+            (.standard, 1920, 1080, true, false, .lanczos),
+            (.automatic(isAnimation: false), 720, 480, true, false, .automatic),
+            (.automatic(isAnimation: false), 1280, 720, true, false, .automatic),
+            (.automatic(isAnimation: true), 1280, 720, true, true, .lineArt),
+            (.automatic(isAnimation: false), 1282, 720, true, false, nil),
+            (.automatic(isAnimation: true), 1280, 722, true, false, nil),
+            (.automatic(isAnimation: false), 1916, 800, true, false, nil),
+            (.automatic(isAnimation: true), 1920, 800, true, false, nil),
+            (.automatic(isAnimation: false), 1920, 1080, true, true, nil),
+            (.automatic(isAnimation: true), 1920, 1080, true, true, nil),
+            (.animation, 1920, 1080, true, false, .lineArt),
+            (.animation, 1920, 1080, true, true, .lineArt),
+            (.standard, 1280, 720, true, true, nil),
+            (.animation, 3840, 2160, true, false, nil),
+            (.standard, 3840, 2160, true, false, nil),
+            (.animation, 1280, 720, false, true, nil),
+            (.standard, 1280, 720, false, false, nil),
+            (.automatic(isAnimation: true), 1280, 720, false, true, nil)
+        ]
+        for (mode, width, height, sdr, tenBit, expected) in cases {
+            let options = PlozzigenVideoEngine.onDemandLoadOptions(videoUpscaling: mode)
+            let decision = UpscaleRouteDecision.decide(
+                preference: options.upscalesLowResolutionVideo,
+                osSupportsStage: true, metalFXSupported: true,
+                source: SourceGeometry(width: width, height: height, sarNum: 1, sarDen: 1),
+                isSDR: sdr, isDolbyVision: false, isEightBit420: !tenBit,
+                display: CGSize(width: 3840, height: 2160),
+                wirelessAirPlayRoute: false, demuxedAudioLive: false,
+                mlScaleFactors: { _, _ in [2] },
+                scaler: options.upscaleScaler, isTenBit420: tenBit, fullHD: options.upscalesFullHDVideo,
+                limitsTo720p: options.limitsUpscalingTo720p
+            )
+            XCTAssertEqual(decision.plan?.scaler, expected, "\(mode) \(width)x\(height), SDR: \(sdr), 10-bit: \(tenBit)")
+        }
+        for mode in [PlaybackVideoUpscaling.standard, .animation] {
+            let options = PlozzigenVideoEngine.onDemandLoadOptions(videoUpscaling: mode)
+            XCTAssertEqual(
+                UpscaleRouteDecision.decide(
+                    preference: options.upscalesLowResolutionVideo,
+                    osSupportsStage: true, metalFXSupported: true,
+                    source: SourceGeometry(width: 1280, height: 720, sarNum: 1, sarDen: 1),
+                    isSDR: true, isDolbyVision: false, isEightBit420: true,
+                    display: CGSize(width: 1280, height: 720),
+                    wirelessAirPlayRoute: false, demuxedAudioLive: false,
+                    mlScaleFactors: { _, _ in [2] }, scaler: options.upscaleScaler, fullHD: options.upscalesFullHDVideo
+                ),
+                .notTaken(.displayNotLarger)
+            )
+        }
+    }
+
+    func testFELConversionRequiresHostOptInAndPreservesMELWhenOff() {
+        XCTAssertTrue(AetherEngine.OptionalComponent.dolbyVisionFelCurves.isBuiltIn)
+        let enabled = PlozzigenVideoEngine.onDemandLoadOptions(dolbyVisionFELConversion: true)
+        XCTAssertEqual(enabled.dolbyVisionHandling, .profile7KnownLayers)
+        XCTAssertTrue(enabled.foldsDolbyVisionFEL)
+        XCTAssertFalse(enabled.preferDualLayerDolbyVision)
+        let disabled = PlozzigenVideoEngine.onDemandLoadOptions(dolbyVisionFELConversion: false)
+        XCTAssertEqual(disabled.dolbyVisionHandling, .profile7MELOnly)
+        XCTAssertFalse(disabled.foldsDolbyVisionFEL)
+    }
+
+    @MainActor
+    func testFELConversionExcludesPreviewSeparateAudioAndDiscMenus() throws {
+        let engine = try PlozzigenVideoEngine()
+        defer { engine.stop() }
+        var request = PlaybackRequest(
+            item: MediaItem(id: "fel", title: "FEL fixture", kind: .movie),
+            streamURL: URL(string: "https://media.example/movie.mkv")!
+        )
+        request.dolbyVisionFELConversion = true
+        XCTAssertTrue(engine.onDemandLoadOptions(for: request).foldsDolbyVisionFEL)
+        request.externalAudioURL = URL(string: "https://media.example/audio.m4a")!
+        XCTAssertFalse(PlozzigenVideoEngine.supportsFELConversion(for: request))
+        XCTAssertFalse(engine.onDemandLoadOptions(for: request).foldsDolbyVisionFEL)
+        request.externalAudioURL = nil
+        request.suppressOrdinaryWatchReporting = true
+        XCTAssertFalse(engine.onDemandLoadOptions(for: request).foldsDolbyVisionFEL)
+        request.suppressOrdinaryWatchReporting = false
+        request.discPlayback = .openMenu
+        XCTAssertFalse(engine.onDemandLoadOptions(for: request).foldsDolbyVisionFEL)
+    }
+
+    @MainActor
+    func testLinkedEngineSelectivePolicyRejectsUnknownAndHonorsFoldSwitch() throws {
+        let engine = try AetherEngine()
+        defer { engine.stop() }
+        for type in ["MEL", "FEL", "unknown"] {
+            engine.sourceDolbyVisionEnhancementLayerType = type
+            XCTAssertEqual(engine.resolvedDolbyVisionHandling(.profile7KnownLayers, foldsFEL: true),
+                           type == "unknown" ? .profile7BaseLayer : .automatic)
+            XCTAssertEqual(engine.resolvedDolbyVisionHandling(.profile7KnownLayers, foldsFEL: false),
+                           type == "MEL" ? .automatic : .profile7BaseLayer)
+        }
+        engine.sourceDolbyVisionEnhancementLayerType = nil
+        XCTAssertEqual(engine.resolvedDolbyVisionHandling(.profile7KnownLayers), .profile7BaseLayer)
+    }
+    func testNativeAudioMenuTrackKeepsObservedCodecChannelsAndSelectionIdentity() {
+        let id = PlozzigenVideoEngine.bypassAudioIDBase + 2
+        let track = PlozzigenVideoEngine.bypassAudioTrack(
+            id: id, title: "English", language: "en", isDefault: true, codec: "opus", channels: 6
+        )
+        XCTAssertEqual(track.id, id)
+        XCTAssertEqual(track.codec, "opus")
+        XCTAssertEqual(track.channels, 6)
+        XCTAssertTrue(track.isDefault)
+        XCTAssertEqual(
+            TrackLabeling.audioLabel(displayTitle: track.displayTitle, language: track.language, codec: track.codec,
+                                    channels: track.channels, trackID: track.id, locale: Locale(identifier: "en")),
+            TrackLabel(base: .content("English"), qualifiers: [.format("Opus 5.1")])
+        )
+    }
+
+    func testResolvedEngineAndSourceCreditIdentifyPinnedReleaseIntegration() throws {
+        XCTAssertEqual(AetherEngine.version, "7.78.0")
+        XCTAssertTrue(PlozzigenVideoEngine.onDemandLoadOptions().readsContainerAttachmentsAtOpen)
+        XCTAssertTrue(PlozzigenVideoEngine.liveLoadOptions(httpHeaders: [:]).readsContainerAttachmentsAtOpen)
+        let credit = try XCTUnwrap(PlozzAttributions.entries.first { $0.title == "AetherEngine" })
+        // The metadata guard compares the exact revision with Package.resolved.
+        XCTAssertNotNil(credit.detail.range(
+            of: #"https://github\.com/brandomoore/AetherEngine/tree/[0-9a-f]{40}"#,
+            options: .regularExpression
+        ))
+    }
+
+    @MainActor
+    func testPlaybackLabelUsesTheLinkedEngineVersion() throws {
+        let engine = try PlozzigenVideoEngine()
+        defer { engine.stop() }
+        XCTAssertEqual(engine.displayName, "AetherEngine v\(AetherEngine.version)")
+    }
+
+    func testEngineLivesInItsOwnDynamicFramework() {
+        let engineBundle = Bundle(for: AetherEngine.self)
+        XCTAssertEqual(engineBundle.bundleURL.lastPathComponent, "AetherEngine.framework")
+        XCTAssertNotEqual(engineBundle.bundleURL, Bundle.main.bundleURL)
+    }
+
+    func testPlozzKeepsProgressiveDeliveryRouteSpecificDespiteUpstreamDefault() {
+        let options = LoadOptions()
+        XCTAssertEqual(options.stereoPresentation, .automatic)
+        XCTAssertEqual(options.objectAudioRendering, .off)
+        XCTAssertTrue(options.progressiveSegmentDelivery)
+        XCTAssertFalse(PlozzigenVideoEngine.onDemandLoadOptions().progressiveSegmentDelivery)
+        XCTAssertFalse(PlozzigenVideoEngine.liveLoadOptions(httpHeaders: [:]).progressiveSegmentDelivery)
+        XCTAssertFalse(options.preferDualLayerDolbyVision)
+        XCTAssertFalse(options.upscalesLowResolutionVideo)
+        XCTAssertFalse(options.audioShaping.isActive)
+        XCTAssertFalse(PlozzigenVideoEngine.onDemandLoadOptions().preferDualLayerDolbyVision)
+    }
+
+    @MainActor
+    func testReleasedHostControlsPreserveExistingDefaults() throws {
+        let engine = try AetherEngine()
+        defer { engine.stop() }
+        XCTAssertTrue(engine.rendererAudioSessionActivationEnabled)
+        XCTAssertFalse(engine.retainsVideoPipelineWhenBackgrounded)
+        XCTAssertFalse(engine.ownsSoftwareNowPlaying)
+        XCTAssertFalse(engine.ownsVideoNowPlayingSession)
+        XCTAssertFalse(engine.ownsVideoNowPlayingCommands)
+        XCTAssertFalse(engine.ownsAudioNowPlaying)
+    }
+
+    func testRetainedSubtitleCorrectionDoesNotInventAnASSCueDuration() {
+        XCTAssertNil(SubtitleCueEndOffset.resolve(
+            decodedMilliseconds: 0, packetDuration: nil, timeBaseSeconds: 0.001,
+            isASS: true, fallback: 5
+        ))
+        XCTAssertEqual(SubtitleCueEndOffset.resolve(
+            decodedMilliseconds: 0, packetDuration: nil, timeBaseSeconds: 0.001,
+            isASS: false, fallback: 5
+        ), 5)
+    }
+
+    func testSoftwareSpatialStreamCopyUsesTheReleasedEncodingLabel() {
+        let track = TrackInfo(
+            id: 0, name: "English", codec: "eac3", language: "en",
+            channels: 6, isDefault: true
+        )
+        let pipeline = AetherEngine.softwareAudioDecoderLabel(
+            audioTracks: [track], activeIndex: 0, route: .compressedEAC3JOC
+        )
+        let diagnostics = PlaybackDiagnostics(audioPipelineDescription: pipeline, mode: .plozzigen)
+        XCTAssertEqual(diagnostics.audioEncodingDescription, "No re-encoding")
+    }
+
+    func testOnDemandOptionsConvertOnlyProfile7MELWithoutChangingAudio() {
+        let options = PlozzigenVideoEngine.onDemandLoadOptions()
+        XCTAssertFalse(options.preferDualLayerDolbyVision)
+        XCTAssertFalse(options.foldsDolbyVisionFEL)
+        XCTAssertEqual(options.dolbyVisionHandling, .profile7MELOnly)
+        XCTAssertFalse(options.isLive)
+        XCTAssertTrue(options.matchContentEnabled)
+        XCTAssertEqual(options.audioBridgeMode, .lossless)
+        XCTAssertEqual(options.objectAudioRendering, .off)
+    }
+
+    @MainActor
+    func testResolvedRequestsNeverEnableFELOrHeightConversionAcrossProviders() throws {
+        let engine = try PlozzigenVideoEngine()
+        defer { engine.stop() }
+        for provider in [ProviderKind.plex, .jellyfin, .emby, .mediaShare, .silo] {
+            for url in [
+                URL(string: "https://media.example/movie.mkv")!,
+                URL(fileURLWithPath: "/fixture/download.mkv")
+            ] {
+                var request = PlaybackRequest(
+                    item: MediaItem(id: "fel", title: "FEL fixture", kind: .movie), streamURL: url
+                )
+                request.sourceProvider = provider
+                let options = engine.onDemandLoadOptions(for: request)
+                XCTAssertFalse(options.preferDualLayerDolbyVision)
+                XCTAssertFalse(options.foldsDolbyVisionFEL)
+                XCTAssertEqual(options.dolbyVisionHandling, .profile7MELOnly)
+                XCTAssertEqual(options.objectAudioRendering, .off)
+            }
+        }
+    }
+
+    func testLivePlaybackNeverRequestsFEL() {
+        for suffix in ["ts", "m3u8", ""] {
+            let options = PlozzigenVideoEngine.liveLoadOptions(
+                httpHeaders: [:], url: URL(string: "https://media.example/live.\(suffix)")!
+            )
+            XCTAssertTrue(options.isLive)
+            XCTAssertFalse(options.preferDualLayerDolbyVision)
+            XCTAssertFalse(options.foldsDolbyVisionFEL)
+            XCTAssertEqual(options.dolbyVisionHandling, .profile7MELOnly)
+            XCTAssertEqual(options.objectAudioRendering, .off)
+        }
+    }
+
+    func testOnDemandPlaybackPreservesChannelBridgeAndBufferingWithoutHeightConversion() {
+        for lossless in [false, true] {
+            for buffer in PlaybackReadAhead.allCases {
+                let options = PlozzigenVideoEngine.onDemandLoadOptions(
+                    losslessAudioEnabled: lossless, readAhead: buffer
+                )
+                XCTAssertEqual(options.objectAudioRendering, .off)
+                XCTAssertEqual(options.audioBridgeMode, lossless ? .lossless : .surroundCompat)
+                XCTAssertEqual(options.sessionCacheByteBudget, buffer == .automatic ? nil : Int.max)
+                XCTAssertTrue(options.matchContentEnabled)
+                XCTAssertFalse(options.isLive)
+                XCTAssertFalse(options.progressiveSegmentDelivery)
+            }
+        }
+    }
+
+    func testSharedLivePlayersAndMutedPreviewsKeepTheOrdinaryAudioBridge() {
+        for policy in [
+            LiveChannelOutputPolicy(isAudible: false),
+            .init(isAudible: true, sharesAudioSession: true),
+            .init(isAudible: false, sharesAudioSession: true, suppressesDisplayMatching: true)
+        ] {
+            let options = PlozzigenVideoEngine.onDemandLoadOptions(
+                outputPolicy: policy
+            )
+            XCTAssertEqual(options.objectAudioRendering, .off)
+            XCTAssertFalse(options.preferDualLayerDolbyVision)
+            XCTAssertEqual(options.dolbyVisionHandling, .profile7MELOnly)
+            XCTAssertEqual(options.audioBridgeMode, .lossless)
+            XCTAssertEqual(options.suppressDisplayCriteria, policy.suppressesDisplayMatching)
+            XCTAssertEqual(options.matchContentEnabled, !policy.suppressesDisplayMatching)
+        }
+    }
+
+    func testDisplaySuppressedPreviewDoesNotRequestFEL() {
+        let options = PlozzigenVideoEngine.onDemandLoadOptions(
+            outputPolicy: .init(isAudible: true, suppressesDisplayMatching: true)
+        )
+        XCTAssertFalse(options.preferDualLayerDolbyVision)
+        XCTAssertEqual(options.dolbyVisionHandling, .profile7MELOnly)
+    }
+
+    @MainActor
+    func testProfile7PolicyDoesNotTrustMissingOrMislabeledProviderMetadata() throws {
+        let engine = try PlozzigenVideoEngine()
+        defer { engine.stop() }
+        for profile in [nil, 5, 7, 8] as [Int?] {
+            var request = PlaybackRequest(
+                item: MediaItem(id: "profile", title: "Profile fixture", kind: .movie),
+                streamURL: URL(string: "https://media.example/movie.mkv")!
+            )
+            if let profile {
+                request.sourceMetadata = .init(
+                    video: .init(codec: "hevc", dolbyVisionProfile: profile))
+            }
+            XCTAssertEqual(engine.onDemandLoadOptions(for: request).dolbyVisionHandling, .profile7MELOnly)
+        }
+    }
+
+    func testTrueHDLegalCreditIncludesSourceAndBothLicenses() throws {
+        let credit = try XCTUnwrap(PlozzAttributions.entries.first { $0.title == "LibTrueHD" })
+        XCTAssertTrue(credit.detail.contains("not linked in this build"))
+        XCTAssertTrue(credit.detail.contains(
+            "https://github.com/superuser404notfound/LibTrueHD/tree/3.1.0"
+        ))
+        XCTAssertTrue(credit.detail.contains("Quick104"))
+        XCTAssertTrue(credit.detail.contains("Rainbaby"))
+        XCTAssertTrue(credit.detail.contains("LibTrueHDNotices.txt"))
+        XCTAssertEqual(Set(credit.licenses.map(\.label)), ["MIT", "Apache-2.0"])
+    }
+
+    func testFFmpegCreditRemainsWithoutTheRetiredLibDTSXCredit() {
+        XCTAssertFalse(PlozzAttributions.entries.contains { $0.title == "LibDTSX" })
+        XCTAssertTrue(PlozzAttributions.entries.contains { $0.title == "FFmpeg" })
+    }
+
+    func testReleasedProbeCancellationAPIIsAvailable() {
+        let cancellation = ProbeCancellation()
+        XCTAssertFalse(cancellation.isCancelled)
+        cancellation.cancel()
+        XCTAssertTrue(cancellation.isCancelled)
+    }
+
+    func testInformationalRemoteHLSTracksDoNotBecomeNonworkingMenuActions() {
+        let tracks = [
+            TrackInfo(id: 400_000, name: "English", codec: "aac", language: "en", channels: 2, isDefault: true),
+            TrackInfo(id: 400_001, name: "French", codec: "aac", language: "fr", channels: 2, isDefault: false)
+        ]
+        XCTAssertTrue(PlozzigenVideoEngine.selectableAudioTracks(from: tracks, route: .remoteBypass).isEmpty)
+    }
+
+    func testSelectableRoutesKeepAudioTrackIdentityAndFlags() {
+        let tracks = [
+            TrackInfo(
+                id: 3, name: "English", codec: "eac3", language: "en",
+                channels: 6, isDefault: true, isCommentary: true, isAtmos: true
+            )
+        ]
+        for route in [VideoRoute.loopback, .software, .audio] {
+            let mapped = PlozzigenVideoEngine.selectableAudioTracks(from: tracks, route: route)
+            XCTAssertEqual(mapped.map(\.id), [3])
+            XCTAssertEqual(mapped.first?.language, "en")
+            XCTAssertEqual(mapped.first?.channels, 6)
+            XCTAssertEqual(mapped.first?.isAtmos, true)
+            XCTAssertEqual(mapped.first?.isCommentary, true)
+            XCTAssertEqual(mapped.first?.isDefault, true)
+        }
+    }
+
+    func testSourceAudioUsesConfirmedTrackAndCarriesAllAvailableFacts() throws {
+        let tracks = [
+            TrackInfo(id: 3, name: "English", codec: "truehd", language: "en", channels: 8,
+                      bitrate: 4_000_000, isDefault: true, sampleRate: 48_000,
+                      channelLayout: "7.1", profile: "Dolby TrueHD + Dolby Atmos"),
+            TrackInfo(id: 9, name: "French", codec: "ac3", language: "fr", channels: 2, isDefault: false),
+            TrackInfo(id: 12, name: "Japanese", codec: "dca", language: "ja", channels: 8,
+                      isDefault: false, profile: "MA + DTS:X IMAX"),
+            TrackInfo(id: 15, name: "English", codec: "dca", language: "en", channels: 8,
+                      isDefault: false, profile: "DTS-HD MA", isDTSX: true)
+        ]
+        XCTAssertNil(PlozzigenVideoEngine.activeSourceAudio(from: tracks, selectedID: nil))
+        XCTAssertNil(PlozzigenVideoEngine.activeSourceAudio(from: tracks, selectedID: 1))
+        let first = try XCTUnwrap(PlozzigenVideoEngine.activeSourceAudio(from: tracks, selectedID: 3))
+        XCTAssertEqual(first.profile, "Dolby TrueHD + Dolby Atmos")
+        XCTAssertEqual(first.channels, 8)
+        XCTAssertEqual(first.channelLayout, "7.1")
+        XCTAssertEqual(first.sampleRate, 48_000)
+        XCTAssertEqual(first.bitrate, 4_000_000)
+        let switched = try XCTUnwrap(PlozzigenVideoEngine.activeSourceAudio(from: tracks, selectedID: 9))
+        XCTAssertEqual(switched.codec, "ac3")
+        XCTAssertEqual(switched.channels, 2)
+        XCTAssertNil(switched.profile)
+        XCTAssertNil(switched.channelLayout)
+        XCTAssertNil(switched.sampleRate)
+        XCTAssertNil(switched.bitrate)
+        XCTAssertEqual(PlozzigenVideoEngine.activeSourceAudio(from: tracks, selectedID: 15)?.profile,
+                       "DTS-HD MA DTS:X")
+        let menu = PlozzigenVideoEngine.selectableAudioTracks(from: tracks, route: .loopback)
+        XCTAssertEqual(menu[0].profile, first.profile)
+        XCTAssertEqual(menu[2].profile, "MA + DTS:X IMAX")
+        XCTAssertTrue(menu[2].isDTSX)
+        XCTAssertTrue(menu[3].isDTSX)
+    }
+}

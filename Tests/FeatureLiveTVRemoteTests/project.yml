@@ -1,0 +1,99 @@
+name: LiveTVSearchFixture
+options:
+  deploymentTarget:
+    tvOS: "26.0"
+packages:
+  Plozz:
+    path: ../..
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    GENERATE_INFOPLIST_FILE: YES
+    CODE_SIGNING_ALLOWED: NO
+targets:
+  LiveTVMobileSourcesFixture:
+    type: application
+    platform: iOS
+    deploymentTarget: "26.0"
+    sources:
+      - MobileSourceFixtureApp.swift
+      - SourceOnboardingFixture.swift
+    dependencies:
+      - package: Plozz
+        product: AppShelliOS
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.thatcube.Plozz.MobileSourcesTestHost
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        TARGETED_DEVICE_FAMILY: "1,2"
+  MobileSourceNavigationTests:
+    type: bundle.ui-testing
+    platform: iOS
+    deploymentTarget: "26.0"
+    sources:
+      - MobileSourceNavigationTests.swift
+    dependencies:
+      - target: LiveTVMobileSourcesFixture
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.thatcube.Plozz.MobileSourceNavigationTests
+  LiveTVSearchFixture:
+    type: application
+    platform: tvOS
+    sources:
+      - SearchFixtureApp.swift
+      - SourceOnboardingFixture.swift
+      - NavigationRailFixture.swift
+      - MultiviewFixture.swift
+    dependencies:
+      # Match the app-hosted tests: overlapping roots can shadow Apple's CoreUI framework.
+      - package: Plozz
+        product: AppShell
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.thatcube.Plozz.SearchTestHost
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+  SearchFocusTests:
+    type: bundle.unit-test
+    platform: tvOS
+    sources:
+      - ../FeatureLiveTVTests/LiveTVGuideFocusTests.swift
+      - ../FeatureLiveTVTests/LiveTVSearchBoundaryTests.swift
+      - ../FeaturePlaybackTests/LiveChannelPlayerModelTests.swift
+    dependencies:
+      - target: LiveTVSearchFixture
+      - package: Plozz
+        product: AppShell
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.thatcube.Plozz.SearchFocusTests
+  SearchRemoteTests:
+    type: bundle.ui-testing
+    platform: tvOS
+    sources:
+      - LiveTVSearchRemoteTests.swift
+      - LiveTVSourceNavigationSmokeTests.swift
+      - NavigationRailRemoteTests.swift
+      - LiveTVMultiviewRemoteTests.swift
+    dependencies:
+      - target: LiveTVSearchFixture
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.thatcube.Plozz.SearchRemoteTests
+schemes:
+  LiveTVMobileSourcesFixture:
+    build:
+      targets:
+        LiveTVMobileSourcesFixture: all
+    test:
+      targets:
+        - MobileSourceNavigationTests
+  LiveTVSearchFixture:
+    build:
+      targets:
+        LiveTVSearchFixture: all
+    test:
+      targets:
+        - SearchFocusTests
+        - SearchRemoteTests

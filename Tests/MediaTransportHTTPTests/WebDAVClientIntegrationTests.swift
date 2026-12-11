@@ -1,0 +1,737 @@
+import XCTest
+@testable import MediaTransportHTTP
+@testable import TestSupportNetworking
+
+final class WebDAVClientIntegrationTests: XCTestCase {
+    override func tearDown() {
+        StubURLProtocol.reset()
+        super.tearDown()
+    }
+
+    private func makeKey(
+        origin: TransportOrigin,
+        accountID: String = "test-account",
+        role: TransportRole = .scanner
+    ) throws -> TransportSessionKey {
+        try TransportSessionKey(
+            accountID: accountID,
+            credentialRevision: UUID(),
+            origin: origin,
+            trustRevision: UUID(),
+            role: role
+        )
+    }
+
+    func testWindowsAuthenticationOfferFallsBackToBasicOnRealConnections() async throws {
+        let authorization = "Basic " + Data("fixture:fixture".utf8).base64EncodedString()
+        let payload = Data("fixture bytes".utf8)
+        for policy in [PasswordAuthPolicy.automatic, .basicAllowed, .digestOnly] {
+            let server = try LoopbackHTTPServer { request in
+                guard request.headers["authorization"] == authorization else {
+                    return .init(
+                        status: 401,
+                        headers: ["WWW-Authenticate": "Negotiate, NTLM, Basic realm=\"fixture\""]
+                    )
+                }
+                return .init(status: 200, body: payload)
+            }
+            let base = try await server.start()
+            let origin = try XCTUnwrap(TransportOrigin(url: base))
+            let root = try XCTUnwrap(WebDAVRoot(origin: origin, rawPath: "/"))
+            let key = try makeKey(origin: origin)
+            let registry = TransportSessionRegistry()
+            let client = WebDAVClient(registry: registry)
+            do {
+                for _ in 0..<2 {
+                    do {
+                        let bytes = try await client.getBounded(
+                            root: root, url: base.appendingPathComponent("fixture"), maxBytes: 1024,
+                            sessionKey: key,
+                            credential: .password(username: "fixture", password: "fixture", policy: policy),
+                            trustPolicy: .system
+                        )
+                        XCTAssertNotEqual(policy, .digestOnly, "Negotiation must not bypass the immutable policy")
+                        XCTAssertEqual(bytes, payload)
+                    } catch TransportError.authenticationSchemeNotPermitted(let scheme) {
+                        XCTAssertEqual(policy, .digestOnly)
+                        XCTAssertEqual(scheme, "basic")
+                    }
+                }
+                let requests = await server.requests
+                XCTAssertTrue(requests.contains { $0.headers["authorization"] == nil })
+                let authenticated = requests.filter { $0.headers["authorization"] == authorization }
+                XCTAssertEqual(authenticated.count, policy == .digestOnly ? 0 : 2)
+                await registry.drainAll()
+                await server.stop()
+            } catch {
+                await registry.drainAll()
+                await server.stop()
+                throw error
+            }
+        }
+    }
+
+    // MARK: - PROPFIND depth/headers
+
+    func testPropfindSendsExactDepthAndIdentityEncodingHeaders() async throws {
+        let origin = TransportOrigin(url: URL(string: "https://nas.example.com/")!)!
+        let root = WebDAVRoot(origin: origin, normalizedPath: "/dav/movies")
+        let url = URL(string: "https://nas.example.com/dav/movies")!
+        let registry = TransportSessionRegistry(testProtocolClasses: [StubURLProtocol.self])
+        let client = WebDAVClient(registry: registry)
+
+        let xml = """
+        <D:multistatus xmlns:D="DAV:">
+          <D:response>
+            <D:href>/dav/movies/</D:href>
+            <D:propstat><D:prop/><D:status>HTTP/1.1 200 OK</D:status></D:propstat>
+          </D:response>
+          <D:response>
+            <D:href>/dav/movies/Show/</D:href>
+            <D:propstat><D:prop/><D:status>HTTP/1.1 200 OK</D:status></D:propstat>
+          </D:response>
+        </D:multistatus>
+        """
+
+        let observedDepth = LockedValue<String?>(nil)
+        let observedEncoding = LockedValue<String?>(nil)
+        StubURLProtocol.queue(
+            StubResponse(
+                statusCode: 207,
+                headers: ["Content-Type": "application/xml"],
+                body: Data(xml.utf8),
+                onRequest: { request in
+                    observedDepth.set(request.value(forHTTPHeaderField: "Depth"))
+                    observedEncoding.set(request.value(forHTTPHeaderField: "Accept-Encoding"))
+                }
+            ),
+            for: url
+        )
+
+        let entries = try await client.listChildren(
+            root: root,
+            path: "/dav/movies",
+            depth: .one,
+            sessionKey: try makeKey(origin: origin),
+            credential: .anonymous,
+            trustPolicy: .system
+        )
+
+        XCTAssertEqual(observedDepth.get(), "1")
+        XCTAssertEqual(observedEncoding.get(), "identity")
+        XCTAssertEqual(entries.count, 1)
+        XCTAssertEqual(entries[0].resolvedPath, "/dav/movies/Show/")
+    }
+
+    func testPropfindBuildsBracketedIPv6URL() async throws {
+        let origin = TransportOrigin(url: URL(string: "https://[::1]:8443/")!)!
+        let root = WebDAVRoot(origin: origin, normalizedPath: "/dav")
+        let url = URL(string: "https://[::1]:8443/dav")!
+        let registry = TransportSessionRegistry(testProtocolClasses: [StubURLProtocol.self])
+        let client = WebDAVClient(registry: registry)
+        let xml = """
+        <D:multistatus xmlns:D="DAV:">
+          <D:response>
+            <D:href>/dav/Movie.mkv</D:href>
+            <D:propstat><D:prop/><D:status>HTTP/1.1 200 OK</D:status></D:propstat>
+          </D:response>
+        </D:multistatus>
+        """
+        StubURLProtocol.queue(StubResponse(statusCode: 207, body: Data(xml.utf8)), for: url)
+
+        let entries = try await client.listChildren(
+            root: root,
+            path: "/dav",
+            depth: .one,
+            sessionKey: try makeKey(origin: origin),
+            credential: .anonymous,
+            trustPolicy: .system
+        )
+        XCTAssertEqual(entries.map(\.resolvedPath), ["/dav/Movie.mkv"])
+        XCTAssertEqual(StubURLProtocol.requests(for: url).count, 1)
+    }
+
+    func testRelativeHrefsResolveAgainstFinalRedirectURL() async throws {
+        let origin = TransportOrigin(url: URL(string: "https://nas.example.com/")!)!
+        let root = WebDAVRoot(origin: origin, normalizedPath: "/dav/movies")
+        let originalURL = URL(string: "https://nas.example.com/dav/movies")!
+        let finalURL = URL(string: "https://nas.example.com/dav/movies/")!
+        let registry = TransportSessionRegistry(testProtocolClasses: [StubURLProtocol.self])
+        let client = WebDAVClient(registry: registry)
+        let xml = """
+        <D:multistatus xmlns:D="DAV:">
+          <D:response>
+            <D:href>Child.mkv</D:href>
+            <D:propstat><D:prop/><D:status>HTTP/1.1 200 OK</D:status></D:propstat>
+          </D:response>
+        </D:multistatus>
+        """
+        StubURLProtocol.queue(redirect: StubRedirect(location: finalURL), for: originalURL)
+        StubURLProtocol.queue(StubResponse(statusCode: 207, body: Data(xml.utf8)), for: finalURL)
+
+        let entries = try await client.listChildren(
+            root: root,
+            path: "/dav/movies",
+            depth: .one,
+            sessionKey: try makeKey(origin: origin),
+            credential: .anonymous,
+            trustPolicy: .system
+        )
+        XCTAssertEqual(entries.map(\.resolvedPath), ["/dav/movies/Child.mkv"])
+    }
+
+    // MARK: - Credentials over cleartext HTTP are permitted (LAN media policy)
+
+    func testPasswordCredentialPermittedOverHTTP() async throws {
+        let origin = TransportOrigin(url: URL(string: "http://nas.local:8080/")!)!
+        let root = WebDAVRoot(origin: origin, normalizedPath: "/dav")
+        let url = URL(string: "http://nas.local:8080/dav")!
+        let registry = TransportSessionRegistry(testProtocolClasses: [StubURLProtocol.self])
+        let client = WebDAVClient(registry: registry)
+
+        let xml = """
+        <D:multistatus xmlns:D="DAV:">
+          <D:response>
+            <D:href>/dav/Movie.mkv</D:href>
+            <D:propstat><D:prop/><D:status>HTTP/1.1 200 OK</D:status></D:propstat>
+          </D:response>
+        </D:multistatus>
+        """
+        StubURLProtocol.queue(StubResponse(statusCode: 207, body: Data(xml.utf8)), for: url)
+
+        let entries = try await client.listChildren(
+            root: root,
+            path: "/dav",
+            depth: .one,
+            sessionKey: try makeKey(origin: origin),
+            credential: .password(username: "u", password: "p", policy: .automatic),
+            trustPolicy: .system
+        )
+        XCTAssertEqual(entries.map(\.resolvedPath), ["/dav/Movie.mkv"])
+        XCTAssertEqual(StubURLProtocol.requests(for: url).count, 1, "the request is permitted over http")
+    }
+
+    func testBearerCredentialPermittedOverHTTP() async throws {
+        let origin = TransportOrigin(url: URL(string: "http://nas.local:8080/")!)!
+        let url = URL(string: "http://nas.local:8080/dav")!
+        let registry = TransportSessionRegistry(testProtocolClasses: [StubURLProtocol.self])
+        let client = WebDAVClient(registry: registry)
+
+        let observedAuth = LockedValue<String?>(nil)
+        StubURLProtocol.queue(
+            StubResponse(
+                statusCode: 200,
+                headers: ["DAV": "1"],
+                onRequest: { observedAuth.set($0.value(forHTTPHeaderField: "Authorization")) }
+            ),
+            for: url
+        )
+        _ = try await client.capabilities(
+            url: url,
+            sessionKey: try makeKey(origin: origin),
+            credential: .bearerToken("lan-token"),
+            trustPolicy: .system
+        )
+        XCTAssertEqual(observedAuth.get(), "Bearer lan-token")
+    }
+
+    // MARK: - Anonymous over HTTPS success path
+
+    func testAnonymousCapabilitiesRequestSucceedsOverHTTPS() async throws {
+        let origin = TransportOrigin(url: URL(string: "https://nas.example.com/")!)!
+        let url = URL(string: "https://nas.example.com/dav/")!
+        let registry = TransportSessionRegistry(testProtocolClasses: [StubURLProtocol.self])
+        let client = WebDAVClient(registry: registry)
+
+        StubURLProtocol.queue(
+            StubResponse(statusCode: 200, headers: ["DAV": "1, 2", "Allow": "OPTIONS, GET, PROPFIND"]),
+            for: url
+        )
+
+        let headers = try await client.capabilities(
+            url: url,
+            sessionKey: try makeKey(origin: origin),
+            credential: .anonymous,
+            trustPolicy: .system
+        )
+        XCTAssertEqual(headers["dav"], "1, 2")
+    }
+
+    func testCapabilitiesMapsUnauthorizedResponseToAuthenticationFailure() async throws {
+        let origin = TransportOrigin(url: URL(string: "https://nas.example.com/")!)!
+        let url = URL(string: "https://nas.example.com/dav/")!
+        let registry = TransportSessionRegistry(testProtocolClasses: [StubURLProtocol.self])
+        let client = WebDAVClient(registry: registry)
+        StubURLProtocol.queue(StubResponse(statusCode: 401), for: url)
+
+        do {
+            _ = try await client.capabilities(
+                url: url,
+                sessionKey: try makeKey(origin: origin),
+                credential: .anonymous,
+                trustPolicy: .system
+            )
+            XCTFail("expected authenticationFailed")
+        } catch let error as TransportError {
+            guard case .authenticationFailed = error else {
+                return XCTFail("expected authenticationFailed, got \(error)")
+            }
+        }
+    }
+
+    func testPropfindResponseIsBoundedWhileDownloading() async throws {
+        let origin = TransportOrigin(url: URL(string: "https://nas.example.com/")!)!
+        let root = WebDAVRoot(origin: origin, normalizedPath: "/dav")
+        let url = URL(string: "https://nas.example.com/dav")!
+        let registry = TransportSessionRegistry(testProtocolClasses: [StubURLProtocol.self])
+        let client = WebDAVClient(registry: registry)
+        StubURLProtocol.queue(StubResponse(statusCode: 207, body: Data(repeating: 0x41, count: 128)), for: url)
+
+        do {
+            _ = try await client.listChildren(
+                root: root,
+                path: "/dav",
+                depth: .one,
+                sessionKey: try makeKey(origin: origin),
+                credential: .anonymous,
+                trustPolicy: .system,
+                limits: PropfindParseLimits(maxResponseBytes: 32, maxEntries: 10)
+            )
+            XCTFail("expected responseTooLarge")
+        } catch let error as TransportError {
+            XCTAssertEqual(error, .responseTooLarge(limitBytes: 32))
+        }
+    }
+
+    func testUnnormalizedBrowsePathIsRejectedBeforeDispatch() async throws {
+        let origin = TransportOrigin(url: URL(string: "https://nas.example.com/")!)!
+        let root = WebDAVRoot(origin: origin, normalizedPath: "/dav")
+        let url = URL(string: "https://nas.example.com/dav/../outside")!
+        let registry = TransportSessionRegistry(testProtocolClasses: [StubURLProtocol.self])
+        let client = WebDAVClient(registry: registry)
+
+        do {
+            _ = try await client.listChildren(
+                root: root,
+                path: "/dav/../outside",
+                depth: .one,
+                sessionKey: try makeKey(origin: origin),
+                credential: .anonymous,
+                trustPolicy: .system
+            )
+            XCTFail("expected pathEscapesRoot")
+        } catch let error as TransportError {
+            XCTAssertEqual(error, .pathEscapesRoot)
+        }
+        XCTAssertEqual(StubURLProtocol.requests(for: url).count, 0)
+    }
+
+    // MARK: - Probe + read range flow
+
+    func testProbeAvoidsSabreDAVZeroEndQuirkOnRealConnections() async throws {
+        for size in [1, 2, 4096] {
+            let payload = Data(repeating: 42, count: size)
+            let server = try LoopbackHTTPServer { request in
+                let end = request.headers["range"] == "bytes=0-0" ? size - 1 : min(1, size - 1)
+                return .init(
+                    status: 206,
+                    headers: ["ETag": "\"fixture\"", "Content-Range": "bytes 0-\(end)/\(size)"],
+                    body: Data(payload.prefix(end + 1))
+                )
+            }
+            let url = try await server.start().appendingPathComponent("fixture")
+            let origin = try XCTUnwrap(TransportOrigin(url: url))
+            let root = try XCTUnwrap(WebDAVRoot(origin: origin, rawPath: "/"))
+            let registry = TransportSessionRegistry()
+            let client = WebDAVClient(registry: registry)
+            do {
+                let result = try await client.probeRange(
+                    root: root, url: url, sessionKey: makeKey(origin: origin),
+                    credential: .anonymous, trustPolicy: .system
+                )
+                XCTAssertEqual(result.totalLength, Int64(size))
+                let requests = await server.requests
+                XCTAssertEqual(requests.map { $0.headers["range"] }, ["bytes=0-1"])
+                await registry.drainAll()
+                await server.stop()
+            } catch {
+                await registry.drainAll()
+                await server.stop()
+                throw error
+            }
+        }
+    }
+
+    func testProbeRejectsServerBodyExceedingTwoByteCap() async throws {
+        let origin = TransportOrigin(url: URL(string: "https://nas.example.com/")!)!
+        let url = URL(string: "https://nas.example.com/dav/movie.mkv")!
+        for headers in [
+            ["ETag": "\"e\"", "Content-Range": "bytes 0-999/1000", "Content-Length": "1000"],
+            ["ETag": "\"e\"", "Content-Range": "bytes 0-999/1000"]
+        ] {
+            let registry = TransportSessionRegistry(testProtocolClasses: [StubURLProtocol.self])
+            let client = WebDAVClient(registry: registry)
+            StubURLProtocol.queue(
+                StubResponse(statusCode: 206, headers: headers, body: Data(repeating: 0, count: 1000)),
+                for: url
+            )
+            do {
+                _ = try await client.probeRange(
+                    root: WebDAVRoot(origin: origin, normalizedPath: "/dav"),
+                    url: url, sessionKey: makeKey(origin: origin),
+                    credential: .anonymous, trustPolicy: .system
+                )
+                XCTFail("Oversized probe must not become a usable representation")
+            } catch let error as TransportError {
+                XCTAssertEqual(error, .responseTooLarge(limitBytes: 2))
+            }
+            await registry.drainAll()
+        }
+    }
+
+    func testProbeThenReadRangeSendsExactHeadersAndValidates() async throws {
+        let origin = TransportOrigin(url: URL(string: "https://nas.example.com/")!)!
+        let url = URL(string: "https://nas.example.com/dav/movies/Show.mkv")!
+        let registry = TransportSessionRegistry(testProtocolClasses: [StubURLProtocol.self])
+        let client = WebDAVClient(registry: registry)
+
+        let probeRange = LockedValue<String?>(nil)
+        let probeEncoding = LockedValue<String?>(nil)
+        StubURLProtocol.queue(
+            StubResponse(
+                statusCode: 206,
+                headers: ["ETag": "\"strong-1\"", "Content-Range": "bytes 0-1/1000"],
+                body: Data([0x00, 0x00]),
+                onRequest: { request in
+                    probeRange.set(request.value(forHTTPHeaderField: "Range"))
+                    probeEncoding.set(request.value(forHTTPHeaderField: "Accept-Encoding"))
+                }
+            ),
+            for: url
+        )
+
+        let probeResult = try await client.probeRange(
+            root: WebDAVRoot(origin: origin, normalizedPath: "/dav"),
+            url: url,
+            sessionKey: try makeKey(origin: origin, role: .playback),
+            credential: .anonymous,
+            trustPolicy: .system
+        )
+        XCTAssertEqual(probeRange.get(), "bytes=0-1")
+        XCTAssertEqual(probeEncoding.get(), "identity")
+        XCTAssertEqual(try XCTUnwrap(probeResult.etag).opaqueTag, "strong-1")
+        XCTAssertEqual(probeResult.totalLength, 1000)
+        XCTAssertEqual(probeResult.resourceURL, url)
+
+        let readRange = LockedValue<String?>(nil)
+        let readIfMatch = LockedValue<String?>(nil)
+        let expectedBody = Data(repeating: 0xAB, count: 100)
+        StubURLProtocol.queue(
+            StubResponse(
+                statusCode: 206,
+                headers: ["ETag": "\"strong-1\"", "Content-Range": "bytes 100-199/1000"],
+                body: expectedBody,
+                onRequest: { request in
+                    readRange.set(request.value(forHTTPHeaderField: "Range"))
+                    readIfMatch.set(request.value(forHTTPHeaderField: "If-Match"))
+                }
+            ),
+            for: url
+        )
+
+        let data = try await client.readRange(
+            url: url,
+            start: 100,
+            end: 199,
+            representation: probeResult,
+            sessionKey: try makeKey(origin: origin, role: .playback),
+            credential: .anonymous,
+            trustPolicy: .system
+        )
+        XCTAssertEqual(readRange.get(), "bytes=100-199")
+        XCTAssertEqual(readIfMatch.get(), "\"strong-1\"")
+        XCTAssertEqual(data, expectedBody)
+    }
+
+    func testRangeProbeBindsFinalRedirectURL() async throws {
+        let origin = TransportOrigin(url: URL(string: "https://nas.example.com/")!)!
+        let originalURL = URL(string: "https://nas.example.com/dav/original.mkv")!
+        let finalURL = URL(string: "https://nas.example.com/dav/final.mkv")!
+        let registry = TransportSessionRegistry(testProtocolClasses: [StubURLProtocol.self])
+        let client = WebDAVClient(registry: registry)
+        StubURLProtocol.queue(redirect: StubRedirect(location: finalURL), for: originalURL)
+        StubURLProtocol.queue(
+            StubResponse(
+                statusCode: 206,
+                headers: ["ETag": "\"strong-1\"", "Content-Range": "bytes 0-1/100"],
+                body: Data([0, 0])
+            ),
+            for: finalURL
+        )
+
+        let result = try await client.probeRange(
+            root: WebDAVRoot(origin: origin, normalizedPath: "/dav"),
+            url: originalURL,
+            sessionKey: try makeKey(origin: origin, role: .playback),
+            credential: .anonymous,
+            trustPolicy: .system
+        )
+        XCTAssertEqual(result.resourceURL, finalURL)
+    }
+
+    func testRangeReadRejectsURLDifferentFromProbeBeforeDispatch() async throws {
+        let origin = TransportOrigin(url: URL(string: "https://nas.example.com/")!)!
+        let probedURL = URL(string: "https://nas.example.com/dav/probed.mkv")!
+        let differentURL = URL(string: "https://nas.example.com/dav/different.mkv")!
+        let registry = TransportSessionRegistry(testProtocolClasses: [StubURLProtocol.self])
+        let client = WebDAVClient(registry: registry)
+        let representation = RangeProbeResult(
+            etag: ETag(headerValue: "\"shared-etag\"")!,
+            totalLength: 100,
+            resourceURL: probedURL
+        )
+
+        do {
+            _ = try await client.readRange(
+                url: differentURL,
+                start: 0,
+                end: 9,
+                representation: representation,
+                sessionKey: try makeKey(origin: origin, role: .playback),
+                credential: .anonymous,
+                trustPolicy: .system
+            )
+            XCTFail("expected sourceChanged")
+        } catch let error as TransportError {
+            guard case .sourceChanged = error else {
+                return XCTFail("expected sourceChanged, got \(error)")
+            }
+        }
+        XCTAssertEqual(StubURLProtocol.requests(for: differentURL).count, 0)
+    }
+
+    func testListMapsUnauthorizedResponseToAuthenticationFailure() async throws {
+        let origin = TransportOrigin(url: URL(string: "https://nas.example.com/")!)!
+        let root = WebDAVRoot(origin: origin, normalizedPath: "/dav")
+        let url = URL(string: "https://nas.example.com/dav")!
+        let registry = TransportSessionRegistry(testProtocolClasses: [StubURLProtocol.self])
+        let client = WebDAVClient(registry: registry)
+        StubURLProtocol.queue(StubResponse(statusCode: 401), for: url)
+
+        do {
+            _ = try await client.listChildren(
+                root: root,
+                path: "/dav",
+                depth: .one,
+                sessionKey: try makeKey(origin: origin),
+                credential: .anonymous,
+                trustPolicy: .system
+            )
+            XCTFail("expected authenticationFailed")
+        } catch let error as TransportError {
+            guard case .authenticationFailed = error else {
+                return XCTFail("expected authenticationFailed, got \(error)")
+            }
+        }
+    }
+
+    func testRangeOperationsMapUnauthorizedResponsesToAuthenticationFailure() async throws {
+        let origin = TransportOrigin(url: URL(string: "https://nas.example.com/")!)!
+        let probeURL = URL(string: "https://nas.example.com/dav/probe.mkv")!
+        let readURL = URL(string: "https://nas.example.com/dav/read.mkv")!
+        let registry = TransportSessionRegistry(testProtocolClasses: [StubURLProtocol.self])
+        let client = WebDAVClient(registry: registry)
+        StubURLProtocol.queue(StubResponse(statusCode: 401), for: probeURL)
+        StubURLProtocol.queue(StubResponse(statusCode: 401), for: readURL)
+
+        do {
+            _ = try await client.probeRange(
+                root: WebDAVRoot(origin: origin, normalizedPath: "/dav"),
+                url: probeURL,
+                sessionKey: try makeKey(origin: origin, role: .playback),
+                credential: .anonymous,
+                trustPolicy: .system
+            )
+            XCTFail("expected authenticationFailed")
+        } catch let error as TransportError {
+            guard case .authenticationFailed = error else {
+                return XCTFail("expected authenticationFailed, got \(error)")
+            }
+        }
+
+        do {
+            _ = try await client.readRange(
+                url: readURL,
+                start: 0,
+                end: 9,
+                representation: RangeProbeResult(
+                    etag: ETag(headerValue: "\"strong-1\"")!,
+                    totalLength: 100,
+                    resourceURL: readURL
+                ),
+                sessionKey: try makeKey(origin: origin, role: .playback),
+                credential: .anonymous,
+                trustPolicy: .system
+            )
+            XCTFail("expected authenticationFailed")
+        } catch let error as TransportError {
+            guard case .authenticationFailed = error else {
+                return XCTFail("expected authenticationFailed, got \(error)")
+            }
+        }
+    }
+
+    func test412DuringReadMapsToSourceChanged() async throws {
+        let origin = TransportOrigin(url: URL(string: "https://nas.example.com/")!)!
+        let url = URL(string: "https://nas.example.com/dav/movies/Show.mkv")!
+        let registry = TransportSessionRegistry(testProtocolClasses: [StubURLProtocol.self])
+        let client = WebDAVClient(registry: registry)
+
+        StubURLProtocol.queue(StubResponse(statusCode: 412), for: url)
+
+        do {
+            _ = try await client.readRange(
+                url: url,
+                start: 0,
+                end: 99,
+                representation: RangeProbeResult(
+                    etag: ETag(headerValue: "\"strong-1\"")!,
+                    totalLength: 1_000,
+                    resourceURL: url
+                ),
+                sessionKey: try makeKey(origin: origin, role: .playback),
+                credential: .anonymous,
+                trustPolicy: .system
+            )
+            XCTFail("expected sourceChanged to be thrown")
+        } catch let error as TransportError {
+            guard case .sourceChanged = error else {
+                return XCTFail("expected sourceChanged, got \(error)")
+            }
+        }
+
+    }
+
+    func test412WithOversizedErrorBodyStillMapsToSourceChanged() async throws {
+        let origin = TransportOrigin(url: URL(string: "https://nas.example.com/")!)!
+        let url = URL(string: "https://nas.example.com/dav/movies/Show.mkv")!
+        let registry = TransportSessionRegistry(testProtocolClasses: [StubURLProtocol.self])
+        let client = WebDAVClient(registry: registry)
+        StubURLProtocol.queue(
+            StubResponse(statusCode: 412, body: Data(repeating: 0x41, count: 1_024)),
+            for: url
+        )
+
+        do {
+            _ = try await client.readRange(
+                url: url,
+                start: 0,
+                end: 9,
+                representation: RangeProbeResult(
+                    etag: ETag(headerValue: "\"strong-1\"")!,
+                    totalLength: 100,
+                    resourceURL: url
+                ),
+                sessionKey: try makeKey(origin: origin, role: .playback),
+                credential: .anonymous,
+                trustPolicy: .system
+            )
+            XCTFail("expected sourceChanged")
+        } catch let error as TransportError {
+            guard case .sourceChanged = error else {
+                return XCTFail("expected sourceChanged, got \(error)")
+            }
+        }
+    }
+
+    // MARK: - Redirects
+
+    func testSameOriginRedirectRetainsBearerAuthorization() async throws {
+        let origin = TransportOrigin(url: URL(string: "https://nas.example.com/")!)!
+        let originalURL = URL(string: "https://nas.example.com/dav/old-path/")!
+        let redirectedURL = URL(string: "https://nas.example.com/dav/new-path/")!
+        let registry = TransportSessionRegistry(testProtocolClasses: [StubURLProtocol.self])
+        let client = WebDAVClient(registry: registry)
+
+        StubURLProtocol.queue(redirect: StubRedirect(statusCode: 302, location: redirectedURL), for: originalURL)
+
+        StubURLProtocol.queue(
+            StubResponse(
+                statusCode: 200,
+                headers: ["DAV": "1"]
+            ),
+            for: redirectedURL
+        )
+
+        _ = try await client.capabilities(
+            url: originalURL,
+            sessionKey: try makeKey(origin: origin),
+            credential: .bearerToken("integration-test-bearer-token"),
+            trustPolicy: .system
+        )
+
+        let finalAuthorization = StubURLProtocol.requests(for: redirectedURL).last?
+            .value(forHTTPHeaderField: "Authorization")
+        XCTAssertEqual(finalAuthorization, "Bearer integration-test-bearer-token")
+    }
+
+    func testCrossOriginRedirectIsRejectedAndNeverReachesTheNewOrigin() async throws {
+        let origin = TransportOrigin(url: URL(string: "https://nas.example.com/")!)!
+        let originalURL = URL(string: "https://nas.example.com/dav/")!
+        let crossOriginURL = URL(string: "https://evil.example.net/dav/")!
+        let registry = TransportSessionRegistry(testProtocolClasses: [StubURLProtocol.self])
+        let client = WebDAVClient(registry: registry)
+
+        StubURLProtocol.queue(redirect: StubRedirect(statusCode: 302, location: crossOriginURL), for: originalURL)
+        StubURLProtocol.queue(StubResponse(statusCode: 200), for: crossOriginURL)
+
+        do {
+            _ = try await client.capabilities(
+                url: originalURL,
+                sessionKey: try makeKey(origin: origin),
+                credential: .anonymous,
+                trustPolicy: .system
+            )
+            XCTFail("expected cross-origin redirect to be rejected")
+        } catch let error as TransportError {
+            guard case .crossOriginRedirectRejected = error else {
+                return XCTFail("expected crossOriginRedirectRejected, got \(error)")
+            }
+        }
+
+        XCTAssertEqual(StubURLProtocol.requests(for: crossOriginURL).count, 0, "a rejected cross-origin redirect must never reach the new origin")
+    }
+
+    func testRedirectFailureDoesNotPoisonTheNextTaskOnSameSession() async throws {
+        let origin = TransportOrigin(url: URL(string: "https://nas.example.com/")!)!
+        let url = URL(string: "https://nas.example.com/dav/")!
+        let crossOriginURL = URL(string: "https://evil.example.net/dav/")!
+        let registry = TransportSessionRegistry(testProtocolClasses: [StubURLProtocol.self])
+        let client = WebDAVClient(registry: registry)
+        let key = try makeKey(origin: origin)
+
+        StubURLProtocol.queue(redirect: StubRedirect(location: crossOriginURL), for: url)
+        do {
+            _ = try await client.capabilities(
+                url: url,
+                sessionKey: key,
+                credential: .anonymous,
+                trustPolicy: .system
+            )
+            XCTFail("expected cross-origin redirect rejection")
+        } catch let error as TransportError {
+            guard case .crossOriginRedirectRejected = error else {
+                return XCTFail("unexpected error: \(error)")
+            }
+        }
+
+        StubURLProtocol.queue(StubResponse(statusCode: 200, headers: ["DAV": "1"]), for: url)
+        let headers = try await client.capabilities(
+            url: url,
+            sessionKey: key,
+            credential: .anonymous,
+            trustPolicy: .system
+        )
+        XCTAssertEqual(headers["dav"], "1")
+    }
+}

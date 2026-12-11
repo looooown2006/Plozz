@@ -1,0 +1,199 @@
+import XCTest
+@testable import CoreModels
+
+final class ProfileSettingsTransferTests: XCTestCase {
+    private func makeDefaults() -> UserDefaults {
+        let suite = "ProfileSettingsTransferTests.\(UUID().uuidString)"
+        let d = UserDefaults(suiteName: suite)!
+        d.removePersistentDomain(forName: suite)
+        return d
+    }
+
+    func testCaptureThenApplyRoundTripsAcrossStores() {
+        let source = makeDefaults()
+        // Seed a couple of transferable settings for the default profile (nil ns)
+        // using representative value types (Data + primitives).
+        source.set(Data([1, 2, 3]), forKey: "com.plozz.playbackSettings")
+        source.set(true, forKey: "musicLyricsEnabled")
+        // Non-transferable, device-local keys that must NOT travel.
+        source.set("sidebar", forKey: "navigationStyle")
+        source.set(true, forKey: "preventsAccidentalExit")
+        source.set(true, forKey: "detailZoomEnabled")
+
+        let entries = ProfileSettingsTransfer.capture(namespace: nil, defaults: source)
+        XCTAssertNotNil(entries["com.plozz.playbackSettings"])
+        XCTAssertNotNil(entries["musicLyricsEnabled"])
+        XCTAssertNil(entries["navigationStyle"], "device-local settings must not be captured")
+        XCTAssertNil(entries["preventsAccidentalExit"], "tvOS-only settings must not be captured")
+        XCTAssertNil(entries["detailZoomEnabled"], "Retired preferences must not be captured.")
+
+        let target = makeDefaults()
+        ProfileSettingsTransfer.apply(entries, namespace: nil, defaults: target)
+        XCTAssertEqual(target.data(forKey: "com.plozz.playbackSettings"), Data([1, 2, 3]))
+        XCTAssertEqual(target.bool(forKey: "musicLyricsEnabled"), true)
+        XCTAssertNil(target.string(forKey: "navigationStyle"))
+        XCTAssertNil(target.object(forKey: "preventsAccidentalExit"))
+        XCTAssertNil(target.object(forKey: "detailZoomEnabled"))
+    }
+
+    func testNamespacedProfileKeysAreIsolated() {
+        let source = makeDefaults()
+        source.set(Data([9]), forKey: SettingsKey.scoped("com.plozz.appTheme", namespace: "kid"))
+
+        let entries = ProfileSettingsTransfer.capture(namespace: "kid", defaults: source)
+        XCTAssertEqual(entries["com.plozz.appTheme"], try? PropertyListSerialization.data(
+            fromPropertyList: [Data([9])], format: .binary, options: 0
+        ))
+
+        let target = makeDefaults()
+        ProfileSettingsTransfer.apply(entries, namespace: "kid", defaults: target)
+        XCTAssertEqual(target.data(forKey: SettingsKey.scoped("com.plozz.appTheme", namespace: "kid")), Data([9]))
+        // The default-namespace key stays untouched.
+        XCTAssertNil(target.data(forKey: "com.plozz.appTheme"))
+    }
+
+    func testSnapshotSurvivesJSONRoundTrip() throws {
+        let snap = ProfileSettingsSnapshot(profileID: "p1", entries: ["com.plozz.cardStyle": Data([7, 7])])
+        let data = try JSONEncoder().encode(snap)
+        XCTAssertEqual(try JSONDecoder().decode(ProfileSettingsSnapshot.self, from: data), snap)
+    }
+
+    /// The regression that caused the endless republish storm: a JSON `Data` blob
+    /// whose object key order differs (as `JSONEncoder` emits `Dictionary`
+    /// properties in non-deterministic order on each re-encode) MUST capture to the
+    /// SAME bytes, or the sync mirror sees a phantom change and re-stamps forever.
+    func testCaptureIsByteStableAcrossJSONKeyOrder() {
+        // Two encodings of the same logical object, keys in different order.
+        let orderA = Data(#"{"b":2,"a":1,"c":3}"#.utf8)
+        let orderB = Data(#"{"c":3,"a":1,"b":2}"#.utf8)
+
+        let dA = makeDefaults(); dA.set(orderA, forKey: "com.plozz.playbackSettings")
+        let dB = makeDefaults(); dB.set(orderB, forKey: "com.plozz.playbackSettings")
+
+        let capA = ProfileSettingsTransfer.capture(namespace: nil, defaults: dA)
+        let capB = ProfileSettingsTransfer.capture(namespace: nil, defaults: dB)
+
+        XCTAssertEqual(capA["com.plozz.playbackSettings"],
+                       capB["com.plozz.playbackSettings"],
+                       "capture must be byte-stable regardless of JSON key ordering")
+    }
+
+    /// Capturing the SAME value twice is idempotent (no phantom changes), and a
+    /// non-JSON `Data` blob is preserved verbatim (canonicalization only touches
+    /// values that actually parse as JSON).
+    func testCaptureIdempotentAndPreservesNonJSONData() {
+        let d = makeDefaults()
+        d.set(Data(#"{"z":1,"a":2}"#.utf8), forKey: "com.plozz.subtitleStyle")
+        d.set(Data([0xFF, 0x00, 0x42]), forKey: "com.plozz.appTheme") // not JSON
+
+        let first = ProfileSettingsTransfer.capture(namespace: nil, defaults: d)
+        let second = ProfileSettingsTransfer.capture(namespace: nil, defaults: d)
+        XCTAssertEqual(first, second, "capture must be deterministic for unchanged input")
+
+        // Non-JSON blob round-trips byte-for-byte through apply.
+        let target = makeDefaults()
+        ProfileSettingsTransfer.apply(first, namespace: nil, defaults: target)
+        XCTAssertEqual(target.data(forKey: "com.plozz.appTheme"), Data([0xFF, 0x00, 0x42]))
+    }
+
+    func testDictionaryPreferencesStayByteStableAcrossCaptureAndApply() throws {
+        let source = makeDefaults()
+        let receiver = makeDefaults()
+        let key = "com.plozz.playback.preferredVersions"
+        let entries = (0..<40).map { ("title-\($0)", "version-\($0)") }
+        source.set(Dictionary(uniqueKeysWithValues: entries), forKey: key)
+        let original = ProfileSettingsTransfer.capture(namespace: nil, defaults: source)
+        for offset in 0..<20 {
+            let reordered = Array(entries[offset...]) + Array(entries[..<offset])
+            source.set(Dictionary(uniqueKeysWithValues: reordered), forKey: key)
+            let captured = ProfileSettingsTransfer.capture(namespace: nil, defaults: source)
+            XCTAssertEqual(captured, original)
+            ProfileSettingsTransfer.apply(captured, namespace: nil, defaults: receiver)
+            XCTAssertEqual(ProfileSettingsTransfer.capture(namespace: nil, defaults: receiver), original)
+            XCTAssertEqual(receiver.dictionary(forKey: key) as? [String: String], Dictionary(uniqueKeysWithValues: entries))
+        }
+        source.set(["title": "changed-version"], forKey: key)
+        XCTAssertNotEqual(ProfileSettingsTransfer.capture(namespace: nil, defaults: source), original)
+    }
+
+    func testHeroSetOrderIsCanonicalButSourceOrderStillMatters() throws {
+        let defaults = makeDefaults()
+        let key = "com.plozz.heroSettings"
+        defaults.set(Data(#"{"randomLibraryKeys":["library-b","library-a"],"sources":["watchlist","continueWatching"]}"#.utf8), forKey: key)
+        let first = ProfileSettingsTransfer.capture(namespace: nil, defaults: defaults)
+        defaults.set(Data(#"{"randomLibraryKeys":["library-a","library-b"],"sources":["watchlist","continueWatching"]}"#.utf8), forKey: key)
+        XCTAssertEqual(ProfileSettingsTransfer.capture(namespace: nil, defaults: defaults), first)
+        let receiver = makeDefaults()
+        ProfileSettingsTransfer.apply(first, namespace: nil, defaults: receiver)
+        XCTAssertEqual(ProfileSettingsTransfer.capture(namespace: nil, defaults: receiver), first)
+        defaults.set(Data(#"{"randomLibraryKeys":["library-a","library-b"],"sources":["continueWatching","watchlist"]}"#.utf8), forKey: key)
+        XCTAssertNotEqual(ProfileSettingsTransfer.capture(namespace: nil, defaults: defaults), first)
+    }
+
+    func testNativeCollectionsRetainTypesOrderAndLegacyCompatibility() throws {
+        let source = makeDefaults()
+        let receiver = makeDefaults()
+        let key = DetailPageSettingsStore.baseKey
+        let values: [String: Any] = [
+            "showsHeaderRatings": false, "maxHeaderRatings": 4,
+            "ratingSourceOrder": ["tmdb", "imdb"],
+            "futureField": [["z": "last", "a": "first"]],
+            "opaque": Data([0xFF, 0x00, 0x42])
+        ]
+        let legacy = try PropertyListSerialization.data(fromPropertyList: [values], format: .binary, options: 0)
+        ProfileSettingsTransfer.applyOne(baseKey: key, blob: legacy, namespace: "viewer", defaults: source)
+        let captured = ProfileSettingsTransfer.capture(namespace: "viewer", defaults: source)
+        let blob = try XCTUnwrap(captured[key])
+        var format = PropertyListSerialization.PropertyListFormat.binary
+        let decoded = try XCTUnwrap(PropertyListSerialization.propertyList(
+            from: blob, options: [], format: &format
+        ) as? [Any])
+        XCTAssertEqual(format, .xml)
+        XCTAssertTrue(NSArray(array: decoded).isEqual(to: [values]), "Existing array-wrapper readers remain compatible")
+        ProfileSettingsTransfer.applyOne(baseKey: key, blob: blob, namespace: "viewer", defaults: receiver)
+        XCTAssertEqual(ProfileSettingsTransfer.capture(namespace: "viewer", defaults: receiver), captured)
+        let actual = try XCTUnwrap(receiver.dictionary(forKey: SettingsKey.scoped(key, namespace: "viewer")))
+        XCTAssertTrue(NSDictionary(dictionary: actual).isEqual(to: values))
+        XCTAssertNil(receiver.object(forKey: key), "The default profile stays untouched")
+        var reordered = values
+        reordered["ratingSourceOrder"] = ["imdb", "tmdb"]
+        source.set(reordered, forKey: SettingsKey.scoped(key, namespace: "viewer"))
+        XCTAssertNotEqual(ProfileSettingsTransfer.capture(namespace: "viewer", defaults: source), captured)
+    }
+
+    func testNativeCollectionWithFractionalDateKeepsLosslessBinaryTransport() throws {
+        let source = makeDefaults()
+        let receiver = makeDefaults()
+        let key = DetailPageSettingsStore.baseKey
+        let value: [String: Any] = ["futureDate": Date(timeIntervalSinceReferenceDate: 123.456789)]
+        source.set(value, forKey: key)
+        let captured = ProfileSettingsTransfer.capture(namespace: nil, defaults: source)
+        let blob = try XCTUnwrap(captured[key])
+        var format = PropertyListSerialization.PropertyListFormat.xml
+        _ = try PropertyListSerialization.propertyList(from: blob, options: [], format: &format)
+        XCTAssertEqual(format, .binary)
+        ProfileSettingsTransfer.apply(captured, namespace: nil, defaults: receiver)
+        let actual = try XCTUnwrap(receiver.dictionary(forKey: key))
+        XCTAssertTrue(NSDictionary(dictionary: actual).isEqual(to: value))
+    }
+
+    func testHeroCanonicalizationPreservesUnknownFieldsAndMalformedValues() throws {
+        let key = "com.plozz.heroSettings"
+        let defaults = makeDefaults()
+        let raw = Data(#"{"randomLibraryKeys":["b","a"],"futureField":{"ordered":["z","a"]},"maxItems":7}"#.utf8)
+        let legacy = try PropertyListSerialization.data(fromPropertyList: [raw], format: .binary, options: 0)
+        ProfileSettingsTransfer.applyOne(baseKey: key, blob: legacy, namespace: nil, defaults: defaults)
+        let applied = try XCTUnwrap(defaults.data(forKey: key))
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: applied) as? [String: Any])
+        XCTAssertEqual(object["randomLibraryKeys"] as? [String], ["a", "b"])
+        XCTAssertEqual((object["futureField"] as? [String: Any])?["ordered"] as? [String], ["z", "a"])
+        XCTAssertEqual(object["maxItems"] as? Int, 7)
+
+        let malformed = Data(#"{"randomLibraryKeys":["b",4,"a"]}"#.utf8)
+        let canonical = try XCTUnwrap(ProfileSettingsTransfer.canonicalize(malformed, baseKey: key) as? Data)
+        XCTAssertEqual(
+            try JSONSerialization.jsonObject(with: canonical) as? NSDictionary,
+            try JSONSerialization.jsonObject(with: malformed) as? NSDictionary
+        )
+    }
+}

@@ -1,0 +1,144 @@
+import Foundation
+import XCTest
+import CoreModels
+@testable import FeatureSyncCloud
+
+final class CloudSyncRestorationTests: XCTestCase {
+    private struct PrimaryState: Encodable {
+        let ledger: SyncLedger
+    }
+
+    private func ledger(_ id: String) -> SyncLedger {
+        var result = SyncLedger()
+        _ = result.reconcileLocal(desired: [id: Data(id.utf8)], now: 1)
+        return result
+    }
+
+    private func configuration(_ file: URL) -> CloudConfigSyncService.Configuration {
+        .init(containerIdentifier: "iCloud.test", stateFileURL: file,
+              isEnabled: { false }, captureRecords: { $0 }, applyRecords: { _ in })
+    }
+
+    func testConstructionDoesNotReadFilesAndRestoreHappensOnce() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let file = folder.appendingPathComponent("primary.json")
+        try JSONEncoder().encode(PrimaryState(ledger: ledger("before"))).write(to: file)
+        let service = CloudConfigSyncService(configuration(file))
+        let initiallyRestored = await service.hasRestoredLocalState
+        XCTAssertFalse(initiallyRestored)
+
+        let expected = ledger("after-construction")
+        try JSONEncoder().encode(PrimaryState(ledger: expected)).write(to: file)
+        let first = try await service.restoredLedgers()
+        XCTAssertEqual(first.count, 1)
+        XCTAssertTrue(try XCTUnwrap(first.first).hasSamePersistedState(as: expected))
+
+        try JSONEncoder().encode(PrimaryState(ledger: ledger("later"))).write(to: file)
+        let second = try await service.restoredLedgers()
+        XCTAssertTrue(try XCTUnwrap(second.first).hasSamePersistedState(as: expected))
+    }
+
+    func testRestoresEveryChannelIncludingLegacyWrappedLedger() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let primaryFile = folder.appendingPathComponent("primary.json")
+        let secondaryFile = folder.appendingPathComponent("secondary.json")
+        let expectedPrimary = ledger("primary")
+        let expectedSecondary = ledger("secondary")
+        try JSONEncoder().encode(PrimaryState(ledger: expectedPrimary)).write(to: primaryFile)
+        try JSONEncoder().encode(PrimaryState(ledger: expectedSecondary)).write(to: secondaryFile)
+        let service = CloudConfigSyncService(configuration(primaryFile), channels: [
+            .init(schema: .mediaStateV1, stateFileURL: secondaryFile,
+                  captureRecords: { $0 }, applyRecords: { _ in })
+        ])
+        let restored = try await service.restoredLedgers()
+        XCTAssertEqual(restored.count, 2)
+        guard restored.count == 2 else { return }
+        XCTAssertTrue(restored[0].hasSamePersistedState(as: expectedPrimary))
+        XCTAssertTrue(restored[1].hasSamePersistedState(as: expectedSecondary))
+    }
+
+    func testDisabledServiceDoesNotRestoreOrCreateFiles() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let file = folder.appendingPathComponent("primary.json")
+        let service = CloudConfigSyncService(configuration(file))
+        let fetched = await service.activate()
+        XCTAssertFalse(fetched, "A disabled service must not report a completed initial restore.")
+        let restored = await service.hasRestoredLocalState
+        XCTAssertFalse(restored)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.path))
+        let initialFetched = await service.activate(initialSetupOnly: true)
+        XCTAssertFalse(initialFetched)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.path))
+    }
+
+    func testInitialSetupFetchIncludesRoutingEssentialsButNotOptionalContent() async {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let extras: [CloudSyncSchemaDescriptor] = [
+            .mediaStateV1, .trackerTokensV1, .providerCredentialsV1, .liveTVStateV1, .liveTVSourcesV1
+        ]
+        let service = CloudConfigSyncService(configuration(folder.appendingPathComponent("config.json")), channels:
+            extras.map { schema in
+                .init(schema: schema, stateFileURL: folder.appendingPathComponent(schema.zoneName),
+                      captureRecords: { $0 }, applyRecords: { _ in })
+            })
+        let zones = await service.initialSetupZoneIDs
+        XCTAssertEqual(Set(zones), Set([
+            CloudSyncSchemaDescriptor.configV3.zoneID, CloudSyncSchemaDescriptor.providerCredentialsV1.zoneID,
+            CloudSyncSchemaDescriptor.liveTVSourcesV1.zoneID
+        ]))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.path))
+        let configActivity = await service.initialSetupActivity(for: CloudSyncSchemaDescriptor.configV3.zoneID)
+        let serverActivity = await service.initialSetupActivity(for: CloudSyncSchemaDescriptor.providerCredentialsV1.zoneID)
+        let sourceActivity = await service.initialSetupActivity(for: CloudSyncSchemaDescriptor.liveTVSourcesV1.zoneID)
+        let guideActivity = await service.initialSetupActivity(for: CloudSyncSchemaDescriptor.liveTVStateV1.zoneID)
+        XCTAssertEqual(configActivity, .profilesAndSettings)
+        XCTAssertEqual(serverActivity, .servers)
+        XCTAssertEqual(sourceActivity, .liveTVSources)
+        XCTAssertNil(guideActivity, "Guide/channel content is not an initial setup stage")
+    }
+
+    func testConcurrentFetchesKeepTheCurrentActivityUntilItsActualCompletion() {
+        var progress = CloudConfigSyncService.InitialSetupFetchProgress()
+        let profileZone = CloudSyncSchemaDescriptor.configV3.zoneID
+        let sourceZone = CloudSyncSchemaDescriptor.liveTVSourcesV1.zoneID
+        let serverZone = CloudSyncSchemaDescriptor.providerCredentialsV1.zoneID
+        XCTAssertNil(progress.activity)
+        progress.begin(profileZone, activity: .profilesAndSettings)
+        progress.begin(sourceZone, activity: .liveTVSources)
+        progress.begin(serverZone, activity: .servers)
+        XCTAssertEqual(progress.activity, .profilesAndSettings)
+        progress.end(serverZone)
+        XCTAssertEqual(progress.activity, .profilesAndSettings, "Other completions must not churn the visible status")
+        progress.end(profileZone)
+        XCTAssertEqual(progress.activity, .liveTVSources, "Show the actual outstanding source fetch")
+        progress.begin(sourceZone, activity: .liveTVSources)
+        progress.end(sourceZone)
+        XCTAssertNil(progress.activity, "Duplicate starts must not leave a phantom loading stage")
+    }
+
+    func testReloadOfAnInactiveServiceReportsUnavailableWithoutTouchingStorage() async {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let service = CloudConfigSyncService(configuration(folder.appendingPathComponent("primary.json")))
+        let result = await service.redownloadFromCloud()
+        XCTAssertEqual(result, .unavailable)
+        let restored = await service.hasRestoredLocalState
+        XCTAssertFalse(restored)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.path))
+    }
+
+    func testInventoryRepairWithoutAnActiveEngineDoesNotTouchCloudOrStorage() async {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        var config = configuration(folder.appendingPathComponent("primary.json"))
+        config.isEnabled = { true }
+        let service = CloudConfigSyncService(config)
+        let result = await service.reconcileServerInventory()
+        XCTAssertFalse(result)
+        let restored = await service.hasRestoredLocalState
+        XCTAssertFalse(restored)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.path))
+    }
+}

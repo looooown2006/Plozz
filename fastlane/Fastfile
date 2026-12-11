@@ -1,0 +1,759 @@
+# Fastfile — App Store Connect automation for Plozz (tvOS + iOS/iPadOS)
+#
+# Authentication uses an App Store Connect API key (no Apple ID / 2FA needed),
+# which is required for unattended runs and CI. Provide these via env vars
+# (see .env.fastlane.example) or your CI secrets:
+#
+#   ASC_KEY_ID       Key ID from App Store Connect > Integrations > App Store Connect API
+#   ASC_ISSUER_ID    Issuer ID from the same page
+#   ASC_KEY_PATH     Path to the downloaded AuthKey_XXXXXX.p8  (keep it OUT of git)
+#
+# Usage (Fastlane installed via Homebrew):
+#   PLOZZ_RELEASE_ID=release/NNN fastlane beta
+#                       # validate catalog entry + build + upload to TestFlight
+#   fastlane build      # archive an .ipa locally, no upload
+#   PLOZZ_RELEASE_ID=release/NNN fastlane release
+#                       # validate catalog entry + build + upload to App Store
+#
+# Both platform binaries use the existing Plozz App Store Connect record and
+# bundle ID. Distribution signing is handled automatically by `build` via
+# -allowProvisioningUpdates + the API key.
+
+require "json"
+require "shellwords"
+require "securerandom"
+require File.expand_path("../tools/lib/apple_build_lease", __dir__)
+require_relative "testflight_pipeline"
+require_relative "screenshot_queue"
+
+APP_IDENTIFIER = "com.thatcube.Plozz"
+APP_NAME       = "Plozz"
+XCODEPROJ      = "Plozz.xcodeproj"
+OUTPUT_DIR     = "build"
+REPO_ROOT      = File.expand_path("..", __dir__)
+RELEASE_TARGETS = [
+  {
+    name: "tvOS",
+    scheme: "Plozz",
+    platform: "appletvos",
+    notes_platform: "tvOS",
+    # The App Store Connect API's own platform name, which differs from the
+    # xcodebuild/altool one above.
+    asc_platform: "TV_OS",
+    output_name: "Plozz-tvOS.ipa",
+    archive_path: File.join(OUTPUT_DIR, "Plozz-tvOS.xcarchive")
+  },
+  {
+    name: "iOS/iPadOS",
+    scheme: "PlozziOS",
+    platform: "ios",
+    notes_platform: "iOS",
+    asc_platform: "IOS",
+    output_name: "Plozz-iOS.ipa",
+    archive_path: File.join(OUTPUT_DIR, "Plozz-iOS.xcarchive")
+  }
+].freeze
+# External TestFlight beta group builds are distributed to (created once in the
+# App Store Connect web UI). The internal group already has access to all builds
+# automatically, so `beta` only has to add + submit for this external one.
+EXTERNAL_GROUP = "Plozz External"
+
+# The host GitHub desktop/CLI app injects safe.bareRepository=explicit via
+# GIT_CONFIG_* env vars, which breaks Swift Package Manager's bare dependency
+# checkouts during xcodebuild. Relax just that one value back to git's default
+# for everything fastlane spawns.
+if ENV["GIT_CONFIG_KEY_0"] == "safe.bareRepository"
+  ENV["GIT_CONFIG_VALUE_0"] = "all"
+end
+ENV["GIT_CONFIG_PARAMETERS"] =
+  [ENV["GIT_CONFIG_PARAMETERS"], "'safe.bareRepository=all'"].compact.reject(&:empty?).join(" ")
+
+def asc_api_key
+  app_store_connect_api_key(
+    key_id: ENV.fetch("ASC_KEY_ID"),
+    issuer_id: ENV.fetch("ASC_ISSUER_ID"),
+    key_filepath: ENV.fetch("ASC_KEY_PATH"),
+    in_house: false
+  )
+end
+
+def swift_package_build_options(target)
+  package_root = ENV.fetch(
+    "PLOZZ_FASTLANE_CLONED_SOURCE_PACKAGES",
+    File.join(REPO_ROOT, ".build", "package-workspaces", "fastlane")
+  )
+  package_cache = ENV.fetch(
+    "PLOZZ_PACKAGE_CACHE_PATH",
+    File.join(Dir.home, "Library", "Caches", "org.swift.swiftpm")
+  )
+  @package_writer_id ||= "#{Process.pid}-#{SecureRandom.hex(8)}"
+  # Gym passes these options to pre-resolution, build settings, and archive.
+  # xcargs reaches only the archive/export commands; duplicating paths there
+  # also makes Xcode 27 reject the archive command.
+  {
+    cloned_source_packages_path: File.expand_path(
+      File.join(package_root, @package_writer_id, target.fetch(:scheme)), REPO_ROOT
+    ),
+    package_cache_path: File.expand_path(package_cache, REPO_ROOT),
+    disable_package_automatic_updates: true,
+    skip_package_repository_fetches: true,
+    skip_package_dependencies_resolution: false
+  }
+end
+
+# App Store Connect rejects any build made with a BETA Xcode / SDK (altool error
+# 90534 "Unsupported SDK or Xcode version"). This machine keeps the beta as the
+# active `xcode-select` toolchain (/Applications/Xcode-beta.app), so an
+# unqualified fastlane run would build with the beta SDK and the upload would be
+# rejected. Point every fastlane build at a RELEASE Xcode automatically so
+# uploads always succeed — no manual `DEVELOPER_DIR` / `xcode-select` dance.
+#
+# Resolution order:
+#   1. An explicit non-beta DEVELOPER_DIR the caller already exported (respected).
+#   2. The conventional release install at /Applications/Xcode.app.
+#   3. The highest-versioned /Applications/Xcode*.app whose name isn't "beta".
+def select_release_xcode
+  beta = ->(path) { path.downcase.include?("beta") }
+
+  # Respect an explicit, non-beta override.
+  if (dd = ENV["DEVELOPER_DIR"]) && !dd.empty?
+    if beta.call(dd)
+      UI.important("DEVELOPER_DIR points at a beta Xcode (#{dd}); overriding with a release Xcode.")
+    else
+      UI.message("Using caller-provided DEVELOPER_DIR: #{dd}")
+      return
+    end
+  end
+
+  candidates = Dir.glob("/Applications/Xcode*.app").reject { |p| beta.call(p) }
+  # Prefer the canonical release path, then fall back to the newest remaining.
+  chosen = candidates.find { |p| p == "/Applications/Xcode.app" }
+  chosen ||= candidates.sort.last
+
+  unless chosen
+    UI.user_error!("No release Xcode found in /Applications (only a beta is installed). " \
+                   "Install a release Xcode — App Store Connect rejects beta-SDK builds.")
+  end
+
+  developer_dir = File.join(chosen, "Contents", "Developer")
+  ENV["DEVELOPER_DIR"] = developer_dir
+  version = `DEVELOPER_DIR=#{developer_dir.shellescape} xcodebuild -version 2>/dev/null`.strip.gsub("\n", " ")
+  UI.success("Building with release Xcode: #{chosen} (#{version})")
+end
+
+# Compare numeric components, never decimal floats or truncated integers.
+def release_build_components(value)
+  text = value.to_s
+  unless text.match?(/\A[1-9][0-9]{0,3}(?:\.(?:0|[1-9][0-9]?)){0,2}\z/)
+    UI.user_error!("Invalid release build: #{text}")
+  end
+  (text.split(".").map(&:to_i) + [0, 0]).first(3)
+end
+
+def release_build_tag(value)
+  release_build_components(value)
+  parts = value.to_s.split(".")
+  (["release/#{format('%03d', parts.first.to_i)}"] + parts.drop(1)).join(".")
+end
+
+# Query unmodified ASC strings: latest_testflight_build_number truncates dotted
+# values. Check every page and both platforms before accepting the catalog's build.
+def next_build_number
+  asc_api_key
+  app = Spaceship::ConnectAPI::App.find(APP_IDENTIFIER)
+  UI.user_error!("Plozz App Store Connect record not found") unless app
+  builds = Spaceship::ConnectAPI.get_builds(
+    filter: { app: app.id, "preReleaseVersion.version" => marketing_version },
+    includes: "preReleaseVersion", limit: 200
+  ).all_pages.flat_map(&:to_models)
+  platforms = RELEASE_TARGETS.map { |target| target.fetch(:asc_platform) }
+  latest = builds.select { |build| platforms.include?(build.platform) }
+                 .map { |build| release_build_components(build.version) }.max || [0, 0, 0]
+  selected = if ENV["PLOZZ_RELEASE_ID"].to_s.strip.empty?
+               (latest.first + 1).to_s
+             else
+               release_notes_entry.fetch("build").to_s
+             end
+  unless (release_build_components(selected) <=> latest) == 1
+    UI.user_error!("Selected build #{selected} must be newer than the existing TestFlight builds on both platforms.")
+  end
+  selected
+end
+
+# Refuse to archive a distribution build with no crash-reporting endpoint.
+#
+# The DSN is read at runtime from Info.plist; when it is empty the app installs a
+# NoopCrashReporter and every crash a tester hits is lost with no trace. That is
+# invisible from the outside — the Settings toggle simply shows as unavailable —
+# so even testers who opt in can't send reports.
+#
+# tools/generate-project.sh reads the DSN from the environment or .env.fastlane,
+# so this checks both. Set PLOZZ_ALLOW_NO_CRASH_REPORTING=1 to ship anyway.
+# tools/generate-project.sh reads the DSN from the environment, the per-worktree
+# .env.fastlane, or the machine-wide ~/.config/plozz/env — so this checks the
+# same places, in the same order. Set PLOZZ_ALLOW_NO_CRASH_REPORTING=1 to ship
+# anyway.
+def crash_reporting_dsn
+  dsn = ENV["PLOZZ_SENTRY_DSN"].to_s.strip
+  return dsn unless dsn.empty?
+
+  candidates = [
+    ENV["PLOZZ_ENV_FILE"],
+    File.expand_path("../.env.fastlane", __dir__),
+    File.join(ENV["XDG_CONFIG_HOME"] || File.join(Dir.home, ".config"), "plozz", "env")
+  ].compact.reject(&:empty?)
+
+  candidates.each do |path|
+    next unless File.exist?(path)
+    line = File.readlines(path).grep(/^\s*PLOZZ_SENTRY_DSN=/).last
+    next unless line
+    value = line.split("=", 2).last.to_s.strip.gsub(/\A["']|["']\z/, "")
+    return value unless value.empty?
+  end
+  ""
+end
+
+def require_crash_reporting_dsn
+  return unless crash_reporting_dsn.empty?
+
+  if ENV["PLOZZ_ALLOW_NO_CRASH_REPORTING"].to_s == "1"
+    UI.important("No PLOZZ_SENTRY_DSN — shipping WITHOUT crash reporting (override set).")
+    return
+  end
+
+  config_path = File.join(
+    ENV["XDG_CONFIG_HOME"] || File.join(Dir.home, ".config"), "plozz", "env"
+  )
+  UI.user_error!(
+    "No crash-reporting endpoint (PLOZZ_SENTRY_DSN) for this distribution build.\n" \
+    "Testers' crashes would be discarded on-device with no record.\n\n" \
+    "Put the Sentry DSN in the machine-wide env file, which survives worktrees:\n" \
+    "  #{config_path}\n" \
+    "  PLOZZ_SENTRY_DSN=https://<key>@o<org>.ingest.<region>.sentry.io/<project>\n\n" \
+    "To ship blind anyway: PLOZZ_ALLOW_NO_CRASH_REPORTING=1 fastlane beta --env fastlane"
+  )
+end
+
+def require_sentry_symbols
+  sh("cd .. && python3 tools/upload-sentry-symbols.py --check")
+end
+
+def upload_sentry_symbols
+  RELEASE_TARGETS.each do |target|
+    archive = File.join(REPO_ROOT, target[:archive_path])
+    sh("cd .. && python3 tools/upload-sentry-symbols.py #{archive.shellescape}")
+  end
+end
+
+# Apple keeps one version series while Plozz publishes dated, numbered
+# releases. The committed catalog, not the clock, owns both identities.
+def marketing_version
+  @marketing_version ||= begin
+    tool = File.join(REPO_ROOT, "tools", "release-notes.py")
+    arguments = ["python3", tool, "identity"]
+    release_id = ENV["PLOZZ_RELEASE_ID"].to_s.strip
+    override = ENV["PLOZZ_MARKETING_VERSION"].to_s.strip
+    arguments += ["--release-id", release_id] unless release_id.empty?
+    arguments += ["--version", override] unless override.empty?
+    JSON.parse(sh(arguments.shelljoin)).fetch("marketingVersion")
+  end
+end
+
+# App Store version records whose version string can still be edited. Anything
+# else (in review, live, pending release) is frozen, so a new record has to be
+# created rather than the existing one renamed.
+EDITABLE_VERSION_STATES = %w[
+  PREPARE_FOR_SUBMISSION
+  DEVELOPER_REJECTED
+  REJECTED
+  METADATA_REJECTED
+  INVALID_BINARY
+].freeze
+
+# Points each platform's App Store version record at `version`, creating one when
+# the platform has none yet.
+#
+# App Store Review rejects a submission whose version record disagrees with the
+# binary's CFBundleShortVersionString. A deliberate Apple-version change must
+# update those records too, so `release` does it as part of shipping.
+#
+# TestFlight ignores these records entirely, which is why `beta` doesn't call it.
+def sync_app_store_versions(version)
+  key = asc_api_key
+  Spaceship::ConnectAPI.auth(
+    key_id: key[:key_id],
+    issuer_id: key[:issuer_id],
+    key: OpenSSL::PKey::EC.new(key[:key])
+  )
+  app = Spaceship::ConnectAPI::App.find(APP_IDENTIFIER)
+  UI.user_error!("App #{APP_IDENTIFIER} not found in App Store Connect") if app.nil?
+
+  existing = app.get_app_store_versions
+  RELEASE_TARGETS.each do |target|
+    platform = target[:asc_platform]
+    record = existing.find { |v| v.platform == platform }
+
+    if record.nil?
+      create_app_store_version(app_id: app.id, platform: platform, version: version)
+      UI.success("#{target[:name]}: created App Store version #{version}")
+      next
+    end
+
+    if record.version_string == version
+      UI.message("#{target[:name]}: App Store version already #{version}")
+      next
+    end
+
+    unless EDITABLE_VERSION_STATES.include?(record.app_store_state)
+      # The current record is frozen (in review / live), so renaming it would be
+      # rejected. A fresh record is the correct next version.
+      create_app_store_version(app_id: app.id, platform: platform, version: version)
+      UI.success(
+        "#{target[:name]}: #{record.version_string} is #{record.app_store_state}; " \
+        "created a new App Store version #{version}"
+      )
+      next
+    end
+
+    Spaceship::ConnectAPI.tunes_request_client.patch(
+      "v1/appStoreVersions/#{record.id}",
+      data: {
+        type: "appStoreVersions",
+        id: record.id,
+        attributes: { versionString: version }
+      }
+    )
+    UI.success("#{target[:name]}: App Store version #{record.version_string} -> #{version}")
+  end
+end
+
+# Creates an App Store version record for one platform.
+#
+# Uses the raw endpoint deliberately: Spaceship exposes no create helper for
+# `appStoreVersions`, and this is also the only route that can add a platform the
+# App Store Connect UI won't (its universal-purchase flow is iOS-anchored, so an
+# app record created tvOS-only offers no way to add iOS).
+def create_app_store_version(app_id:, platform:, version:)
+  Spaceship::ConnectAPI.tunes_request_client.post(
+    "v1/appStoreVersions",
+    data: {
+      type: "appStoreVersions",
+      attributes: { platform: platform, versionString: version },
+      relationships: { app: { data: { type: "apps", id: app_id } } }
+    }
+  )
+end
+
+def apply_queued_store_screenshots
+  %w[pending-store-screenshots.json pending-duo-screenshots.json].each do |manifest|
+    queue = PlozzScreenshotQueue::Queue.new(
+      client: PlozzScreenshotQueue::Client.new(Spaceship::ConnectAPI.tunes_request_client),
+      manifest_path: File.join(__dir__, manifest),
+      state_directory: File.join(ENV.fetch("XDG_STATE_HOME", File.join(Dir.home, ".local", "state")),
+                                 "plozz", "app-store-screenshots")
+    )
+    UI.success(queue.apply(marketing_version))
+  end
+rescue PlozzScreenshotQueue::Failure => error
+  UI.user_error!("App Store screenshot queue: #{error.message}. Uploaded binaries are retained; do not reupload them.")
+end
+
+desc "Apply queued screenshots to the selected editable App Store version without uploading binaries"
+lane :apply_queued_screenshots do
+  asc_api_key
+  release_notes_entry
+  apply_queued_store_screenshots
+end
+
+# The committed catalog is the sole release-note source for the app, TestFlight,
+# GitHub releases, and App Store metadata. A stable release id is explicit so two
+# builds shipped under the same Apple version cannot select the wrong entry.
+def release_notes_entry
+  @release_notes_entry ||= begin
+    release_id = ENV["PLOZZ_RELEASE_ID"].to_s.strip
+    if release_id.empty?
+      UI.user_error!(
+        "PLOZZ_RELEASE_ID is required for distribution builds.\n" \
+        "Select a committed App/Resources/ReleaseNotes.json entry, for example:\n" \
+        "  PLOZZ_RELEASE_ID=release/030 fastlane beta --env fastlane"
+      )
+    end
+
+    catalog_path = File.expand_path("../App/Resources/ReleaseNotes.json", __dir__)
+    validator = File.expand_path("../tools/release-notes.py", __dir__)
+    sh(
+      "#{validator.shellescape} --catalog #{catalog_path.shellescape} validate " \
+      "--release-id #{release_id.shellescape} --version #{marketing_version.shellescape}"
+    )
+    catalog = JSON.parse(File.read(catalog_path))
+    catalog.fetch("releases").find { |entry| entry.fetch("id") == release_id }
+  rescue JSON::ParserError, KeyError => e
+    UI.user_error!("Invalid release-notes catalog: #{e.message}")
+  end
+end
+
+def release_notes_text(entry, platform, empty_text: nil)
+  blocks = entry.fetch("sections").filter_map do |section|
+    visible = section.fetch("items").filter_map do |item|
+      if item.is_a?(String)
+        item
+      elsif item.is_a?(Hash)
+        platforms = item["platforms"]
+        item.fetch("text") if platforms.nil? || platforms.include?(platform)
+      end
+    end
+    next if visible.empty?
+
+    "#{section.fetch('category')}\n#{visible.map { |item| "• #{item}" }.join("\n")}"
+  end
+  text = blocks.empty? ? empty_text : blocks.join("\n\n")
+  return text if text.nil? || !entry.key?("marketingVersion")
+
+  "Plozz #{entry.fetch('version')} (#{entry.fetch('build')})\n\n#{text}"
+end
+
+def github_release_notes(entry)
+  notes = RELEASE_TARGETS.to_h do |target|
+    [
+      target[:name],
+      release_notes_text(
+        entry,
+        target[:notes_platform],
+        empty_text: "No changes for this platform in this build."
+      )
+    ]
+  end
+  distinct = notes.values.uniq
+  return distinct.first if distinct.one?
+
+  notes.map { |name, text| "## #{name}\n\n#{text}" }.join("\n\n")
+end
+
+def validate_release_notes_build(entry, build_number)
+  validator = File.expand_path("../tools/release-notes.py", __dir__)
+  catalog_path = File.expand_path("../App/Resources/ReleaseNotes.json", __dir__)
+  sh(
+    "#{validator.shellescape} --catalog #{catalog_path.shellescape} validate " \
+    "--release-id #{entry.fetch('id').shellescape} " \
+    "--version #{marketing_version.shellescape} --build #{build_number}"
+  )
+end
+
+def release_artifact_jobs(entry, notes_by_target)
+  RELEASE_TARGETS.map do |target|
+    PlozzTestflightPipeline.job(
+      name: target[:name],
+      app_identifier: APP_IDENTIFIER,
+      platform: target[:platform],
+      ipa: File.join(REPO_ROOT, OUTPUT_DIR, target[:output_name]),
+      version: marketing_version,
+      release_version: entry.fetch("version"),
+      release_id: entry.fetch("id"),
+      build_number: ENV.fetch("PLOZZ_BUILD_NUMBER"),
+      notes: notes_by_target.fetch(target[:name]),
+      group: EXTERNAL_GROUP
+    )
+  end
+end
+
+# Tags the shipped commit `release/<build>` and opens a GitHub Release with an
+# auto changelog (commits since the previous release tag) plus the tester notes.
+# Best-effort: a missing/failed `gh` or git push warns but never fails the ship —
+# the upload already succeeded by the time this runs.
+#
+# `build_number` is the exact CFBundleVersion that was uploaded. The first
+# component is zero-padded; hotfix components remain intact (`release/051.1`).
+#
+# Uploads create prereleases, not proof of public availability. App Store
+# uploads reuse existing releases; the scheduled sync owns stable and Latest.
+# Tagging is not allowed to fail the lane — by the time it runs the build is
+# already uploaded, and a non-zero exit would invite a re-run that uploads twice.
+# But it is also not allowed to disappear, which is what happened to builds 25 and
+# 26: a `UI.important` five minutes into a ten-minute log is not a report anyone
+# reads. Failures are collected here and re-printed as the LAST thing the lane
+# says, with the command to finish the job by hand.
+def note_release_tagging_failure(message, manual_command)
+  @release_tagging_failures ||= []
+  @release_tagging_failures << [message, manual_command]
+  UI.error(message)
+  nil
+end
+
+def report_release_tagging_failures
+  return if @release_tagging_failures.nil? || @release_tagging_failures.empty?
+
+  UI.error("─" * 72)
+  UI.error("ACTION REQUIRED — the build shipped, but its release tag did not.")
+  @release_tagging_failures.each do |message, command|
+    UI.error("  • #{message}")
+    UI.error("    run: #{command}")
+  end
+  UI.error("─" * 72)
+  @release_tagging_failures = []
+end
+
+def tag_github_release(build_number, notes, testflight, release_version)
+  return UI.important("No build number available; skipping release tag.") if build_number.nil? || build_number.to_s.strip.empty?
+
+  # APPEND the override rather than `||=`-ing it. The host injects
+  # `safe.bareRepository=explicit` (and credential helpers) into this variable, so
+  # it is never nil and `||=` was silently a no-op — the override this line exists
+  # to apply never applied. Later entries win, so appending both overrides the
+  # restriction and preserves the credentials sharing the variable.
+  #
+  # This is a latent correctness fix, not a proven cause of the missing 025/026
+  # tags: a *linked worktree* is not a bare repo, so `explicit` does not actually
+  # block git here (verified). Why those two tags never appeared is unknown — the
+  # likeliest explanation is that they were uploaded outside `fastlane beta`. The
+  # reporting below is the part that makes the next occurrence visible.
+  ENV["GIT_CONFIG_PARAMETERS"] =
+    [ENV["GIT_CONFIG_PARAMETERS"], "'safe.bareRepository=all'"]
+      .compact.reject(&:empty?).join(" ")
+  ident = "-c user.name='Brandon Moore' -c user.email='16313090+thatcube@users.noreply.github.com'"
+  tag = release_build_tag(build_number)
+
+  begin
+    current = release_build_components(build_number)
+    unless sh("cd .. && git ls-remote --refs origin refs/tags/#{tag}").strip.empty?
+      sh("cd .. && git fetch --no-tags origin refs/tags/#{tag}:refs/tags/#{tag}")
+    end
+    tags = sh("cd .. && git tag --list 'release/*'").lines.map(&:strip)
+    previous = tags.filter_map do |candidate|
+      next unless candidate.match?(/\Arelease\/[0-9]{3,4}(?:\.[0-9]{1,2}){0,2}\z/)
+      number = candidate.delete_prefix("release/").split(".").map(&:to_i).join(".")
+      parts = release_build_components(number)
+      [parts, candidate] if (parts <=> current) == -1
+    end.max_by(&:first)
+    prev_tag = previous&.last
+    if tags.include?(tag)
+      sh("cd .. && test \"$(git rev-parse 'refs/tags/#{tag}^{commit}')\" = \"$(git rev-parse HEAD)\"")
+    else
+      sh("cd .. && git #{ident} tag -a #{tag} -m 'Plozz build #{build_number}'")
+    end
+    sh("cd .. && git push origin refs/tags/#{tag}")
+  rescue => e
+    return note_release_tagging_failure(
+      "Tagging #{tag} failed: #{e.message}",
+      "cd #{Dir.pwd}/.. && git #{ident} tag -a #{tag} -m 'TestFlight build #{build_number}' && git push origin #{tag}"
+    )
+  end
+  unless testflight
+    begin
+      # Preserve a beta release (including its assets) or an already stable one.
+      # A new prerelease still triggers the existing unsigned-IPA workflow.
+      existing = sh("cd .. && gh api --paginate 'repos/{owner}/{repo}/releases?per_page=100' " \
+                    "--jq '.[] | select(.tag_name == \"#{tag}\") | .tag_name'").strip
+      return if existing == tag
+    rescue => e
+      return note_release_tagging_failure("Checking the GitHub release for #{tag} failed: #{e.message}",
+                                          "gh release view #{tag}")
+    end
+  end
+
+  changelog =
+    if prev_tag
+      (sh("cd .. && git log --no-merges --pretty='- %s' #{prev_tag}..#{tag}").strip)
+    else
+      "- Initial tagged release."
+    end
+  changelog = "- (no changes recorded)" if changelog.empty?
+
+  version = "#{release_version} (#{build_number})"
+  date = Time.now.strftime("%Y-%m-%d")
+  body = +"Plozz #{version} — #{date}\nApple version #{marketing_version}, build #{build_number}\n"
+  body << "\n#{testflight ? 'What to Test' : 'Upload notes'}:\n#{notes.strip}\n" unless notes.strip.empty?
+  body << "\nChanges:\n#{changelog}\n"
+
+  require "tempfile"
+  file = Tempfile.new(["release-#{build_number}", ".md"])
+  file.write(body)
+  file.close
+  flag = "--prerelease"
+  begin
+    sh("cd .. && gh release create #{tag} --verify-tag --title #{version.shellescape} --notes-file #{file.path.shellescape} #{flag}")
+    UI.success("Created GitHub pre-release #{tag} (#{version})")
+  rescue => e
+    note_release_tagging_failure(
+      "GitHub release for #{tag} failed: #{e.message} (the tag IS pushed)",
+      "cd #{Dir.pwd}/.. && gh release create #{tag} --verify-tag --title #{version.shellescape} #{flag}"
+    )
+  ensure
+    file.unlink
+  end
+end
+
+desc "Regenerate the Xcode project from project.yml via XcodeGen"
+lane :generate_project do
+  AppleBuildLease.with_shared("plozz/fastlane/generate-project") do
+  # generate-project.sh runs xcodegen and bakes the build number (PLOZZ_BUILD_NUMBER
+  # override, else git commit count) into CFBundleVersion so it's never missed.
+  sh("cd .. && ./tools/generate-project.sh")
+  end
+end
+
+desc "Archive signed tvOS and universal iOS/iPadOS App Store .ipa files"
+lane :build do |options|
+  AppleBuildLease.with_shared("plozz/fastlane/build") do
+  # App Store Connect rejects beta-SDK builds, and this machine's active toolchain
+  # is the Xcode beta — force a release Xcode before anything compiles.
+  select_release_xcode
+
+  # Crash reporting is only *possible* when a DSN is baked in — without one the
+  # app installs a NoopCrashReporter and every tester crash is lost silently.
+  # Distribution builds are exactly the ones we can't debug over a cable, so
+  # refuse to ship one blind.
+  require_crash_reporting_dsn
+
+  # Validate the selected build against TestFlight before baking the same exact
+  # identity into both apps and Top Shelf. Unselected archives use the next integer.
+  # Apple version stays on the catalog's selected series unless deliberately
+  # changed; the selected entry separately owns the displayed Plozz version.
+  build_number = next_build_number
+  ENV["PLOZZ_BUILD_NUMBER"] = build_number.to_s
+  UI.message("Using build number #{build_number} (CFBundleVersion)")
+  unless ENV["PLOZZ_RELEASE_CHANNEL"].to_s.strip.empty?
+    validate_release_notes_build(release_notes_entry, build_number)
+  end
+
+  # Pin the Apple version across both archives and their extensions.
+  ENV["PLOZZ_MARKETING_VERSION"] = marketing_version
+  UI.message("Using marketing version #{marketing_version} (CFBundleShortVersionString)")
+
+  # Let Xcode create/download the distribution certificate and provisioning
+  # profile on first run, authenticating with the same App Store Connect API key.
+  prov_args = "-allowProvisioningUpdates"
+  if ENV["ASC_KEY_ID"] && ENV["ASC_ISSUER_ID"] && ENV["ASC_KEY_PATH"]
+    prov_args += " -authenticationKeyPath #{ENV['ASC_KEY_PATH'].shellescape}" \
+                 " -authenticationKeyID #{ENV['ASC_KEY_ID'].shellescape}" \
+                 " -authenticationKeyIssuerID #{ENV['ASC_ISSUER_ID'].shellescape}"
+  end
+  RELEASE_TARGETS.each do |target|
+    UI.header("Archiving #{target[:name]}")
+    generate_project
+    build_app(
+      project: XCODEPROJ,
+      scheme: target[:scheme],
+      configuration: "Release",
+      export_method: "app-store",
+      output_directory: OUTPUT_DIR,
+      output_name: target[:output_name],
+      archive_path: target[:archive_path],
+      clean: false,
+      xcargs: prov_args,
+      **swift_package_build_options(target)
+    )
+    apps = Dir[File.join(REPO_ROOT, target[:archive_path], "Products", "Applications", "*.app")]
+    UI.user_error!("Expected one archived app for #{target[:name]}") unless apps.length == 1
+    sh("cd .. && python3 tools/validate-disc-runtime.py --app #{apps.first.shellescape}")
+  end
+  end
+end
+
+desc "Build and upload tvOS plus iOS/iPadOS to TestFlight"
+lane :beta do
+  AppleBuildLease.with_shared("plozz/fastlane/beta") do
+  require_sentry_symbols
+  api_key = asc_api_key
+  # Archive provenance only: the same binary may later ship on the App Store.
+  ENV["PLOZZ_RELEASE_CHANNEL"] = "testflight"
+  entry = release_notes_entry
+  ENV["PLOZZ_RELEASE_ID"] = entry.fetch("id")
+  notes_by_target = RELEASE_TARGETS.to_h do |target|
+    authored = release_notes_text(entry, target[:notes_platform])
+    if authored.nil?
+      UI.important(
+        "#{target[:name]} has no notes in #{entry.fetch('id')}; " \
+        "using the TestFlight no-change fallback."
+      )
+    end
+    [
+      target[:name],
+      authored || release_notes_text(
+        entry, target[:notes_platform],
+        empty_text: "No changes for this platform in this build."
+      )
+    ]
+  end
+  build
+  jobs = release_artifact_jobs(entry, notes_by_target)
+  # Check BOTH exported binaries before starting either irreversible upload.
+  PlozzTestflightPipeline.validate_jobs!(jobs)
+  upload_sentry_symbols
+  begin
+    outcomes = PlozzTestflightPipeline.upload_all(
+      jobs: jobs,
+      api_key: api_key,
+      output_root: File.join(REPO_ROOT, ".build", "testflight-uploads")
+    )
+    outcomes.each { |outcome| UI.success(PlozzTestflightPipeline.describe(outcome)) }
+  rescue PlozzTestflightPipeline::Failure => e
+    UI.user_error!(e.message)
+  end
+
+  # Tag the shipped commit and open a GitHub PRE-release (TestFlight beta) with the
+  # changelog + tester notes.
+  tag_github_release(
+    ENV["PLOZZ_BUILD_NUMBER"],
+    github_release_notes(entry),
+    true,
+    entry.fetch("version")
+  )
+  report_release_tagging_failures
+  end
+end
+
+desc "Build and upload tvOS plus iOS/iPadOS to the App Store"
+lane :release do
+  AppleBuildLease.with_shared("plozz/fastlane/release") do
+  require_sentry_symbols
+  api_key = asc_api_key
+  ENV["PLOZZ_RELEASE_CHANNEL"] = "production"
+  entry = release_notes_entry
+  ENV["PLOZZ_RELEASE_ID"] = entry.fetch("id")
+  notes_by_target = RELEASE_TARGETS.to_h do |target|
+    notes = release_notes_text(entry, target[:notes_platform])
+    if notes.nil?
+      UI.user_error!(
+        "#{target[:name]} has no authored release notes in #{entry.fetch('id')}. " \
+        "Add a shared item or one targeted to #{target[:notes_platform]} before " \
+        "uploading to the App Store."
+      )
+    end
+    [target[:name], notes]
+  end
+  build
+  PlozzTestflightPipeline.validate_jobs!(release_artifact_jobs(entry, notes_by_target))
+  upload_sentry_symbols
+  # Keep every platform's App Store version record in step with the binaries
+  # being uploaded. This is independent of the Plozz display release.
+  sync_app_store_versions(marketing_version)
+  RELEASE_TARGETS.each do |target|
+    notes = notes_by_target.fetch(target[:name])
+    UI.header("Uploading #{target[:name]} to App Store Connect")
+    upload_to_app_store(
+      api_key: api_key,
+      app_identifier: APP_IDENTIFIER,
+      platform: target[:platform],
+      ipa: File.join(OUTPUT_DIR, target[:output_name]),
+      submit_for_review: false,
+      skip_metadata: false,
+      skip_screenshots: true,
+      release_notes: { "en-US" => notes },
+      precheck_include_in_app_purchases: false,
+      force: true
+    )
+  end
+
+  apply_queued_store_screenshots
+
+  # This is an upload, not public availability. Keep existing releases intact
+  # and never promote a new one before the App Store status confirms delivery.
+  tag_github_release(
+    ENV["PLOZZ_BUILD_NUMBER"],
+    github_release_notes(entry),
+    false,
+    entry.fetch("version")
+  )
+  report_release_tagging_failures
+  end
+end

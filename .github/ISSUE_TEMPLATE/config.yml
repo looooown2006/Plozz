@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Download Plozz on the App Store
+    url: https://apps.apple.com/app/plozz-player/id6782668147
+    about: Install Plozz Player on Apple TV, iPhone or iPad.
+  - name: Support Plozz
+    url: https://github.com/sponsors/thatcube
+    about: Plozz is free forever — donations toward upkeep are welcome (and optional).
