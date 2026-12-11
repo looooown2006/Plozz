@@ -82,7 +82,7 @@ public actor HomeContentPager {
             try Task.checkCancellation()
             return Snapshot(
                 items: items, hasMore: false, failures: [:],
-                groups: Dictionary(uniqueKeysWithValues: sources.indices.map { (sources[$0], cursors[$0].emitted) }),
+                groups: Dictionary(uniqueKeysWithValues: self.sources.indices.map { (self.sources[$0], self.cursors[$0].emitted) }),
                 continuingSources: []
             )
         }

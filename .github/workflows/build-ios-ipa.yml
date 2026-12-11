@@ -23,9 +23,9 @@ on:
   workflow_dispatch:
     inputs:
       runner:
-        description: "macOS runner label (default: macos-26)"
+        description: "macOS runner label (default: macos-15)"
         type: string
-        default: "macos-26"
+        default: "macos-15"
         required: false
       run_tests:
         description: "Run PersonalMediaExtensionsTests before archiving"
@@ -51,7 +51,7 @@ env:
 jobs:
   build-ios-ipa:
     name: Test & Build Unsigned iOS IPA
-    runs-on: ${{ inputs.runner || 'macos-26' }}
+    runs-on: ${{ inputs.runner || 'macos-15' }}
     timeout-minutes: 90
 
     steps:
@@ -101,29 +101,26 @@ jobs:
           fi
           printf '// Intentionally empty for unsigned CI build (zero hardcoded secrets).\n' > Config/Secrets.local.xcconfig
 
-      - name: Run PersonalMediaExtensionsTests (Swift Package)
+      - name: Run PersonalMediaExtensionsTests (iOS Simulator)
         if: ${{ inputs.run_tests != false }}
         run: |
           set -euo pipefail
-          mkdir -p .build/SourcePackages
-          if swift test --filter PersonalMediaExtensionsTests 2>&1 | tee .build/swift-test.log; then
-            echo "PersonalMediaExtensionsTests passed via swift test."
-          else
-            echo "Falling back to iOS Simulator xcodebuild test against Package.swift..."
-            SIM_DEST="$(xcrun simctl list devices available iPhone | awk -F '[()]' '/iPhone/{print "platform=iOS Simulator,id=" $2; exit}')"
-            if [ -z "$SIM_DEST" ]; then
-              SIM_DEST="generic/platform=iOS Simulator"
-            fi
-            xcodebuild test \
-              -scheme Plozz-Package \
-              -only-testing:PersonalMediaExtensionsTests \
-              -destination "$SIM_DEST" \
-              -derivedDataPath "$PWD/.build/DerivedDataTests" \
-              -clonedSourcePackagesDirPath "$PWD/.build/SourcePackages" \
-              CODE_SIGNING_ALLOWED=NO \
-              COMPILER_INDEX_STORE_ENABLE=NO \
-              ONLY_ACTIVE_ARCH=YES
+          mkdir -p .build/SourcePackages .build/artifacts
+          SIM_DEST="$(xcrun simctl list devices available iPhone | awk -F '[()]' '/iPhone/{print "platform=iOS Simulator,id=" $2; exit}')"
+          if [ -z "$SIM_DEST" ]; then
+            SIM_DEST="generic/platform=iOS Simulator"
           fi
+          echo "Running PersonalMediaExtensionsTests on destination: $SIM_DEST"
+          xcodebuild test \
+            -scheme Plozz-Package \
+            -only-testing:PersonalMediaExtensionsTests \
+            -destination "$SIM_DEST" \
+            -derivedDataPath "$PWD/.build/DerivedDataTests" \
+            -clonedSourcePackagesDirPath "$PWD/.build/SourcePackages" \
+            CODE_SIGNING_ALLOWED=NO \
+            COMPILER_INDEX_STORE_ENABLE=NO \
+            ONLY_ACTIVE_ARCH=YES \
+            2>&1 | tee .build/artifacts/xcodebuild-tests.log
 
       - name: Generate Xcode project
         run: |
