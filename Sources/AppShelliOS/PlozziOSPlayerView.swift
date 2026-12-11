@@ -5,6 +5,9 @@ import CoreNetworking
 import AppRuntime
 import FeatureHomeCore
 import FeaturePlayback
+import FeatureAppleAI
+import FeatureDanmaku
+import FeaturePersonalMedia
 import SwiftUI
 
 struct PlozziOSPlaybackRequest: Identifiable {
@@ -70,6 +73,7 @@ struct PlozziOSPlayerView: View {
     @State private var activeItem: MediaItem?
     @State private var activePlaylist: VideoPlaylistPlaybackContext?
     @State private var presentsVersions = false
+    @State private var presentsEnhancementTools = false
     @State private var announcedSDRPlayer: UUID?
     @State private var playbackStatus = TransientStatusPresenter()
     @State private var versionChoice = PlaybackVersionChoiceModel()
@@ -120,6 +124,29 @@ struct PlozziOSPlayerView: View {
                 if versionChoice.prompt == nil, viewModel.phase == .ready, !viewModel.showBringUpSpinner,
                    (!viewModel.isDiscMenuPlayback ||
                     viewModel.videoEngine.discMenu.map({ !$0.presentsMenu }) ?? true) {
+                    let currentItem = activeItem ?? request.item
+                    PlayerEnhancementOverlay(
+                        mediaID: currentItem.id,
+                        mediaTitle: currentItem.title,
+                        currentTime: viewModel.controls.currentSeconds,
+                        isPaused: viewModel.controls.intendsPause,
+                        onSetPlaybackSpeed: { speed in
+                            viewModel.setPlaybackSpeed(speed)
+                        },
+                        duration: viewModel.controls.duration,
+                        seriesID: currentItem.seriesID,
+                        onSeekBy: { delta in
+                            let target = max(0, viewModel.controls.currentSeconds + delta)
+                            Task { @MainActor in await viewModel.seek(to: target) }
+                        },
+                        onSeekTo: { target in
+                            Task { @MainActor in await viewModel.seek(to: max(0, target)) }
+                        },
+                        onTogglePlayPause: {
+                            viewModel.togglePlayPause()
+                        }
+                    )
+                    .id(playerIdentity)
                     PlozziOSPlayerControlsOverlay(
                         viewModel: viewModel,
                         keyboardActions: keyboardActions,
@@ -129,6 +156,29 @@ struct PlozziOSPlayerView: View {
                         onClose: { dismiss() }
                     )
                     .id(playerIdentity)
+                    VStack {
+                        HStack {
+                            if appModel.settings.diagnostics.settings.isEnabled {
+                                DiagnosticsConsoleView(mode: .hud)
+                                    .allowsHitTesting(false)
+                            }
+                            Spacer()
+                            Button {
+                                presentsEnhancementTools = true
+                            } label: {
+                                Label("增强", systemImage: "slider.horizontal.3")
+                                    .font(.caption.weight(.semibold))
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .background(.ultraThinMaterial, in: Capsule())
+                            }
+                            .foregroundStyle(.white)
+                            .accessibilityLabel("播放增强工具")
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.top, 56)
+                        Spacer()
+                    }
                 } else if versionChoice.prompt == nil {
                     closeButton
                 }
@@ -154,6 +204,9 @@ struct PlozziOSPlayerView: View {
             isPresented = true
         }
         .onDisappear {
+            if let viewModel {
+                recordHistorySnapshot(for: activeItem ?? request.item, viewModel: viewModel)
+            }
             isPresented = false
             keyboardActions.clear()
             versionChoice.cancel()
@@ -255,6 +308,21 @@ struct PlozziOSPlayerView: View {
                 onSelect: switchVersion
             )
         }
+        .plozzSheet(isPresented: $presentsEnhancementTools) {
+            let item = activeItem ?? request.item
+            PlozziOSPlayerToolsSheet(
+                mediaID: item.id,
+                mediaTitle: item.title,
+                currentTime: viewModel?.controls.currentSeconds ?? 0,
+                duration: viewModel?.controls.duration ?? 0,
+                onSeekTo: { seconds in
+                    guard let vm = viewModel else { return }
+                    Task { @MainActor in await vm.seek(to: max(0, seconds)) }
+                },
+                onDismiss: { presentsEnhancementTools = false }
+            )
+            .presentationDetents([.medium, .large])
+        }
         .onChange(of: viewModel?.showBringUpSpinner) { _, _ in presentSDRNoticeIfReady() }
         .onChange(of: viewModel?.streamingUsesSDRConversion) { _, _ in presentSDRNoticeIfReady() }
         .onChange(of: viewModel?.phase) { _, phase in
@@ -296,6 +364,7 @@ struct PlozziOSPlayerView: View {
                     handoffTask = nil
                     return
                 }
+                recordHistorySnapshot(for: activeItem ?? request.item, viewModel: outgoing)
                 await outgoing.stop(advancingTo: candidate)
                 guard !Task.isCancelled, isPresented, viewModel === outgoing,
                       isCurrentPlaybackSession else {
@@ -350,6 +419,7 @@ struct PlozziOSPlayerView: View {
                     showVersionChoiceFailure(error)
                     return
                 }
+                recordHistorySnapshot(for: activeItem ?? request.item, viewModel: outgoing)
                 await outgoing.stop()
                 guard !Task.isCancelled, isPresented, viewModel === outgoing,
                       isCurrentPlaybackSession else {
@@ -396,6 +466,7 @@ struct PlozziOSPlayerView: View {
                     handoffTask = nil
                     return
                 }
+                recordHistorySnapshot(for: activeItem ?? request.item, viewModel: outgoing)
                 await outgoing.stop()
                 guard !Task.isCancelled, isPresented, viewModel === outgoing,
                       isCurrentPlaybackSession else {
@@ -414,7 +485,7 @@ struct PlozziOSPlayerView: View {
 
     private var keyboardCommandsEnabled: Bool {
         keyboardActions.isEnabled && scenePhase == .active
-            && !presentsStreamingQuality && !presentsVersions
+            && !presentsStreamingQuality && !presentsVersions && !presentsEnhancementTools
             && versionChoice.prompt == nil && !versionChoiceFailed
             && viewModel?.controls.diagnosticsEnabled != true
     }
@@ -444,6 +515,23 @@ struct PlozziOSPlayerView: View {
     }
 
     private func dismiss() { orientation.close() }
+
+    private func recordHistorySnapshot(for item: MediaItem, viewModel: PlayerViewModel) {
+        let position = viewModel.controls.currentSeconds
+        let duration = viewModel.controls.duration
+        PersonalMediaRecordsStore.shared.upsertHistory(
+            WatchHistoryEntry(
+                id: item.id,
+                title: item.title,
+                fileName: item.title,
+                sourceName: item.sourceAccountID ?? "媒体库",
+                sourceKind: "plozz",
+                category: .video,
+                positionSeconds: position.isFinite ? max(0, position) : 0,
+                durationSeconds: duration.isFinite ? max(0, duration) : 0
+            )
+        )
+    }
 
     private func openExternalPlayer(
         item: MediaItem, streamingOptions: StreamingPlaybackOptions? = nil
@@ -556,6 +644,7 @@ struct PlozziOSPlayerView: View {
             )
         }
         handoffTask = Task { @MainActor in
+            recordHistorySnapshot(for: activeItem ?? request.item, viewModel: outgoing)
             await outgoing.stop()
             guard !Task.isCancelled, isPresented, isCurrentPlaybackSession else {
                 handoffTask = nil
@@ -678,10 +767,11 @@ struct PlozziOSPlayerView: View {
         // so the three cannot drift. Without it the card showed faces and
         // nothing behind them: tapping one opened a pane with no biography and
         // no known-for row, because the loader lived in the tvOS-only shell.
+        let appLanguage = appModel.appLanguage
         viewModel.controls.infoCard.castDetailLoader = makeCastDetailLoader(
             for: item,
             accounts: appModel.accountsProviders.resolvedActiveAccounts,
-            metadataLanguage: { (appModel.appLanguage.language.locale ?? .current).identifier },
+            metadataLanguage: { (appLanguage.language.locale ?? .current).identifier },
             // See the tvOS shell: without this an owned show reached the row
             // stamped "not in your library" by whichever provider supplied it.
             librarySources: { [identityIndex = appModel.identityIndex] item in
@@ -694,15 +784,17 @@ struct PlozziOSPlayerView: View {
         //
         // Dismiss first, then navigate: the player is a full-screen cover, and
         // pushing behind it would land the viewer on a page they cannot see.
+        // Hoist `closePlayer` instead of capturing `self` to avoid retaining `@State viewModel`.
+        let closePlayer = orientation.close
         if let navigateToItem {
             viewModel.controls.infoCard.openTitlePage = { title in
-                dismiss()
+                closePlayer()
                 navigateToItem(title)
             }
         }
         if let navigateToPerson {
             viewModel.controls.infoCard.openPersonPage = { person in
-                dismiss()
+                closePlayer()
                 // The account travels with them: the cast list came from this
                 // item's server, so that is whose person ids it holds.
                 navigateToPerson(person, item.sourceAccountID)

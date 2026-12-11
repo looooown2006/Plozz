@@ -1,0 +1,318 @@
+import XCTest
+import MediaTransportCore
+@testable import MediaTransportCloudDrive
+@testable import MediaTransportLocal
+@testable import ProviderFnOS
+@testable import FeatureAppleAI
+@testable import FeatureDanmaku
+@testable import FeaturePersonalMedia
+
+final class PersonalMediaExtensionsTests: XCTestCase {
+
+    // MARK: - Cloud Drive OAuth & Baidu Pan
+
+    func testBaiduPanAuthorizationURLContainsMobileQRAndScopes() throws {
+        let client = CloudDriveOAuthClient()
+        let config = CloudDriveOAuthConfig(
+            provider: .baiduPan,
+            clientID: "test_app_key",
+            redirectURI: "plozz://oauth/baidu_pan"
+        )
+        let url = try client.authorizationURL(config: config, state: "state123")
+        let comps = try XCTUnwrap(URLComponents(url: url, resolvingAgainstBaseURL: false))
+        let items = Dictionary(uniqueKeysWithValues: (comps.queryItems ?? []).compactMap { item in
+            item.value.map { (item.name, $0) }
+        })
+        XCTAssertEqual(items["client_id"], "test_app_key")
+        XCTAssertEqual(items["response_type"], "code")
+        XCTAssertEqual(items["state"], "state123")
+        XCTAssertEqual(items["display"], "mobile")
+        XCTAssertEqual(items["qrcode"], "1")
+        XCTAssertEqual(items["scope"], "basic netdisk")
+    }
+
+    func testOAuthCallbackCodeExtractionValidatesState() throws {
+        let client = CloudDriveOAuthClient()
+        let callback = URL(string: "plozz://oauth/baidu_pan?code=abc999&state=s1")!
+        XCTAssertEqual(try client.parseAuthorizationCode(from: callback, expectedState: "s1"), "abc999")
+        XCTAssertThrowsError(try client.parseAuthorizationCode(from: callback, expectedState: "wrong"))
+    }
+
+    func testAllSixCloudProvidersHaveUniqueValidTransportIdentifiers() throws {
+        let ids = CloudDriveProvider.allCases.map(\.transportIdentifier)
+        XCTAssertEqual(ids.count, 6)
+        XCTAssertEqual(Set(ids).count, 6)
+        for id in ids {
+            XCTAssertFalse(id.contains("_"), "MediaTransportEndpointIdentity forbids underscores in \(id)")
+            let endpoint = try MediaTransportEndpointIdentity(transportIdentifier: id, host: "cloud.local")
+            XCTAssertEqual(endpoint.transportIdentifier, id)
+        }
+    }
+
+    func testDanmakuBinarySearchWindowAndTwoStepEpisodeID() {
+        let sorted = (0..<1000).map { idx in
+            DanmakuComment(timeSeconds: Double(idx), text: "c\(idx)")
+        }
+        let slice = DanmakuScheduler.visibleSlice(in: sorted, windowStart: 100.0, windowEnd: 108.0)
+        XCTAssertEqual(slice.count, 9)
+        XCTAssertEqual(slice.first?.timeSeconds, 100.0)
+        XCTAssertEqual(slice.last?.timeSeconds, 108.0)
+
+        let searchJSON = """
+        {"animes":[{"animeTitle":"Test","episodes":[{"episodeId":123456,"episodeTitle":"EP1"}]}]}
+        """
+        XCTAssertEqual(DanmakuService.extractFirstDanDanEpisodeID(from: Data(searchJSON.utf8)), 123456)
+    }
+
+    // MARK: - Apple AI Frame Interpolation Eligibility
+
+    func testFrameInterpolationRejectsDolbyVisionHighFPSAnd4K() {
+        let dv = AppleFrameInterpolationEngine.evaluateEligibility(width: 1920, height: 1080, fps: 24, isDolbyVision: true)
+        XCTAssertFalse(dv.isEligible)
+
+        let highFPS = AppleFrameInterpolationEngine.evaluateEligibility(width: 1920, height: 1080, fps: 60, isDolbyVision: false)
+        XCTAssertFalse(highFPS.isEligible)
+
+        let fourK = AppleFrameInterpolationEngine.evaluateEligibility(width: 3840, height: 2160, fps: 24, isDolbyVision: false)
+        XCTAssertFalse(fourK.isEligible)
+    }
+
+    func testBenchmarkResultFormatsScoreSummary() {
+        let r = AIFrameInterpolationBenchmarkResult(maxSupportedTier: .p1080, score: 94, averageFrameTimeMs: 6.2)
+        XCTAssertEqual(r.summaryLabel, "1080P · 94 分")
+    }
+
+    // MARK: - Danmaku Parser
+
+    func testDanmakuParsesDanDanJSONAndBilibiliXML() {
+        let jsonStr = """
+        {"comments":[{"p":"12.5,1,16777215,u1","m":"前方高能"},{"p":"20.0,5,16711680,u2","m":"顶部弹幕"}]}
+        """
+        let fromJSON = DanmakuService.parsePayload(Data(jsonStr.utf8))
+        XCTAssertEqual(fromJSON.count, 2)
+        XCTAssertEqual(fromJSON[0].text, "前方高能")
+        XCTAssertEqual(fromJSON[1].mode, .top)
+
+        let xmlStr = """
+        <i><d p="33.2,4,25,65280,0,0,0,0">底部弹幕 &amp; 测试</d></i>
+        """
+        let fromXML = DanmakuService.parsePayload(Data(xmlStr.utf8))
+        XCTAssertEqual(fromXML.count, 1)
+        XCTAssertEqual(fromXML[0].mode, .bottom)
+        XCTAssertEqual(fromXML[0].text, "底部弹幕 & 测试")
+    }
+
+    // MARK: - Personal Media Records & Video Notes
+
+    @MainActor
+    func testRecordsStorePersistsHistoryFavoritesAndNotes() {
+        let suiteName = "plozz.tests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store = PersonalMediaRecordsStore(defaults: defaults)
+        store.upsertHistory(WatchHistoryEntry(
+            id: "v1",
+            title: "S01E01",
+            fileName: "S01E01.mp4",
+            sourceName: "百度网盘",
+            byteSize: 2_520_000_000,
+            positionSeconds: 1200,
+            durationSeconds: 2280
+        ))
+        XCTAssertEqual(store.history.count, 1)
+        XCTAssertEqual(store.history[0].remainingLabel, "还剩 18 分钟")
+
+        store.addNote(mediaID: "v1", mediaTitle: "S01E01", timestampSeconds: 125, content: "经典台词")
+        XCTAssertEqual(store.notes.count, 1)
+        XCTAssertEqual(store.notes[0].formattedTimestamp, "02:05")
+
+        store.addFavorite(FolderFavoriteEntry(title: "美剧合集", path: "/TV", sourceName: "百度网盘"))
+        XCTAssertEqual(store.favorites.count, 1)
+    }
+
+    // MARK: - Audio Volume Boost Processor
+
+    func testAudioVolumeBoostProcessorSoftClippingAndNaNSafety() {
+        let clampedLow = AudioVolumeBoostProcessor(gainPercent: 50)
+        XCTAssertEqual(clampedLow.linearGain, 1.0, accuracy: 0.001)
+
+        let clampedHigh = AudioVolumeBoostProcessor(gainPercent: 500)
+        XCTAssertEqual(clampedHigh.linearGain, 3.0, accuracy: 0.001)
+
+        let processor = AudioVolumeBoostProcessor(gainPercent: 300)
+        var samples: [Float] = [0.0, 0.2, 0.9, -0.9, .nan, .infinity, -.infinity]
+        samples.withUnsafeMutableBufferPointer { buffer in
+            guard let base = buffer.baseAddress else { return }
+            processor.processInPlace(samples: base, count: buffer.count)
+        }
+
+        XCTAssertEqual(samples[0], 0.0, accuracy: 0.0001)
+        XCTAssertEqual(samples[1], 0.6, accuracy: 0.01)
+        XCTAssertTrue(samples[2] > 0.85 && samples[2] <= 1.0)
+        XCTAssertTrue(samples[3] < -0.85 && samples[3] >= -1.0)
+        XCTAssertEqual(samples[4], 0.0)
+        XCTAssertTrue(samples[5].isFinite && samples[5] > 0.0 && samples[5] <= 1.0)
+        XCTAssertTrue(samples[6].isFinite && samples[6] < 0.0 && samples[6] >= -1.0)
+    }
+
+    // MARK: - Apple AI Subtitle Export SRT
+
+    @MainActor
+    func testAppleAISubtitleManagerExportSRT() {
+        let suiteName = "plozz.tests.aisub.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let manager = AppleAISubtitleManager(defaults: defaults)
+        let first = AISubtitleCue(originalText: "Hello world", timestamp: 1.5)
+        let second = AISubtitleCue(originalText: "Second line", translatedText: "第二行", timestamp: 65.25)
+        manager.recordCue(first)
+        manager.applyTranslatedText("你好世界", for: first.id)
+        manager.recordCue(second)
+
+        let srt = manager.exportSRT()
+        XCTAssertTrue(srt.contains("1\n"))
+        XCTAssertTrue(srt.contains("00:00:01,500 -->"))
+        XCTAssertTrue(srt.contains("Hello world"))
+        XCTAssertTrue(srt.contains("你好世界"))
+        XCTAssertTrue(srt.contains("2\n"))
+        XCTAssertTrue(srt.contains("00:01:05,250 -->"))
+        XCTAssertTrue(srt.contains("Second line"))
+        XCTAssertTrue(srt.contains("第二行"))
+    }
+
+    // MARK: - Enhanced Playback Preferences Codable
+
+    func testEnhancedPlaybackPreferencesCodableRoundTrip() throws {
+        var original = EnhancedPlaybackPreferences()
+        original.autoContinueNextEpisode = false
+        original.backgroundPlayback = false
+        original.autoEnterPiP = false
+        original.preloadNextEpisode = true
+        original.shortVideoMode = true
+        original.clearVideoCacheOnClose = true
+        original.resourceSortOrder = .resolutionDescending
+        original.defaultPlaybackSpeed = 1.5
+        original.longPressBoostSpeed = 3.0
+        original.enabledPlayerButtons = [.danmaku, .aiSubtitle, .videoNote]
+        original.rewindSeconds = 15
+        original.forwardSeconds = 30
+        original.openingAnimationEnabled = false
+        original.openingAnimationStyle = .cinemaFade
+        original.followDeviceRotation = true
+        original.restoreSystemBrightnessOnExit = true
+        original.rememberLastPlaybackBrightness = true
+        original.savedPlaybackBrightness = 0.42
+        original.rememberVideoEnhancementChoice = true
+        original.aiFrameInterpolationEnabled = true
+        original.defaultAudioLanguage = "日语"
+        original.defaultSubtitleLanguage = "繁体中文"
+        original.volumeBoost = .boost200
+        original.skipSegmentStyle = .automatic
+        original.cloudIntroOutroRecognition = false
+
+        let data = try JSONEncoder().encode(original)
+        let decoded = try JSONDecoder().decode(EnhancedPlaybackPreferences.self, from: data)
+        XCTAssertEqual(decoded, original)
+    }
+
+    // MARK: - WatchHistoryEntry Edge Cases
+
+    func testWatchHistoryEntryProgressAndRemainingEdgeCases() throws {
+        let zeroDuration = WatchHistoryEntry(
+            title: "Zero",
+            fileName: "zero.mp4",
+            sourceName: "本机",
+            positionSeconds: 100,
+            durationSeconds: 0
+        )
+        XCTAssertEqual(zeroDuration.progressRatio, 0.0)
+        XCTAssertFalse(zeroDuration.isCompleted)
+        XCTAssertEqual(zeroDuration.remainingLabel, "未播放")
+
+        let negativePos = WatchHistoryEntry(
+            title: "Neg",
+            fileName: "neg.mp4",
+            sourceName: "本机",
+            positionSeconds: -30,
+            durationSeconds: 600
+        )
+        XCTAssertEqual(negativePos.progressRatio, 0.0)
+        XCTAssertFalse(negativePos.isCompleted)
+        XCTAssertEqual(negativePos.remainingLabel, "还剩 10 分钟")
+
+        let completedThreshold = WatchHistoryEntry(
+            title: "Done",
+            fileName: "done.mp4",
+            sourceName: "百度网盘",
+            positionSeconds: 950,
+            durationSeconds: 1000
+        )
+        XCTAssertEqual(completedThreshold.progressRatio, 0.95, accuracy: 0.0001)
+        XCTAssertTrue(completedThreshold.isCompleted)
+        XCTAssertEqual(completedThreshold.remainingLabel, "已看完")
+
+        let overflowPos = WatchHistoryEntry(
+            title: "Over",
+            fileName: "over.mp4",
+            sourceName: "百度网盘",
+            positionSeconds: 1500,
+            durationSeconds: 1000
+        )
+        XCTAssertEqual(overflowPos.progressRatio, 1.0)
+        XCTAssertTrue(overflowPos.isCompleted)
+        XCTAssertEqual(overflowPos.remainingLabel, "已看完")
+
+        let shortRemaining = WatchHistoryEntry(
+            title: "Short",
+            fileName: "short.mp4",
+            sourceName: "本机",
+            positionSeconds: 80,
+            durationSeconds: 100
+        )
+        XCTAssertFalse(shortRemaining.isCompleted)
+        XCTAssertEqual(shortRemaining.remainingLabel, "还剩 1 分钟")
+
+        let nanPosition = WatchHistoryEntry(
+            title: "NaN",
+            fileName: "nan.mp4",
+            sourceName: "本机",
+            positionSeconds: .nan,
+            durationSeconds: 600
+        )
+        XCTAssertEqual(nanPosition.progressRatio, 0.0)
+        XCTAssertFalse(nanPosition.isCompleted)
+        XCTAssertEqual(nanPosition.remainingLabel, "还剩 10 分钟")
+
+        let infDuration = WatchHistoryEntry(
+            title: "Inf",
+            fileName: "inf.mp4",
+            sourceName: "本机",
+            positionSeconds: 100,
+            durationSeconds: .infinity
+        )
+        XCTAssertEqual(infDuration.progressRatio, 0.0)
+        XCTAssertFalse(infDuration.isCompleted)
+        XCTAssertEqual(infDuration.remainingLabel, "未播放")
+
+        let nanNote = VideoNoteEntry(mediaID: "m1", mediaTitle: "NaN", timestampSeconds: .nan, content: "test")
+        XCTAssertEqual(nanNote.formattedTimestamp, "00:00")
+
+        let withPlaybackMeta = WatchHistoryEntry(
+            id: "baidu::/movie.mkv",
+            title: "movie",
+            fileName: "movie.mkv",
+            sourceName: "百度网盘",
+            sourceKind: "baiduPan",
+            positionSeconds: 120,
+            durationSeconds: 3600,
+            mediaURLString: "https://d.pcs.baidu.com/file/123",
+            httpHeaders: ["User-Agent": "pan.baidu.com"]
+        )
+        let encoded = try JSONEncoder().encode(withPlaybackMeta)
+        let decoded = try JSONDecoder().decode(WatchHistoryEntry.self, from: encoded)
+        XCTAssertEqual(decoded.mediaURLString, "https://d.pcs.baidu.com/file/123")
+        XCTAssertEqual(decoded.httpHeaders?["User-Agent"], "pan.baidu.com")
+    }
+}

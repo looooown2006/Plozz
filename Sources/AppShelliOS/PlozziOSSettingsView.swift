@@ -10,6 +10,9 @@ import FeatureProfiles
 import FeatureSettings
 import FeatureMusic
 import FeatureSyncSetup
+import FeatureAppleAI
+import FeatureDanmaku
+import FeaturePersonalMedia
 import SwiftUI
 import UIKit
 
@@ -244,6 +247,18 @@ private enum PlozziOSSettingsDestination: Hashable {
     case profile(ProfileSettingsCategory)
     case syncSetup
     case metadata
+    case personalMediaHub
+    case cloudBrowser
+    case addNetworkStorage
+    case recordsCenter
+    case homeLayout
+    case privacyLock
+    case aiSubtitle
+    case aiGlossary
+    case danmaku
+    case audioEqualizer
+    case cacheManager
+    case diagnosticsConsole
     case diagnostics
     case attributions
     case releaseNotes
@@ -583,6 +598,75 @@ private struct PlozziOSSettingsSplitView: View {
                     // that did nothing; once Parental Controls exists, a missing
                     // shared section needs no caption. See the tvOS twin.
                     if !appModel.profiles.activeProfile.isKids {
+                        SettingsSectionGroup(verbatim: "个人媒体与存储") {
+                            settingsRow(
+                                .personalMediaHub,
+                                verbatimTitle: "个人媒体总览",
+                                systemImage: "sparkles.tv"
+                            )
+                            settingsRow(
+                                .cloudBrowser,
+                                verbatimTitle: "网盘 / 本机 / 飞牛资源库",
+                                systemImage: "folder.badge.gearshape"
+                            )
+                            settingsRow(
+                                .addNetworkStorage,
+                                verbatimTitle: "添加网盘 / 本机 / 飞牛存储",
+                                systemImage: "externaldrive.badge.plus"
+                            )
+                            settingsRow(
+                                .recordsCenter,
+                                verbatimTitle: "记录中心",
+                                systemImage: "clock.arrow.circlepath"
+                            )
+                            settingsRow(
+                                .profile(.downloads),
+                                verbatimTitle: "离线下载",
+                                systemImage: "arrow.down.circle"
+                            )
+                            settingsRow(
+                                .cacheManager,
+                                verbatimTitle: "缓存管理",
+                                systemImage: "internaldrive"
+                            )
+                        }
+
+                        SettingsSectionGroup(verbatim: "界面与隐私") {
+                            settingsRow(
+                                .homeLayout,
+                                verbatimTitle: "首页布局",
+                                systemImage: "rectangle.grid.1x2"
+                            )
+                            settingsRow(
+                                .privacyLock,
+                                verbatimTitle: "隐私保护锁",
+                                systemImage: "lock.shield"
+                            )
+                        }
+
+                        SettingsSectionGroup(verbatim: "AI 与弹幕") {
+                            settingsRow(
+                                .aiSubtitle,
+                                verbatimTitle: "AI 字幕",
+                                systemImage: "captions.bubble"
+                            )
+                            settingsRow(
+                                .aiGlossary,
+                                verbatimTitle: "AI 术语词典",
+                                systemImage: "character.book.closed"
+                            )
+                            settingsRow(
+                                .danmaku,
+                                verbatimTitle: "弹幕设置",
+                                systemImage: "text.bubble"
+                            )
+                            settingsRow(
+                                .audioEqualizer,
+                                verbatimTitle: "音频均衡器",
+                                systemImage: "slider.vertical.3"
+                            )
+                        }
+
                         SettingsSectionGroup(deviceSettingsTitle) {
                             Button {
                                 selection = .profiles
@@ -626,6 +710,7 @@ private struct PlozziOSSettingsSplitView: View {
                     }
 
                     SettingsSectionGroup("Support") {
+                        settingsRow(.diagnosticsConsole, verbatimTitle: "性能与存储诊断", systemImage: "gauge.with.dots.needle.67percent")
                         settingsRow(.diagnostics, title: "Help & Diagnostics", systemImage: "ladybug")
                         settingsRow(.attributions, title: SettingsCopy.attributions, systemImage: "doc.text.magnifyingglass")
                     }
@@ -856,6 +941,39 @@ private struct PlozziOSSettingsSplitView: View {
             PlozziOSSyncSetupSettingsView(appModel: appModel)
         case .metadata:
             PlozziOSMetadataSettingsView(appModel: appModel, deps: appModel.makeMetadataSettingsDependencies())
+        case .personalMediaHub:
+            PersonalMediaSettingsHubView(
+                onOpenDownloads: { selection = .profile(.downloads) },
+                onOpenSync: { selection = .syncSetup },
+                onOpenTrakt: { selection = .profile(.trackers) },
+                onOpenPrivacy: { selection = .privacyLock },
+                onOpenAddStorage: onAddServer
+            )
+        case .cloudBrowser:
+            CloudAndLocalBrowserView()
+        case .addNetworkStorage:
+            AddNetworkStorageView(
+                onSelectNativeShare: onAddServer,
+                onSelectNativeServer: onAddServer
+            )
+        case .recordsCenter:
+            RecordsCenterView()
+        case .homeLayout:
+            HomeLayoutEditorView()
+        case .privacyLock:
+            PrivacyLockSettingsView()
+        case .aiSubtitle:
+            AISubtitleSettingsView()
+        case .aiGlossary:
+            AISubtitleGlossarySettingsView()
+        case .danmaku:
+            DanmakuSettingsView()
+        case .audioEqualizer:
+            AudioEqualizerSettingsView()
+        case .cacheManager:
+            EnhancedCacheManagerView()
+        case .diagnosticsConsole:
+            DiagnosticsConsoleView(mode: .fullPage)
         case .diagnostics:
             PlozziOSDiagnosticsSettingsView(
                 appModel: appModel,
@@ -1144,6 +1262,92 @@ private struct PlozziOSSettingsCompactMenu: View {
                 // lives in here (remove server, delete profile, sign out of
                 // everything).
                 if !appModel.profiles.activeProfile.isKids {
+                    SettingsSectionGroup(verbatim: "个人媒体与存储") {
+                        SettingsPageLink {
+                            PersonalMediaSettingsHubView(
+                                onOpenAddStorage: onAddServer
+                            )
+                        } label: {
+                            Label("个人媒体总览", systemImage: "sparkles.tv")
+                        }
+                        .settingsActionRow()
+                        SettingsPageLink {
+                            CloudAndLocalBrowserView()
+                        } label: {
+                            Label("网盘 / 本机 / 飞牛资源库", systemImage: "folder.badge.gearshape")
+                        }
+                        .settingsActionRow()
+                        SettingsPageLink {
+                            AddNetworkStorageView(
+                                onSelectNativeShare: onAddServer,
+                                onSelectNativeServer: onAddServer
+                            )
+                        } label: {
+                            Label("添加网盘 / 本机 / 飞牛存储", systemImage: "externaldrive.badge.plus")
+                        }
+                        .settingsActionRow()
+                        SettingsPageLink {
+                            RecordsCenterView()
+                        } label: {
+                            Label("记录中心", systemImage: "clock.arrow.circlepath")
+                        }
+                        .settingsActionRow()
+                        SettingsPageLink {
+                            PlozziOSDownloadSettingsView(model: appModel.downloads, appModel: appModel)
+                        } label: {
+                            Label("离线下载", systemImage: "arrow.down.circle")
+                        }
+                        .settingsActionRow()
+                        SettingsPageLink {
+                            EnhancedCacheManagerView()
+                        } label: {
+                            Label("缓存管理", systemImage: "internaldrive")
+                        }
+                        .settingsActionRow()
+                    }
+
+                    SettingsSectionGroup(verbatim: "界面与隐私") {
+                        SettingsPageLink {
+                            HomeLayoutEditorView()
+                        } label: {
+                            Label("首页布局", systemImage: "rectangle.grid.1x2")
+                        }
+                        .settingsActionRow()
+                        SettingsPageLink {
+                            PrivacyLockSettingsView()
+                        } label: {
+                            Label("隐私保护锁", systemImage: "lock.shield")
+                        }
+                        .settingsActionRow()
+                    }
+
+                    SettingsSectionGroup(verbatim: "AI 与弹幕") {
+                        SettingsPageLink {
+                            AISubtitleSettingsView()
+                        } label: {
+                            Label("AI 字幕", systemImage: "captions.bubble")
+                        }
+                        .settingsActionRow()
+                        SettingsPageLink {
+                            AISubtitleGlossarySettingsView()
+                        } label: {
+                            Label("AI 术语词典", systemImage: "character.book.closed")
+                        }
+                        .settingsActionRow()
+                        SettingsPageLink {
+                            DanmakuSettingsView()
+                        } label: {
+                            Label("弹幕设置", systemImage: "text.bubble")
+                        }
+                        .settingsActionRow()
+                        SettingsPageLink {
+                            AudioEqualizerSettingsView()
+                        } label: {
+                            Label("音频均衡器", systemImage: "slider.vertical.3")
+                        }
+                        .settingsActionRow()
+                    }
+
                     SettingsSectionGroup(deviceSettingsTitle) {
                         SettingsPageLink {
                             PlozziOSProfilesView(
@@ -1199,6 +1403,12 @@ private struct PlozziOSSettingsCompactMenu: View {
                 }
 
                 SettingsSectionGroup("Support") {
+                    SettingsPageLink {
+                        DiagnosticsConsoleView(mode: .fullPage)
+                    } label: {
+                        Label("性能与存储诊断", systemImage: "gauge.with.dots.needle.67percent")
+                    }
+                    .settingsActionRow()
                     SettingsPageLink {
                         PlozziOSDiagnosticsSettingsView(
                             appModel: appModel,

@@ -90,6 +90,12 @@ let package = Package(
         .library(name: "MediaTransportSFTP", targets: ["MediaTransportSFTP"]),
         .library(name: "TransportNFS", targets: ["TransportNFS"]),
         .library(name: "MediaTransportNFS", targets: ["MediaTransportNFS"]),
+        .library(name: "MediaTransportCloudDrive", targets: ["MediaTransportCloudDrive"]),
+        .library(name: "MediaTransportLocal", targets: ["MediaTransportLocal"]),
+        .library(name: "ProviderFnOS", targets: ["ProviderFnOS"]),
+        .library(name: "FeatureAppleAI", targets: ["FeatureAppleAI"]),
+        .library(name: "FeatureDanmaku", targets: ["FeatureDanmaku"]),
+        .library(name: "FeaturePersonalMedia", targets: ["FeaturePersonalMedia"]),
         .library(name: "AppRuntime", targets: ["AppRuntime"]),
         .library(name: "AppShell", targets: ["AppShell"]),
         .library(name: "AppShelliOS", targets: ["AppShelliOS"])
@@ -864,6 +870,44 @@ let package = Package(
         ),
 
         .target(
+            name: "MediaTransportCloudDrive",
+            dependencies: ["CoreModels", "MediaTransportCore", "CoreSecureStore"],
+            swiftSettings: [.unsafeFlags(["-strict-concurrency=complete"])]
+        ),
+        .target(
+            name: "MediaTransportLocal",
+            dependencies: ["CoreModels", "MediaTransportCore"],
+            swiftSettings: [.unsafeFlags(["-strict-concurrency=complete"])]
+        ),
+        .target(
+            name: "ProviderFnOS",
+            dependencies: ["CoreModels", "CoreNetworking"],
+            swiftSettings: [.unsafeFlags(["-strict-concurrency=complete"])]
+        ),
+        .target(
+            name: "FeatureAppleAI",
+            dependencies: ["CoreModels", "CoreUI"],
+            swiftSettings: [.unsafeFlags(["-strict-concurrency=complete"])]
+        ),
+        .target(
+            name: "FeatureDanmaku",
+            dependencies: ["CoreModels", "CoreUI", "CoreNetworking"],
+            swiftSettings: [.unsafeFlags(["-strict-concurrency=complete"])]
+        ),
+        .target(
+            name: "FeaturePersonalMedia",
+            dependencies: [
+                "CoreModels",
+                "CoreUI",
+                "MediaTransportCloudDrive",
+                "MediaTransportLocal",
+                "ProviderFnOS",
+                "FeatureAppleAI",
+                "FeatureDanmaku",
+            ],
+            swiftSettings: [.unsafeFlags(["-strict-concurrency=complete"])]
+        ),
+        .target(
             name: "AppRuntime",
             dependencies: [
                 "CoreModels",
@@ -884,6 +928,9 @@ let package = Package(
                 "MediaTransportSFTP",
                 "MediaTransportSMB",
                 "MediaTransportWebDAV",
+                "MediaTransportCloudDrive",
+                "MediaTransportLocal",
+                "ProviderFnOS",
                 "ProviderJellyfin",
                 "ProviderSilo",
                 "ProviderSubsonic",
@@ -996,6 +1043,12 @@ let package = Package(
                 "MediaTransportNFS",
                 "MediaTransportSFTP",
                 "MediaTransportWebDAV",
+                "MediaTransportCloudDrive",
+                "MediaTransportLocal",
+                "ProviderFnOS",
+                "FeatureAppleAI",
+                "FeatureDanmaku",
+                "FeaturePersonalMedia",
                 "ProviderJellyfin",
                 "ProviderSilo",
                 "FeatureAuth",
@@ -1280,6 +1333,22 @@ let package = Package(
         .testTarget(
             name: "FTPPlaybackIntegrationTests",
             dependencies: ["CoreModels", "EnginePlozzigen", "MediaTransportCore", "MediaTransportFTP"]
+        ),
+        .testTarget(
+            name: "PersonalMediaExtensionsTests",
+            dependencies: [
+                "MediaTransportCloudDrive",
+                "MediaTransportLocal",
+                "ProviderFnOS",
+                "FeatureAppleAI",
+                "FeatureDanmaku",
+                "FeaturePersonalMedia",
+                "MediaTransportCore",
+                "CoreModels",
+                "AppRuntime",
+                .target(name: "AppShelliOS", condition: .when(platforms: [.iOS])),
+            ],
+            swiftSettings: [.unsafeFlags(["-strict-concurrency=complete"])]
         ),
         .testTarget(
             name: "EnginePlozzigenTests",

@@ -8,7 +8,127 @@ import MediaTransportSMB
 import MediaTransportWebDAV
 import MediaTransportSFTP
 import MediaTransportNFS
+import MediaTransportCloudDrive
 import ProviderShare
+
+/// Immutable health snapshot for one registered media-share transport adapter.
+public struct TransportAdapterHealthSnapshot: Sendable, Equatable, Identifiable {
+    public var id: String { transportIdentifier }
+    public let transportIdentifier: String
+    public let connectSuccessCount: Int
+    public let connectFailureCount: Int
+    public let lastLatencyMs: Double?
+    public let lastErrorDescription: String?
+    public let lastCheckedAt: Date?
+
+    public init(
+        transportIdentifier: String,
+        connectSuccessCount: Int = 0,
+        connectFailureCount: Int = 0,
+        lastLatencyMs: Double? = nil,
+        lastErrorDescription: String? = nil,
+        lastCheckedAt: Date? = nil
+    ) {
+        self.transportIdentifier = transportIdentifier
+        self.connectSuccessCount = connectSuccessCount
+        self.connectFailureCount = connectFailureCount
+        self.lastLatencyMs = lastLatencyMs
+        self.lastErrorDescription = lastErrorDescription
+        self.lastCheckedAt = lastCheckedAt
+    }
+
+    public var isHealthy: Bool {
+        connectFailureCount == 0 || (connectSuccessCount > 0 && lastErrorDescription == nil)
+    }
+}
+
+/// Thread-safe diagnostics registry recording registered media-share transport
+/// adapters and their live connection health/latency metrics.
+public final class MediaShareTransportDiagnosticsRegistry: @unchecked Sendable {
+    public static let shared = MediaShareTransportDiagnosticsRegistry()
+
+    private struct MutableRecord {
+        var successCount = 0
+        var failureCount = 0
+        var lastLatencyMs: Double?
+        var lastErrorDescription: String?
+        var lastCheckedAt: Date?
+    }
+
+    private let lock = NSLock()
+    private var orderedIdentifiers: [String] = []
+    private var records: [String: MutableRecord] = [:]
+
+    public init() {}
+
+    public func register(transportIdentifiers: [String]) {
+        lock.lock()
+        defer { lock.unlock() }
+        for id in transportIdentifiers {
+            if records[id] == nil {
+                orderedIdentifiers.append(id)
+                records[id] = MutableRecord()
+            }
+        }
+    }
+
+    public func recordConnectSuccess(transportIdentifier: String, latencyMs: Double) {
+        lock.lock()
+        defer { lock.unlock() }
+        if records[transportIdentifier] == nil {
+            orderedIdentifiers.append(transportIdentifier)
+            records[transportIdentifier] = MutableRecord()
+        }
+        var record = records[transportIdentifier] ?? MutableRecord()
+        record.successCount += 1
+        record.lastLatencyMs = max(0, latencyMs)
+        record.lastErrorDescription = nil
+        record.lastCheckedAt = Date()
+        records[transportIdentifier] = record
+    }
+
+    public func recordConnectFailure(
+        transportIdentifier: String,
+        latencyMs: Double,
+        errorDescription: String
+    ) {
+        lock.lock()
+        defer { lock.unlock() }
+        if records[transportIdentifier] == nil {
+            orderedIdentifiers.append(transportIdentifier)
+            records[transportIdentifier] = MutableRecord()
+        }
+        var record = records[transportIdentifier] ?? MutableRecord()
+        record.failureCount += 1
+        record.lastLatencyMs = max(0, latencyMs)
+        record.lastErrorDescription = errorDescription
+        record.lastCheckedAt = Date()
+        records[transportIdentifier] = record
+    }
+
+    public func snapshot() -> [TransportAdapterHealthSnapshot] {
+        lock.lock()
+        defer { lock.unlock() }
+        return orderedIdentifiers.compactMap { id in
+            guard let record = records[id] else { return nil }
+            return TransportAdapterHealthSnapshot(
+                transportIdentifier: id,
+                connectSuccessCount: record.successCount,
+                connectFailureCount: record.failureCount,
+                lastLatencyMs: record.lastLatencyMs,
+                lastErrorDescription: record.lastErrorDescription,
+                lastCheckedAt: record.lastCheckedAt
+            )
+        }
+    }
+
+    public func reset() {
+        lock.lock()
+        defer { lock.unlock() }
+        orderedIdentifiers.removeAll()
+        records.removeAll()
+    }
+}
 
 /// Owns all media-share transport construction policy: adapter selection,
 /// stored-credential-envelope mapping, session-key assembly, and the transport
@@ -28,24 +148,40 @@ struct MediaShareTransportComposition: Sendable {
     let adapters: [String: any MediaTransportAdapter]
     /// The playback/scanner resolver registry backing the network-file resolver.
     let resolverRegistry: MediaTransportResolverRegistry
+    /// Diagnostics hook recording registered adapters and live connect health.
+    let diagnostics: MediaShareTransportDiagnosticsRegistry
 
     /// The single default construction path. Builds the adapter set once and
     /// shares it between the routed session factory and the resolver registry.
     static func make(
-        accountStore: any AccountPersisting
+        accountStore: any AccountPersisting,
+        diagnostics: MediaShareTransportDiagnosticsRegistry = .shared
     ) -> MediaShareTransportComposition {
-        let adapterList = Self.makeMediaShareAdapters(accountStore: accountStore)
+        let rawAdapterList = Self.makeMediaShareAdapters(accountStore: accountStore)
+        var seen = Set<String>()
+        var adapterList: [any MediaTransportAdapter] = []
+        adapterList.reserveCapacity(rawAdapterList.count)
+        for adapter in rawAdapterList where seen.insert(adapter.transportIdentifier).inserted {
+            adapterList.append(adapter)
+        }
         let adapters = Dictionary(
             uniqueKeysWithValues: adapterList.map { ($0.transportIdentifier, $0) }
         )
-        // Force-try is safe: the adapter identifiers (smb/http/https/…) are
-        // distinct compile-time constants, so registration never collides.
-        // swiftlint:disable:next force_try
-        let registry = try! MediaTransportResolverRegistry(adapters: adapterList)
+        diagnostics.register(transportIdentifiers: adapterList.map(\.transportIdentifier))
+        let registry: MediaTransportResolverRegistry
+        do {
+            registry = try MediaTransportResolverRegistry(adapters: adapterList)
+        } catch {
+            // Unreachable after deduplication above; fail safely with an empty registry
+            // rather than crashing the process.
+            registry = (try? MediaTransportResolverRegistry(adapters: []))
+                ?? { preconditionFailure("Empty MediaTransportResolverRegistry failed: \(error)") }()
+        }
         return MediaShareTransportComposition(
             accountStore: accountStore,
             adapters: adapters,
-            resolverRegistry: registry
+            resolverRegistry: registry,
+            diagnostics: diagnostics
         )
     }
 
@@ -63,15 +199,35 @@ struct MediaShareTransportComposition: Sendable {
             throw MediaTransportError.unsupportedCapability("media-share transport")
         }
         let accountStore = self.accountStore
+        let diagnostics = self.diagnostics
+        let transportID = endpoint.transportIdentifier
         return { role in
-            let key = try Self.mediaShareSessionKey(
-                server: server,
-                accountID: accountID,
-                credentialRevision: credentialRevision,
-                role: role,
-                accountStore: accountStore
-            )
-            return try await adapter.connect(for: key)
+            let start = ContinuousClock.now
+            do {
+                let key = try Self.mediaShareSessionKey(
+                    server: server,
+                    accountID: accountID,
+                    credentialRevision: credentialRevision,
+                    role: role,
+                    accountStore: accountStore
+                )
+                let session = try await adapter.connect(for: key)
+                let elapsed = ContinuousClock.now - start
+                let ms = Double(elapsed.components.seconds) * 1000.0
+                    + Double(elapsed.components.attoseconds) / 1e15
+                diagnostics.recordConnectSuccess(transportIdentifier: transportID, latencyMs: ms)
+                return session
+            } catch {
+                let elapsed = ContinuousClock.now - start
+                let ms = Double(elapsed.components.seconds) * 1000.0
+                    + Double(elapsed.components.attoseconds) / 1e15
+                diagnostics.recordConnectFailure(
+                    transportIdentifier: transportID,
+                    latencyMs: ms,
+                    errorDescription: error.localizedDescription
+                )
+                throw error
+            }
         }
     }
 
@@ -143,7 +299,9 @@ struct MediaShareTransportComposition: Sendable {
             makeNFSAdapter(accountStore: accountStore),
             makeFTPAdapter(scheme: .ftp, accountStore: accountStore),
             makeFTPAdapter(scheme: .ftps, accountStore: accountStore),
-        ]
+        ] + CloudDriveProvider.allCases.map { provider in
+            CloudDriveMediaTransportAdapter(provider: provider)
+        }
     }
 
     /// NFS has no password, but its envelope carries the advertised export
@@ -180,10 +338,17 @@ struct MediaShareTransportComposition: Sendable {
         accountStore: any AccountPersisting
     ) -> SMBMediaTransportAdapter {
         SMBMediaTransportAdapter { accountID, revision in
-            let envelope = try accountStore.mediaShareCredential(
-                for: accountID,
-                revision: revision
-            )
+            let envelope: MediaShareCredentialEnvelope
+            do {
+                envelope = try accountStore.mediaShareCredential(
+                    for: accountID,
+                    revision: revision
+                )
+            } catch {
+                throw MediaTransportError.authentication(
+                    reason: "SMB credential unavailable"
+                )
+            }
             guard envelope.transport == .smb else {
                 throw MediaTransportError.unsupportedCapability("non-SMB credential")
             }

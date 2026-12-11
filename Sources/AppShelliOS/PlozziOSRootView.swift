@@ -10,6 +10,7 @@ import FeatureMusic
 import FeatureProfiles
 import FeatureSettings
 import FeatureSyncSetup
+import FeaturePersonalMedia
 import Foundation
 import SwiftUI
 import UIKit
@@ -48,7 +49,14 @@ public struct PlozziOSRootView: View {
     @Environment(\.accessibilityReduceTransparency)
     private var systemReduceTransparency
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var rootScenePhase
     @State private var appModel: PlozziOSAppModel
+    @State private var deepLinkCoordinator = PlozzDeepLinkCoordinator.shared
+    @State private var quickActionsManager = AppQuickActionsManager.shared
+    @State private var directPlayItem: DirectPlaybackItem?
+    @State private var showingWiFiTransfer = false
+    @State private var showingPersonalAddStorage = false
+    @State private var requestedPersonalTab: PlozziOSDestination?
     @State private var homeViewModelBox = LazyViewState<HomeViewModel>()
     @State private var contentRefreshCoordinator = ContentRefreshCoordinator(profile: .iOS)
     @State private var heroTrailerController = HeroTrailerController()
@@ -185,6 +193,10 @@ public struct PlozziOSRootView: View {
         }
         .onOpenURL { url in
             if ExternalPlaybackRuntime.shared.receive(url) { return }
+            if deepLinkCoordinator.handle(url) {
+                consumePendingPersonalRoute()
+                return
+            }
             if let link = MediaDeepLink.parse(url) {
                 mediaLinks.receive(link, context: mediaLinkContext)
                 updateMediaLinkPresentation()
@@ -196,7 +208,49 @@ public struct PlozziOSRootView: View {
         .onChange(of: mediaLinks.hasPending || presentedMediaLink != nil ? mediaLinkContext : nil) { _, context in
             if context != nil { updateMediaLinkPresentation() }
         }
-        .onAppear { SiriVideoCatalog.shared.source = appModel }
+        .onChange(of: rootScenePhase) { _, phase in
+            PrivacyLockManager.shared.handleScenePhaseChange(phase)
+            if phase == .active {
+                consumePendingPersonalRoute()
+                consumePendingQuickAction()
+            }
+        }
+        .onChange(of: quickActionsManager.pendingAction) { _, _ in
+            consumePendingQuickAction()
+        }
+        .overlay {
+            PrivacyLockOverlayView(manager: PrivacyLockManager.shared)
+        }
+        .fullScreenCover(item: $directPlayItem) { item in
+            DirectMediaPlayerSheet(item: item)
+        }
+        .sheet(isPresented: $showingWiFiTransfer) {
+            NavigationStack {
+                WiFiTransferSheetView()
+            }
+        }
+        .sheet(isPresented: $showingPersonalAddStorage) {
+            NavigationStack {
+                AddNetworkStorageView(
+                    onSelectNativeShare: {
+                        showingPersonalAddStorage = false
+                        showAddServer()
+                    },
+                    onSelectNativeServer: {
+                        showingPersonalAddStorage = false
+                        showAddServer()
+                    }
+                )
+            }
+        }
+        .onAppear {
+            SiriVideoCatalog.shared.source = appModel
+            quickActionsManager.registerDefaultShortcuts(
+                continueWatchingTitle: PersonalMediaRecordsStore.shared.history.first?.title
+            )
+            consumePendingPersonalRoute()
+            consumePendingQuickAction()
+        }
         .receiveVideoActions(profile: appModel.profiles.activeProfileID,
                              ready: mediaLinkContext.scope != nil && mediaLinkContext.ready && !appModel.isOfflineMode) { link in
             mediaLinks.receive(link, context: mediaLinkContext)
@@ -258,6 +312,7 @@ public struct PlozziOSRootView: View {
                         return presentedMediaLink?.id == request.id && context.scope == request.scope && context.ready
                     },
                     onNotificationPresentationDismissed: { notificationDismissals.remove($0) },
+                    requestedTab: $requestedPersonalTab,
                     systemColorScheme: systemColorScheme
                 )
                 .allowsHitTesting(!showingProfileSwitcher)
@@ -1068,6 +1123,67 @@ public struct PlozziOSRootView: View {
             pairingServer = descriptor
         }
     }
+
+    private func consumePendingPersonalRoute() {
+        guard let route = deepLinkCoordinator.consumePendingRoute() else { return }
+        switch route {
+        case let .playDirect(url, title, headers):
+            let resolvedTitle = title ?? (url.lastPathComponent.isEmpty ? "外部直链" : url.lastPathComponent)
+            directPlayItem = DirectPlaybackItem(
+                id: "deeplink::\(url.absoluteString)",
+                title: resolvedTitle,
+                fileName: url.lastPathComponent.isEmpty ? resolvedTitle : url.lastPathComponent,
+                url: url,
+                httpHeaders: headers,
+                sourceName: "深度链接",
+                sourceKind: "deeplink"
+            )
+        case .addStorage:
+            showingPersonalAddStorage = true
+        case .wifiTransfer:
+            showingWiFiTransfer = true
+        case .oauthCallback:
+            appModel.transientStatusPresenter.present(icon: "checkmark.circle", text: "网盘授权回调已接收")
+        case .openTab(let tab):
+            switch tab {
+            case "cloud", "library", "cloudLibrary": requestedPersonalTab = .cloudLibrary
+            case "records", "history": requestedPersonalTab = .records
+            case "search": requestedPersonalTab = .search
+            case "home": requestedPersonalTab = .home
+            default: break
+            }
+        }
+    }
+
+    private func consumePendingQuickAction() {
+        guard let action = quickActionsManager.consumePendingAction() else { return }
+        switch action {
+        case .continueWatching:
+            if let latest = PersonalMediaRecordsStore.shared.history.first,
+               let urlStr = latest.mediaURLString,
+               let url = URL(string: urlStr) {
+                directPlayItem = DirectPlaybackItem(
+                    id: latest.id,
+                    title: latest.title,
+                    fileName: latest.fileName,
+                    url: url,
+                    startPosition: latest.positionSeconds,
+                    httpHeaders: latest.httpHeaders ?? [:],
+                    sourceName: latest.sourceName,
+                    sourceKind: latest.sourceKind,
+                    byteSize: latest.byteSize
+                )
+            } else {
+                requestedPersonalTab = .records
+            }
+        case .wifiTransfer:
+            showingWiFiTransfer = true
+        case .cloudBrowser:
+            requestedPersonalTab = .cloudLibrary
+        case .search:
+            requestedPersonalTab = .search
+        }
+    }
 }
 
 /// Keeps scene-environment invalidation out of the full app root. Process
@@ -1106,6 +1222,8 @@ enum PlozziOSDestination: Identifiable, Hashable {
     case liveTV
     case downloads
     case music
+    case cloudLibrary
+    case records
     case search
     case settings
     case allLibraries
@@ -1121,6 +1239,8 @@ enum PlozziOSDestination: Identifiable, Hashable {
         case .liveTV: "liveTV"
         case .downloads: "downloads"
         case .music: "music"
+        case .cloudLibrary: "cloudLibrary"
+        case .records: "records"
         case .search: "search"
         case .settings: "settings"
         case .allLibraries: "allLibraries"
@@ -1136,6 +1256,8 @@ enum PlozziOSDestination: Identifiable, Hashable {
         case "liveTV": self = .liveTV
         case "downloads": self = .downloads
         case "music": self = .music
+        case "cloudLibrary": self = .cloudLibrary
+        case "records": self = .records
         case "search", "discover": self = .search
         case "settings": self = .settings
         case "allLibraries": self = .allLibraries
@@ -1159,6 +1281,8 @@ enum PlozziOSDestination: Identifiable, Hashable {
         case .liveTV: "Live TV"
         case .downloads: "Downloads"
         case .music: "Music"
+        case .cloudLibrary: "资源库"
+        case .records: "记录"
         case .search: "Search"
         case .settings: "Settings"
         case .allLibraries: AllLibrariesBrowse.title
@@ -1179,6 +1303,8 @@ enum PlozziOSDestination: Identifiable, Hashable {
         case .liveTV: "antenna.radiowaves.left.and.right"
         case .downloads: "arrow.down.circle"
         case .music: "music.note"
+        case .cloudLibrary: "folder.badge.gearshape"
+        case .records: "clock.arrow.circlepath"
         case .search: "magnifyingglass"
         case .settings: "gearshape"
         case .allLibraries: "square.stack.3d.up"
@@ -1338,6 +1464,7 @@ struct PlozziOSTabShell: View {
     @State private var hasChosenNavigationDestination = false
     @State private var scrollToTopRequest = 0
     @State private var searchFocusRequest = 0
+    @ObservedObject private var personalMediaPrefs = PersonalMediaPreferencesStore.shared
     let homeViewModelBox: LazyViewState<HomeViewModel>
     @Environment(\.plozziOSUpcomingFeedLoader) private var upcomingFeedLoader
     var sharedHomeViewModel: HomeViewModel {
@@ -1420,6 +1547,7 @@ struct PlozziOSTabShell: View {
     @Binding var presentedMediaLink: PlozziOSMediaLinkRequest?
     let mediaLinkIsCurrent: @MainActor (PlozziOSMediaLinkRequest) -> Bool
     let onNotificationPresentationDismissed: (PlozziOSRootView.NotificationPresentation) -> Void
+    @Binding var requestedTab: PlozziOSDestination?
     let systemColorScheme: ColorScheme
     let onLiveTVActivityChanged: (Bool) -> Void
 
@@ -1437,6 +1565,7 @@ struct PlozziOSTabShell: View {
         mediaLinkIsCurrent: @escaping @MainActor (PlozziOSMediaLinkRequest) -> Bool = { _ in false },
         onNotificationPresentationDismissed:
             @escaping (PlozziOSRootView.NotificationPresentation) -> Void = { _ in },
+        requestedTab: Binding<PlozziOSDestination?> = .constant(nil),
         systemColorScheme: ColorScheme
     ) {
         self.appModel = appModel
@@ -1451,6 +1580,7 @@ struct PlozziOSTabShell: View {
         _presentedMediaLink = presentedMediaLink
         self.mediaLinkIsCurrent = mediaLinkIsCurrent
         self.onNotificationPresentationDismissed = onNotificationPresentationDismissed
+        _requestedTab = requestedTab
         self.systemColorScheme = systemColorScheme
         let visible = Self.configuredDestinations(appModel: appModel)
         let initial: PlozziOSDestination
@@ -1541,6 +1671,18 @@ struct PlozziOSTabShell: View {
         }
         if retainsExplicitWatchlistEntry, !configured.contains(.watchlist) {
             configured.append(.watchlist)
+        }
+        // Expose Cloud/Local Browser ("资源库") & Records Center ("记录") respecting PersonalMediaPreferencesStore (P16).
+        let insertIndex = configured.firstIndex(where: { $0 == .search || $0 == .settings }) ?? configured.endIndex
+        var personalTabs: [PlozziOSDestination] = []
+        if personalMediaPrefs.appearance.showLibraryTab, !configured.contains(.cloudLibrary) {
+            personalTabs.append(.cloudLibrary)
+        }
+        if personalMediaPrefs.appearance.showRecordsTab, !configured.contains(.records) {
+            personalTabs.append(.records)
+        }
+        if !personalTabs.isEmpty {
+            configured.insert(contentsOf: personalTabs, at: insertIndex)
         }
         return AppAdmissionNavigation.destinations(
             configured,
@@ -1643,6 +1785,22 @@ struct PlozziOSTabShell: View {
             if let music = appModel.music {
                 PlozziOSMusicDestination(appModel: appModel, music: music, onShowSettings: showSettings)
             }
+        case .cloudLibrary:
+            CloudAndLocalBrowserView()
+                .toolbar {
+                    if usesVerticalToolbar || !hasVisibleSettingsNavigationEntry {
+                        PlozziOSSettingsToolbarItem(horizontalPlacement: .primaryAction, action: showSettings)
+                    }
+                }
+                .background { AppBackground(palette: palette) }
+        case .records:
+            RecordsCenterView()
+                .toolbar {
+                    if usesVerticalToolbar || !hasVisibleSettingsNavigationEntry {
+                        PlozziOSSettingsToolbarItem(horizontalPlacement: .primaryAction, action: showSettings)
+                    }
+                }
+                .background { AppBackground(palette: palette) }
         case .home:
             PlozziOSDestinationView(
                 destination: .home,
@@ -2058,6 +2216,11 @@ struct PlozziOSTabShell: View {
         }
         .onChange(of: appModel.pendingStandaloneLiveTVEntry, initial: true) { _, _ in
             consumeStandaloneEntryIfNeeded()
+        }
+        .onChange(of: requestedTab) { _, target in
+            guard let target else { return }
+            requestedTab = nil
+            openDestination(target)
         }
         .onChange(of: tabDestinationKey, initial: true) { _, _ in
             if !hasChosenNavigationDestination,
@@ -2967,7 +3130,7 @@ private struct PlozziOSDestinationView: View {
                 viewModel: sharedHomeViewModel,
                 onShowSettings: onShowSettings
             )
-        case .upcoming, .liveTV, .library, .allLibraries, .music:
+        case .upcoming, .liveTV, .library, .allLibraries, .music, .cloudLibrary, .records:
             EmptyView()
         case .search:
             PlozziOSSearchView(

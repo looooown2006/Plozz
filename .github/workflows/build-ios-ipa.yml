@@ -1,0 +1,240 @@
+name: Build iOS Unsigned IPA (Sideloadly)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "App/PlozziOS/**"
+      - "Sources/**"
+      - "Tests/PersonalMediaExtensionsTests/**"
+      - "Package.swift"
+      - "Package.resolved"
+      - "project.yml"
+      - ".github/workflows/build-ios-ipa.yml"
+  pull_request:
+    paths:
+      - "App/PlozziOS/**"
+      - "Sources/**"
+      - "Tests/PersonalMediaExtensionsTests/**"
+      - "Package.swift"
+      - "Package.resolved"
+      - "project.yml"
+      - ".github/workflows/build-ios-ipa.yml"
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: "macOS runner label (default: macos-26)"
+        type: string
+        default: "macos-26"
+        required: false
+      run_tests:
+        description: "Run PersonalMediaExtensionsTests before archiving"
+        type: boolean
+        default: true
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-ios-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GIT_CONFIG_PARAMETERS: "'safe.bareRepository=all'"
+  PLOZZ_ID_SUFFIX: ".selfbuild"
+  PLOZZ_NAME_SUFFIX: ""
+  PLOZZ_URL_SCHEME: "plozz"
+  PLOZZ_PAIRING_SERVICE_TYPE: "_plozz-pair._tcp"
+  PLOZZ_IOS_APP_ENTITLEMENTS: "App/PlozziOS/PlozziOS.branded.entitlements"
+
+jobs:
+  build-ios-ipa:
+    name: Test & Build Unsigned iOS IPA
+    runs-on: ${{ inputs.runner || 'macos-26' }}
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Select latest Xcode & inspect toolchain
+        run: |
+          set -euo pipefail
+          LATEST_XCODE="$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -n "$LATEST_XCODE" ]; then
+            echo "Selecting $LATEST_XCODE"
+            sudo xcode-select -s "$LATEST_XCODE/Contents/Developer"
+          fi
+          xcodebuild -version
+          swift --version
+
+      - name: Install XcodeGen if missing
+        run: |
+          set -euo pipefail
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+
+      - name: Cache SwiftPM packages & build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/org.swift.swiftpm
+            ~/Library/Caches/org.swift.swiftpm
+            .build/SourcePackages
+            .build/spm-cache
+          key: ${{ runner.os }}-spm-ios-${{ hashFiles('Package.resolved', 'Package.swift') }}
+          restore-keys: |
+            ${{ runner.os }}-spm-ios-
+
+      - name: Prepare secret-free local xcconfig stub
+        run: |
+          set -euo pipefail
+          if [ -e "Config/Secrets.local.xcconfig" ] || [ -e ".env.fastlane" ]; then
+            echo "Error: Private secret configuration must not be committed to CI." >&2
+            exit 1
+          fi
+          printf '// Intentionally empty for unsigned CI build (zero hardcoded secrets).\n' > Config/Secrets.local.xcconfig
+
+      - name: Run PersonalMediaExtensionsTests (Swift Package)
+        if: ${{ inputs.run_tests != false }}
+        run: |
+          set -euo pipefail
+          mkdir -p .build/SourcePackages
+          if swift test --filter PersonalMediaExtensionsTests 2>&1 | tee .build/swift-test.log; then
+            echo "PersonalMediaExtensionsTests passed via swift test."
+          else
+            echo "Falling back to iOS Simulator xcodebuild test against Package.swift..."
+            SIM_DEST="$(xcrun simctl list devices available iPhone | awk -F '[()]' '/iPhone/{print "platform=iOS Simulator,id=" $2; exit}')"
+            if [ -z "$SIM_DEST" ]; then
+              SIM_DEST="generic/platform=iOS Simulator"
+            fi
+            xcodebuild test \
+              -scheme Plozz-Package \
+              -only-testing:PersonalMediaExtensionsTests \
+              -destination "$SIM_DEST" \
+              -derivedDataPath "$PWD/.build/DerivedDataTests" \
+              -clonedSourcePackagesDirPath "$PWD/.build/SourcePackages" \
+              CODE_SIGNING_ALLOWED=NO \
+              COMPILER_INDEX_STORE_ENABLE=NO \
+              ONLY_ACTIVE_ARCH=YES
+          fi
+
+      - name: Generate Xcode project
+        run: |
+          set -euo pipefail
+          chmod +x tools/generate-project.sh
+          tools/generate-project.sh
+
+      - name: Resolve Swift Package dependencies for Xcode project
+        run: |
+          set -euo pipefail
+          mkdir -p .build/SourcePackages
+          xcodebuild -resolvePackageDependencies \
+            -project Plozz.xcodeproj \
+            -scheme PlozziOS \
+            -clonedSourcePackagesDirPath "$PWD/.build/SourcePackages"
+
+      - name: Build unsigned Release PlozziOS.app (arm64)
+        run: |
+          set -euo pipefail
+          mkdir -p .build/DerivedDataRelease .build/artifacts
+          xcodebuild build \
+            -project Plozz.xcodeproj \
+            -scheme PlozziOS \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$PWD/.build/DerivedDataRelease" \
+            -clonedSourcePackagesDirPath "$PWD/.build/SourcePackages" \
+            ARCHS=arm64 \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            PROVISIONING_PROFILE_SPECIFIER="" \
+            2>&1 | tee .build/artifacts/xcodebuild-ios-release.log
+
+      - name: Package & verify unsigned IPA for Sideloadly
+        id: package
+        run: |
+          set -euo pipefail
+          APP_PATH="$PWD/.build/DerivedDataRelease/Build/Products/Release-iphoneos/Plozz.app"
+          if [ ! -d "$APP_PATH" ]; then
+            echo "Error: Built Plozz.app not found at $APP_PATH" >&2
+            exit 1
+          fi
+
+          STAGE_DIR="$PWD/.build/ipa-stage"
+          rm -rf "$STAGE_DIR"
+          mkdir -p "$STAGE_DIR/Payload"
+          ditto "$APP_PATH" "$STAGE_DIR/Payload/Plozz.app"
+
+          # Strip signatures & provisioning profiles so Sideloadly/AltStore can re-sign cleanly.
+          find "$STAGE_DIR/Payload/Plozz.app" -name "_CodeSignature" -type d -exec rm -rf {} +
+          find "$STAGE_DIR/Payload/Plozz.app" -name "embedded.mobileprovision" -delete
+          find "$STAGE_DIR/Payload/Plozz.app" -type f -perm +111 | while IFS= read -r bin; do
+            if file "$bin" | grep -q "Mach-O"; then
+              codesign --remove-signature "$bin" 2>/dev/null || true
+            fi
+          done
+
+          # Verify required Info.plist keys & ensure zero hardcoded secrets leaked into plist.
+          python3 - "$STAGE_DIR/Payload/Plozz.app/Info.plist" <<'PY'
+          import plistlib, sys
+          info = plistlib.loads(open(sys.argv[1], "rb").read())
+          required = [
+              "NSLocalNetworkUsageDescription",
+              "NSFaceIDUsageDescription",
+              "NSPhotoLibraryUsageDescription",
+              "UIBackgroundModes",
+              "CFBundleURLTypes",
+          ]
+          missing = [k for k in required if not info.get(k)]
+          if missing:
+              raise SystemExit(f"Missing required Info.plist keys: {missing}")
+          if "audio" not in info.get("UIBackgroundModes", []):
+              raise SystemExit("UIBackgroundModes must include 'audio'")
+          secret_keys = [
+              "OMDBAPIKey", "TMDBBearerToken", "TVDBAPIKey", "TraktClientID",
+              "AniListClientSecret", "LastFmSharedSecret", "PlozzSentryDSN",
+              "BaiduPanClientSecret", "Cloud123ClientSecret",
+          ]
+          leaked = [k for k in secret_keys if str(info.get(k, "")).strip()]
+          if leaked:
+              raise SystemExit(f"Unexpected non-empty secret keys in unsigned IPA: {leaked}")
+          print("Info.plist verification passed.")
+          PY
+
+          IPA_NAME="Plozz-iOS-unsigned-${GITHUB_SHA::7}.ipa"
+          IPA_PATH="$PWD/.build/artifacts/$IPA_NAME"
+          (cd "$STAGE_DIR" && ditto -c -k --norsrc --keepParent Payload "$IPA_PATH")
+          shasum -a 256 "$IPA_PATH" > "$IPA_PATH.sha256"
+          echo "ipa_path=$IPA_PATH" >> "$GITHUB_OUTPUT"
+          echo "sha_path=$IPA_PATH.sha256" >> "$GITHUB_OUTPUT"
+          ls -lh "$IPA_PATH"
+
+      - name: Upload unsigned iOS IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Plozz-iOS-unsigned-ipa
+          path: |
+            ${{ steps.package.outputs.ipa_path }}
+            ${{ steps.package.outputs.sha_path }}
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Plozz-iOS-build-logs
+          path: |
+            .build/artifacts/*.log
+            .build/swift-test.log
+          if-no-files-found: ignore
+          retention-days: 7
