@@ -14,11 +14,25 @@ struct OpenSubtitlesPlayback: Sendable {
         self.query = query
         let context = RemoteSubtitleContext(request: request)
         let session = provider.session
-        let parts = [profileID, provider.kind.rawValue, session.server.id, session.userID,
-                     request.item.sourceAccountID ?? accountID ?? "", context.itemID,
-                     context.mediaSourceID ?? "", request.audioSourceID ?? "", request.sourceFileName ?? "",
-                     request.sourceMetadata?.sourceRevision ?? "",
-                     request.sourceMetadata?.fileSizeBytes.map(String.init) ?? ""]
+        let resolvedAccount = request.item.sourceAccountID ?? accountID ?? ""
+        let resolvedSourceID = context.mediaSourceID ?? ""
+        let resolvedAudioID = request.audioSourceID ?? ""
+        let resolvedFileName = request.sourceFileName ?? ""
+        let resolvedRevision = request.sourceMetadata?.sourceRevision ?? ""
+        let resolvedFileSize = request.sourceMetadata?.fileSizeBytes.map(String.init) ?? ""
+        let parts: [String] = [
+            profileID,
+            provider.kind.rawValue,
+            session.server.id,
+            session.userID,
+            resolvedAccount,
+            context.itemID,
+            resolvedSourceID,
+            resolvedAudioID,
+            resolvedFileName,
+            resolvedRevision,
+            resolvedFileSize
+        ]
         let material = parts.map { "\($0.utf8.count):\($0)" }.joined()
         scope = SHA256.hash(data: Data(material.utf8)).map { String(format: "%02x", $0) }.joined()
     }
