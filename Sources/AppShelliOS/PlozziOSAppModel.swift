@@ -120,14 +120,17 @@ final class PlozziOSAppModel {
 
     var liveTVAdmissionDiagnostic: String { // l10n:content - diagnostic log fields, never display copy.
         guard HandoffDiagnostics.isEnabled else { return "" }
-        return "canEnter=\(canEnterApp) chooseProfile=\(mustChooseProfile)"
-            + " launchSelectionPending=\(requiresLaunchProfileSelection && !didCompleteLaunchProfileSelection)"
-            + " lockedSwitch=\(lockedSwitch != nil) parentalSwitch=\(parentalSwitch != nil)"
-            + " identitySelection=\(pendingIdentityAccount != nil) librarySelection=\(pendingLibrarySelection != nil)"
-            + " firstRun=\(pendingFirstRunStep != nil) profileOnboarding=\(profileOnboardingStep != nil)"
-            + " plexPIN=\(plexHomeUsers.pendingPlexPINRequest != nil) needsUnlock=\(activeProfileNeedsUnlock)"
-            + " identityPending=\(profiles.activeProfile.awaitsIdentity(amongAccounts: accountsProviders.activeAccountIDs))"
-            + " actionableIdentityPending=\(accountsProviders.activeProfileAwaitsIdentity)"
+        let parts: [String] = [
+            "canEnter=\(canEnterApp) chooseProfile=\(mustChooseProfile)",
+            "launchSelectionPending=\(requiresLaunchProfileSelection && !didCompleteLaunchProfileSelection)",
+            "lockedSwitch=\(lockedSwitch != nil) parentalSwitch=\(parentalSwitch != nil)",
+            "identitySelection=\(pendingIdentityAccount != nil) librarySelection=\(pendingLibrarySelection != nil)",
+            "firstRun=\(pendingFirstRunStep != nil) profileOnboarding=\(profileOnboardingStep != nil)",
+            "plexPIN=\(plexHomeUsers.pendingPlexPINRequest != nil) needsUnlock=\(activeProfileNeedsUnlock)",
+            "identityPending=\(profiles.activeProfile.awaitsIdentity(amongAccounts: accountsProviders.activeAccountIDs))",
+            "actionableIdentityPending=\(accountsProviders.activeProfileAwaitsIdentity)"
+        ]
+        return parts.joined(separator: " ")
     }
 
     var isActiveProfileAuthorized: Bool {

@@ -375,16 +375,17 @@ struct PlozziOSHomeView: View {
         if FanoutDiagnostics.isEnabled {
             let cachedHero = viewModel.cachedHeroItems(for: settings)
             let rowSeed = Self.cachedRowHeroSeed(for: settings, content: viewModel.state.value)
-            FanoutDiagnostics.emit(
-                "HOMESEED launch active=\(settings.isActive) "
-                + "sources=\(settings.sources.map(\.rawValue).joined(separator: ",")) "
-                + "cached=\(cachedHero.map { String($0.count) } ?? "nil") "
-                + "rowSeed=\(rowSeed.map { String($0.count) } ?? "nil") "
-                + "cachedContent=\(viewModel.state.value != nil) "
-                + "store=\(viewModel.hasPersistedSnapshot) "
-                + "cw=\(viewModel.state.value?.continueWatching.count ?? -1) "
-                + "liveLoadDone=\(viewModel.hasCompletedLiveLoad)"
-            )
+            let seedMessageParts: [String] = [
+                "HOMESEED launch active=\(settings.isActive)",
+                "sources=\(settings.sources.map(\.rawValue).joined(separator: ","))",
+                "cached=\(cachedHero.map { String($0.count) } ?? "nil")",
+                "rowSeed=\(rowSeed.map { String($0.count) } ?? "nil")",
+                "cachedContent=\(viewModel.state.value != nil)",
+                "store=\(viewModel.hasPersistedSnapshot)",
+                "cw=\(viewModel.state.value?.continueWatching.count ?? -1)",
+                "liveLoadDone=\(viewModel.hasCompletedLiveLoad)"
+            ]
+            FanoutDiagnostics.emit(seedMessageParts.joined(separator: " "))
         }
         if settings.isActive,
            let seed = viewModel.cachedHeroItems(for: settings)
@@ -2717,15 +2718,16 @@ struct PlozziOSHomeHeroCarousel: View {
         guard isActive, !transitionInProgress else { return }
         swipeTarget = SwipeTarget(id: target.id, forward: forward)
         settlement = .advance
-        HeroArtDiagnostics.emit(
-            "slide BEGIN from=\(currentItem?.title ?? "?") to=\(target.title) "
-            + "forward=\(forward) "
-            + "fromResident=\(currentItem.map(backdropIsResident) ?? false) "
-            + "toResident=\(backdropIsResident(target)) "
-            + "trailerShowing=\(currentItem.map { trailerController.isShowing($0.id) } ?? false) "
-            + "trailerPlaying=\(trailerController.isPlaying) "
-            + "dragOffset=\(Int(dragOffset))"
-        )
+        let transitionParts: [String] = [
+            "slide BEGIN from=\(currentItem?.title ?? "?") to=\(target.title)",
+            "forward=\(forward)",
+            "fromResident=\(currentItem.map(backdropIsResident) ?? false)",
+            "toResident=\(backdropIsResident(target))",
+            "trailerShowing=\(currentItem.map { trailerController.isShowing($0.id) } ?? false)",
+            "trailerPlaying=\(trailerController.isPlaying)",
+            "dragOffset=\(Int(dragOffset))"
+        ]
+        HeroArtDiagnostics.emit(transitionParts.joined(separator: " "))
         let distance = max(stageWidth, 1)
         let currentProgress = min(abs(dragOffset) / distance, 1)
         let remainingProgress = max(1 - currentProgress, 0)

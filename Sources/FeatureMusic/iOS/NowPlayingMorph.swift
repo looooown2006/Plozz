@@ -2416,14 +2416,14 @@ private struct IslandContent: View {
         // them. They collapse away with the skip, since a pill dropped into the
         // tab bar is never wide.
         let extras = wide ? 3 * (30 + 10) * (1 - collapse) : 0
-        let fixed = Morph.islandArtLeading        // 20 leading inset
-                  + Morph.islandArtSide           // 34 artwork
-                  + 10                            // artwork → text gap
-                  + 10                            // text → play gap
-                  + 30                            // play button
-                  + skip
-                  + extras
-                  + Morph.islandContentPad        // 12 trailing inset
+        var fixed: CGFloat = Morph.islandArtLeading        // 20 leading inset
+        fixed += Morph.islandArtSide                       // 34 artwork
+        fixed += 10                                        // artwork → text gap
+        fixed += 10                                        // text → play gap
+        fixed += 30                                        // play button
+        fixed += skip
+        fixed += extras
+        fixed += Morph.islandContentPad                    // 12 trailing inset
         return max(pill - fixed, 1)
     }
     /// Current text-zone width (drives layout so the play button sits correctly).

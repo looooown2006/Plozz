@@ -679,22 +679,24 @@ struct PlaybackDetailView: View {
             return playbackFormRows
         }
         #endif
-        return subtitleRows
-            + audioRows
-            + versionSelectionRows
-            + [zoomRow]
-            + pictureRows
-            + bufferRows
-            + [displayFadeGroup]
-            + skipIntroRows
-            + skipIntervalRows
-            + resumeRows
-            + scrubbingRows
-            + playerControlsRows
-            + upNextRows
-            + [SettingsSplitRow(id: "player-tabs", title: "Player tabs") { playerTabsLink }.labeledControl()]
-            + discRows
-            + advancedRows
+        var result: [SettingsSplitRow] = []
+        result.append(contentsOf: subtitleRows)
+        result.append(contentsOf: audioRows)
+        result.append(contentsOf: versionSelectionRows)
+        result.append(zoomRow)
+        result.append(contentsOf: pictureRows)
+        result.append(contentsOf: bufferRows)
+        result.append(displayFadeGroup)
+        result.append(contentsOf: skipIntroRows)
+        result.append(contentsOf: skipIntervalRows)
+        result.append(contentsOf: resumeRows)
+        result.append(contentsOf: scrubbingRows)
+        result.append(contentsOf: playerControlsRows)
+        result.append(contentsOf: upNextRows)
+        result.append(SettingsSplitRow(id: "player-tabs", title: "Player tabs") { playerTabsLink }.labeledControl())
+        result.append(contentsOf: discRows)
+        result.append(contentsOf: advancedRows)
+        return result
     }
 
     private var playerTabsLink: some View {

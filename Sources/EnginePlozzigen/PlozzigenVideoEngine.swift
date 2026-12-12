@@ -2764,19 +2764,29 @@ public final class PlozzigenVideoEngine: VideoEngine, LiveChannelEngine {
             guard let value, value.isFinite else { return "unknown" }
             return String(format: "%.3f", value)
         }
-        return "playback PIPELINE instance=\(instance) phase=\(phase) route=\(route) sourcePosition=\(number(position))"
-            + " playerSpan=\(number(telemetry.forwardBufferSeconds)) engineBuffer=\(number(engineBuffer))"
-            + " readerAheadBytes=\(telemetry.readerWindowAheadBytes.map(String.init) ?? "unknown")"
-            + " sourceBytes=\(telemetry.demuxerBytesFetched) muxBytes=\(telemetry.muxedBytesLifetime)"
-            + " servedBytes=\(telemetry.serverBytesSentLifetime) cachedBytes=\(telemetry.cachedBytes.map(String.init) ?? "unknown")"
-            + " bridgeBytes=\(telemetry.audioBridgeLiveBytes) bridgeMbps=\(number(telemetry.audioBridgeBitrateMbps))"
-            + " restarts=\(telemetry.producerRestartCount) dropped=\(telemetry.droppedFrameCount.map(String.init) ?? "unknown")"
-            + " rssMB=\(telemetry.rssMb)"
-            + " audioID=\(audio.map { String($0.id) } ?? "unknown")"
-            + " audioCodec=\(HandoffDiagnostics.redactedDetail(audio?.codec ?? "unknown"))"
-            + " audioChannels=\(audio?.channels.map(String.init) ?? "unknown")"
-            + " audioDelivery=\(audioDelivery)"
-            + " engineSubtitleID=\(subtitleID.map(String.init) ?? "none")"
+        let readerAhead = telemetry.readerWindowAheadBytes.map(String.init) ?? "unknown"
+        let cached = telemetry.cachedBytes.map(String.init) ?? "unknown"
+        let dropped = telemetry.droppedFrameCount.map(String.init) ?? "unknown"
+        let audioID = audio.map { String($0.id) } ?? "unknown"
+        let audioCodec = HandoffDiagnostics.redactedDetail(audio?.codec ?? "unknown")
+        let audioChannels = audio?.channels.map(String.init) ?? "unknown"
+        let engineSubtitle = subtitleID.map(String.init) ?? "none"
+        let segments: [String] = [
+            "playback PIPELINE instance=\(instance) phase=\(phase) route=\(route) sourcePosition=\(number(position))",
+            "playerSpan=\(number(telemetry.forwardBufferSeconds)) engineBuffer=\(number(engineBuffer))",
+            "readerAheadBytes=\(readerAhead)",
+            "sourceBytes=\(telemetry.demuxerBytesFetched) muxBytes=\(telemetry.muxedBytesLifetime)",
+            "servedBytes=\(telemetry.serverBytesSentLifetime) cachedBytes=\(cached)",
+            "bridgeBytes=\(telemetry.audioBridgeLiveBytes) bridgeMbps=\(number(telemetry.audioBridgeBitrateMbps))",
+            "restarts=\(telemetry.producerRestartCount) dropped=\(dropped)",
+            "rssMB=\(telemetry.rssMb)",
+            "audioID=\(audioID)",
+            "audioCodec=\(audioCodec)",
+            "audioChannels=\(audioChannels)",
+            "audioDelivery=\(audioDelivery)",
+            "engineSubtitleID=\(engineSubtitle)"
+        ]
+        return segments.joined(separator: " ")
     }
 
     private func observeEngine() {
