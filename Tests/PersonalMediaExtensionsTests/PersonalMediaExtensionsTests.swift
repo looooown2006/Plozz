@@ -99,6 +99,51 @@ final class PersonalMediaExtensionsTests: XCTestCase {
         let replacer = AhoCorasickReplacer(entries: entries)
         // Single-pass prevents cascading foo -> bar -> baz corruption.
         XCTAssertEqual(replacer.apply(to: "foo and bar"), "bar and baz")
+
+        // AI-05: Whole-word CJK boundary prevents matching inside compound words.
+        let cjkReplacer = AhoCorasickReplacer(entries: [
+            AISubtitleGlossaryEntry(sourceTerm: "猫", replacement: "CAT", scope: .both, isWholeWord: true)
+        ])
+        XCTAssertEqual(cjkReplacer.apply(to: "一只 猫 和 猫咪"), "一只 CAT 和 猫咪")
+
+        // DM-02: ASS files starting with [Script Info] must not be misclassified as JSON.
+        let assSample = """
+        [Script Info]
+        ScriptType: v4.00+
+        [Events]
+        Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+        Dialogue: 0,0:00:01.00,0:00:05.00,Default,,0,0,0,,hello ass
+        """
+        let importedASS = DanmakuLocalImporter.importText(assSample)
+        XCTAssertEqual(importedASS.count, 1)
+        XCTAssertEqual(importedASS.first?.text, "hello ass")
+
+        // DM-03: Out-of-order comments must still honor per-second rate limits and dedup.
+        var rules = DanmakuFilterRuleSet()
+        rules.maxCommentsPerSecond = 1
+        rules.deduplicateRepeatedText = true
+        let engine = DanmakuFilterEngine(ruleSet: rules)
+        let outOfOrder = [
+            DanmakuComment(timeSeconds: 0.1, text: "first"),
+            DanmakuComment(timeSeconds: 1.2, text: "second"),
+            DanmakuComment(timeSeconds: 0.4, text: "third")
+        ]
+        let filtered = engine.filter(outOfOrder)
+        XCTAssertEqual(filtered.count, 2)
+
+        // PM-06: Finite huge Double timestamps must not trap during Int conversion.
+        let hugeNote = VideoNoteEntry(mediaID: "m1", mediaTitle: "Huge", timestampSeconds: 1e100, content: "ok")
+        XCTAssertEqual(hugeNote.formattedTimestamp, "00:00")
+
+        // LOCAL-03: ZIP32 archive limit validation must reject >= 4 GiB files instead of silently skipping.
+        let oversized = WiFiArchiveItem(
+            archivePath: "movie.mkv",
+            fileURL: URL(fileURLWithPath: "/tmp/movie.mkv"),
+            byteSize: Int64(UInt32.max) + 1024,
+            modifiedAt: Date()
+        )
+        XCTAssertThrowsError(try WiFiArchiveStreamer.validateArchiveLimits(items: [oversized], format: .zip))
+        XCTAssertNoThrow(try WiFiArchiveStreamer.validateArchiveLimits(items: [oversized], format: .tar))
     }
 
     func testDanmakuBinarySearchWindowAndTwoStepEpisodeID() {

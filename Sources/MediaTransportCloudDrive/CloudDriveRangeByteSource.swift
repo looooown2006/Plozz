@@ -387,9 +387,13 @@ public final class CloudDriveRangeByteSource: MediaTransportByteSource, @uncheck
         self.maxPrefetchChunks = max(0, min(clampedCache / 2, maxPrefetchChunks))
         self.session = session
         self.retryPolicy = retryPolicy
-        self.l2DiskCache = l2DiskCache
-        let etagPart = initialDescriptor.etag ?? "noetag"
-        self.l2CacheNamespace = l2CacheNamespace ?? "\(initialDescriptor.url.host ?? "cloud")|\(initialDescriptor.byteSize)|\(etagPart)"
+        // Disable cross-session L2 reuse unless a strong version identifier (ETag) is present,
+        // and always bind namespace to both byteSize and ETag so replaced remote files never serve stale chunks (fixes CD-02).
+        let trimmedETag = initialDescriptor.etag?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasReliableVersion = (trimmedETag?.isEmpty == false) && !(trimmedETag?.hasPrefix("W/") ?? false)
+        self.l2DiskCache = hasReliableVersion ? l2DiskCache : nil
+        let baseNamespace = l2CacheNamespace ?? (initialDescriptor.url.host ?? "cloud")
+        self.l2CacheNamespace = "\(baseNamespace)|\(initialDescriptor.byteSize)|\(trimmedETag ?? "noetag")"
         self.refreshDescriptor = refreshDescriptor
         self.state = State(
             currentDescriptor: initialDescriptor,
@@ -880,25 +884,42 @@ public final class CloudDriveRangeByteSource: MediaTransportByteSource, @uncheck
 
         switch http.statusCode {
         case 206:
-            if let contentRange = http.value(forHTTPHeaderField: "Content-Range") {
-                guard let parsed = Self.parseContentRange(contentRange) else {
-                    throw MediaTransportError.protocolViolation(reason: "malformed Content-Range header")
+            // RFC 9110 requires Content-Range on HTTP 206; reject missing headers instead of caching unverified bytes (fixes CD-04).
+            guard let contentRange = http.value(forHTTPHeaderField: "Content-Range") else {
+                throw MediaTransportError.protocolViolation(reason: "missing Content-Range header on HTTP 206")
+            }
+            guard let parsed = Self.parseContentRange(contentRange) else {
+                throw MediaTransportError.protocolViolation(reason: "malformed Content-Range header")
+            }
+            guard parsed.start == start,
+                  parsed.start >= 0,
+                  parsed.end >= parsed.start,
+                  parsed.end <= end else {
+                throw MediaTransportError.protocolViolation(reason: "invalid Content-Range bounds \(parsed.start)-\(parsed.end) for requested \(start)-\(end)")
+            }
+            if let total = parsed.total {
+                guard total > 0, parsed.end < total else {
+                    throw MediaTransportError.protocolViolation(reason: "Content-Range end \(parsed.end) exceeds total \(total)")
                 }
-                guard parsed.start == start else {
-                    throw MediaTransportError.protocolViolation(reason: "mismatched Content-Range start \(parsed.start) != \(start)")
-                }
-                if let total = parsed.total, byteSize > 0, total != byteSize {
+                if byteSize > 0, total != byteSize {
                     throw MediaTransportError.sourceChanged(reason: "remote size changed from \(byteSize) to \(total)")
                 }
-                let expectedRangeBytes = Int(min(Int64(Int.max), max(0, parsed.end - parsed.start + 1)))
-                // Reject short non-final 206 chunks so partial data never pollutes the LRU cache.
-                let isFinalChunk = (byteSize > 0 && parsed.end + 1 >= byteSize) || (parsed.total.map { parsed.end + 1 >= $0 } ?? false)
-                if !isFinalChunk && parsed.end < end {
-                    throw MediaTransportError.protocolViolation(reason: "short non-final 206 Content-Range end \(parsed.end) < \(end)")
-                }
-                if data.count < min(expectedRangeBytes, expectedMaxLen) {
-                    throw MediaTransportError.protocolViolation(reason: "truncated 206 body (\(data.count) < \(min(expectedRangeBytes, expectedMaxLen)))")
-                }
+            }
+            // Checked arithmetic prevents Int64 overflow when parsed.end == Int64.max (fixes CD-03).
+            let span = parsed.end - parsed.start
+            let (expectedRangeBytes64, spanOverflow) = span.addingReportingOverflow(1)
+            guard !spanOverflow, expectedRangeBytes64 >= 0 else {
+                throw MediaTransportError.protocolViolation(reason: "Content-Range length overflow")
+            }
+            let expectedRangeBytes = Int(min(Int64(Int.max), expectedRangeBytes64))
+            // Reject short non-final 206 chunks so partial data never pollutes the LRU cache.
+            let isFinalChunk = (byteSize > 0 && parsed.end >= byteSize - 1)
+                || (parsed.total.map { parsed.end >= $0 - 1 } ?? false)
+            if !isFinalChunk && parsed.end < end {
+                throw MediaTransportError.protocolViolation(reason: "short non-final 206 Content-Range end \(parsed.end) < \(end)")
+            }
+            if data.count < min(expectedRangeBytes, expectedMaxLen) {
+                throw MediaTransportError.protocolViolation(reason: "truncated 206 body (\(data.count) < \(min(expectedRangeBytes, expectedMaxLen)))")
             }
             if data.count <= expectedMaxLen {
                 return (data, nil)

@@ -495,13 +495,14 @@ public final class DanmakuOffsetMemoryStore: @unchecked Sendable {
 
     private func saveToDisk() {
         guard let url = storageURL else { return }
-        let payload = lock.withLock {
-            StoragePayload(episodeOffsets: episodeOffsets, seriesOffsets: seriesOffsets)
+        // Hold lock across snapshot + encode + atomic write so older snapshots cannot overwrite newer writes (fixes DM-05).
+        lock.withLock {
+            let payload = StoragePayload(episodeOffsets: episodeOffsets, seriesOffsets: seriesOffsets)
+            guard let data = try? JSONEncoder().encode(payload) else { return }
+            let dir = url.deletingLastPathComponent()
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try? data.write(to: url, options: .atomic)
         }
-        guard let data = try? JSONEncoder().encode(payload) else { return }
-        let dir = url.deletingLastPathComponent()
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        try? data.write(to: url, options: .atomic)
     }
 }
 
@@ -606,11 +607,13 @@ public final class DanmakuLocalComposer: @unchecked Sendable {
 
     private func saveToDisk() {
         guard let url = storageURL else { return }
-        let snapshot = lock.withLock { commentsByMediaKey }
-        guard let data = try? JSONEncoder().encode(snapshot) else { return }
-        let dir = url.deletingLastPathComponent()
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        try? data.write(to: url, options: .atomic)
+        // Hold lock across snapshot + encode + atomic write so concurrent commits serialize cleanly (fixes DM-05).
+        lock.withLock {
+            guard let data = try? JSONEncoder().encode(commentsByMediaKey) else { return }
+            let dir = url.deletingLastPathComponent()
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try? data.write(to: url, options: .atomic)
+        }
     }
 }
 

@@ -678,26 +678,17 @@ public actor OfflineDownloadManager {
 
             let finalDownloadedBytes: Int64
             do {
-                let remaining = totalSize > 0 ? max(0, totalSize - existingOffset) : 0
-                if totalSize > 0 && remaining >= multiSegmentThresholdBytes && parallelSegmentsPerFile > 1 {
-                    finalDownloadedBytes = try await runMultiSegmentDownload(
-                        id: id,
-                        workerToken: workerToken,
-                        startOffset: existingOffset,
-                        totalSize: totalSize,
-                        byteSource: byteSource,
-                        writer: writer
-                    )
-                } else {
-                    finalDownloadedBytes = try await runSequentialDownload(
-                        id: id,
-                        workerToken: workerToken,
-                        startOffset: existingOffset,
-                        totalSize: totalSize,
-                        byteSource: byteSource,
-                        writer: writer
-                    )
-                }
+                // Always stream sequentially so `.part` file length strictly represents a contiguous
+                // completed byte prefix and resumable downloads never leave sparse unwritten holes (fixes CD-01).
+                // Prefetching inside `byteSource` still pipelines concurrent range fetches in memory.
+                finalDownloadedBytes = try await runSequentialDownload(
+                    id: id,
+                    workerToken: workerToken,
+                    startOffset: existingOffset,
+                    totalSize: totalSize,
+                    byteSource: byteSource,
+                    writer: writer
+                )
                 await byteSource.shutdown()
             } catch {
                 writer.abort()

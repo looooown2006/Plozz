@@ -212,11 +212,14 @@ public final class DanmakuUserMuteStore: @unchecked Sendable {
 
     private func saveToDisk() {
         guard let url = storageURL else { return }
-        let ids = lock.withLock { Array(mutedRawIDs) }
-        guard let data = try? JSONEncoder().encode(ids) else { return }
-        let dir = url.deletingLastPathComponent()
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        try? data.write(to: url, options: .atomic)
+        // Hold lock across snapshot + encode + atomic write to prevent out-of-order overwrite (fixes DM-05).
+        lock.withLock {
+            let ids = Array(mutedRawIDs)
+            guard let data = try? JSONEncoder().encode(ids) else { return }
+            let dir = url.deletingLastPathComponent()
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try? data.write(to: url, options: .atomic)
+        }
     }
 }
 

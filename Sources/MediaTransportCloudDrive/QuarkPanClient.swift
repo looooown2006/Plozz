@@ -1402,11 +1402,28 @@ public struct QuarkPanShareService: Sendable {
             passcode: parsed.passcode,
             tokens: tokens
         )
-        let items = try await listSharedFiles(
-            pwdID: parsed.pwdID,
-            stoken: shareSession.stoken,
-            tokens: tokens
-        )
+        // Paginate through all share root pages so shares with >100 items never silently drop trailing files (fixes CD-06).
+        let pageSize = 100
+        let maxPages = 100
+        var allItems: [QuarkPanShareFileItem] = []
+        var seenFIDs: Set<String> = []
+        for page in 1...maxPages {
+            let batch = try await listSharedFiles(
+                pwdID: parsed.pwdID,
+                stoken: shareSession.stoken,
+                page: page,
+                pageSize: pageSize,
+                tokens: tokens
+            )
+            var added = 0
+            for item in batch where seenFIDs.insert(item.fid).inserted {
+                allItems.append(item)
+                added += 1
+            }
+            if batch.count < pageSize || added == 0 {
+                break
+            }
+        }
         let destinationFID = try await client.resolveFolderID(
             relativePath: toRelativePath,
             rootPath: rootPath,
@@ -1415,7 +1432,7 @@ public struct QuarkPanShareService: Sendable {
         return try await saveSharedFiles(
             pwdID: parsed.pwdID,
             stoken: shareSession.stoken,
-            items: items,
+            items: allItems,
             toParentFID: destinationFID,
             tokens: tokens,
             pollUntilComplete: true

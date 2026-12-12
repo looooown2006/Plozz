@@ -164,8 +164,9 @@ public struct VideoNoteEntry: Codable, Hashable, Identifiable, Sendable {
     }
 
     public var formattedTimestamp: String {
-        let safeSeconds = timestampSeconds.isFinite ? timestampSeconds : 0
-        let total = max(0, Int(safeSeconds))
+        let safeSeconds = timestampSeconds.isFinite ? max(0, timestampSeconds) : 0
+        // Checked conversion prevents runtime trap on finite overflow Doubles such as 1e100 (fixes PM-06).
+        let total = Int(exactly: safeSeconds.rounded(.towardZero)) ?? 0
         let h = total / 3600
         let m = (total % 3600) / 60
         let s = total % 60

@@ -702,15 +702,12 @@ public actor FnOSAuthRefreshCoordinator {
     public init() {}
 
     /// Refreshes the bearer token for `accountID` using a single-flight lock.
-    /// If another caller already refreshed past `failedToken`, returns the already-refreshed token immediately.
+    /// Always triggers a genuine refresh on auth failure while coalescing concurrent callers for the same failed token (fixes FNOS-01).
     public func refreshToken(
         for accountID: String,
         failedToken: String,
         performRefresh: @escaping @Sendable () async throws -> String
     ) async throws -> String {
-        if let alreadyFresh = latestTokens[accountID], alreadyFresh != failedToken {
-            return alreadyFresh
-        }
         if let existing = inFlight[accountID], existing.failedToken == failedToken {
             return try await existing.task.value
         }

@@ -42,9 +42,30 @@ public struct PhotoImageMetadata: Equatable, Hashable, Sendable {
 public actor PhotoGalleryImageCache {
     public static let shared = PhotoGalleryImageCache()
 
+    private struct HeaderPair: Hashable, Sendable {
+        let name: String
+        let value: String
+    }
+
     private struct CacheKey: Hashable, Sendable {
         let url: URL
         let maxPixelSize: Int
+        let authHeaders: [HeaderPair]
+
+        init(url: URL, maxPixelSize: Int, httpHeaders: [String: String] = [:]) {
+            self.url = url
+            self.maxPixelSize = maxPixelSize
+            if httpHeaders.isEmpty {
+                self.authHeaders = []
+            } else {
+                // Canonicalize lowercased sorted headers so distinct Authorization/Cookie contexts never collide (fixes PM-02).
+                self.authHeaders = httpHeaders
+                    .map { HeaderPair(name: $0.key.lowercased(), value: $0.value) }
+                    .sorted { lhs, rhs in
+                        lhs.name == rhs.name ? lhs.value < rhs.value : lhs.name < rhs.name
+                    }
+            }
+        }
     }
 
     private final class LRUNode {
@@ -52,7 +73,8 @@ public actor PhotoGalleryImageCache {
         var image: CGImage
         var estimatedBytes: Int
         var metadata: PhotoImageMetadata?
-        var prev: LRUNode?
+        // Weak back-pointer breaks doubly-linked retain cycles on evictAll()/deinit (fixes PM-01).
+        weak var prev: LRUNode?
         var next: LRUNode?
 
         init(key: CacheKey, image: CGImage, estimatedBytes: Int, metadata: PhotoImageMetadata?) {
@@ -81,7 +103,8 @@ public actor PhotoGalleryImageCache {
 
     // Request coalescing & prefetch management
     private var inFlightLoads: [CacheKey: Task<DecodedResult, Never>] = [:]
-    private var inFlightPrefetches: [URL: Task<Void, Never>] = [:]
+    private var inFlightPrefetches: [CacheKey: Task<Void, Never>] = [:]
+    private var cacheGeneration: UInt64 = 0
 
     // Cooperative concurrency limiter for off-actor ImageIO decode queue
     private var activeDecodeCount: Int = 0
@@ -118,8 +141,12 @@ public actor PhotoGalleryImageCache {
     }
 
     /// Returns cached image synchronously inside the actor in O(1) without network/disk I/O.
-    public func cachedImage(for url: URL, maxPixelSize: Int = 1600) -> CGImage? {
-        let key = CacheKey(url: url, maxPixelSize: max(64, min(4096, maxPixelSize)))
+    public func cachedImage(
+        for url: URL,
+        maxPixelSize: Int = 1600,
+        httpHeaders: [String: String] = [:]
+    ) -> CGImage? {
+        let key = CacheKey(url: url, maxPixelSize: max(64, min(4096, maxPixelSize)), httpHeaders: httpHeaders)
         guard let node = nodeByKey[key] else { return nil }
         moveToHead(node)
         return node.image
@@ -138,18 +165,19 @@ public actor PhotoGalleryImageCache {
         httpHeaders: [String: String] = [:]
     ) async -> CGImage? {
         let clampedPixels = max(64, min(4096, maxPixelSize))
-        let key = CacheKey(url: url, maxPixelSize: clampedPixels)
+        let key = CacheKey(url: url, maxPixelSize: clampedPixels, httpHeaders: httpHeaders)
         if let hit = nodeByKey[key] {
             moveToHead(hit)
             return hit.image
         }
 
-        // Coalesce concurrent requests for the exact same URL + pixel budget.
+        // Coalesce concurrent requests for the exact same URL + pixel budget + auth headers.
         if let existingTask = inFlightLoads[key] {
             let result = await existingTask.value
             return result.image
         }
 
+        let startGeneration = cacheGeneration
         let decodeTask = Task<DecodedResult, Never>(priority: .userInitiated) { [weak self] in
             guard let self else { return DecodedResult(image: nil, metadata: nil) }
             await self.acquireDecodeSlot()
@@ -166,6 +194,8 @@ public actor PhotoGalleryImageCache {
         inFlightLoads[key] = decodeTask
 
         let decoded = await decodeTask.value
+        // Guard cacheGeneration BEFORE removing inFlightLoads or inserting so evictAll() cannot be undone by stale decodes (fixes PM-03).
+        guard startGeneration == cacheGeneration else { return nil }
         inFlightLoads.removeValue(forKey: key)
 
         guard !Task.isCancelled, let image = decoded.image else { return nil }
@@ -186,29 +216,29 @@ public actor PhotoGalleryImageCache {
             let idx = index + delta
             return urls.indices.contains(idx) ? urls[idx] : nil
         }
-        var keepSet = Set(neighborURLs)
+        var keepKeys = Set(neighborURLs.map { CacheKey(url: $0, maxPixelSize: clampedPixels, httpHeaders: httpHeaders) })
         if urls.indices.contains(index) {
-            keepSet.insert(urls[index])
+            keepKeys.insert(CacheKey(url: urls[index], maxPixelSize: clampedPixels, httpHeaders: httpHeaders))
         }
 
         // Snapshot keys before mutating dictionary to avoid concurrent-mutation traps (Codex #3).
-        let stalePrefetches = Array(inFlightPrefetches.filter { !keepSet.contains($0.key) })
-        for (url, task) in stalePrefetches {
+        let stalePrefetches = Array(inFlightPrefetches.filter { !keepKeys.contains($0.key) })
+        for (prefetchKey, task) in stalePrefetches {
             task.cancel()
-            inFlightPrefetches.removeValue(forKey: url)
+            inFlightPrefetches.removeValue(forKey: prefetchKey)
         }
 
         for url in neighborURLs {
-            let key = CacheKey(url: url, maxPixelSize: clampedPixels)
-            guard nodeByKey[key] == nil, inFlightPrefetches[url] == nil else { continue }
-            inFlightPrefetches[url] = Task(priority: .utility) { [weak self] in
+            let key = CacheKey(url: url, maxPixelSize: clampedPixels, httpHeaders: httpHeaders)
+            guard nodeByKey[key] == nil, inFlightPrefetches[key] == nil else { continue }
+            inFlightPrefetches[key] = Task(priority: .utility) { [weak self] in
                 guard let self else { return }
                 _ = await self.loadDownsampledImage(
                     from: url,
                     maxPixelSize: clampedPixels,
                     httpHeaders: httpHeaders
                 )
-                await self.clearInFlightPrefetch(url: url)
+                await self.clearInFlightPrefetch(key: key)
             }
         }
     }
@@ -223,6 +253,7 @@ public actor PhotoGalleryImageCache {
 
     /// Evicts all cached images immediately (called automatically on system memory warnings).
     public func evictAll() {
+        cacheGeneration &+= 1
         cancelAllPrefetches()
         for task in inFlightLoads.values {
             task.cancel()
@@ -264,8 +295,8 @@ public actor PhotoGalleryImageCache {
         }
     }
 
-    private func clearInFlightPrefetch(url: URL) {
-        inFlightPrefetches.removeValue(forKey: url)
+    private func clearInFlightPrefetch(key: CacheKey) {
+        inFlightPrefetches.removeValue(forKey: key)
     }
 
     // MARK: - O(1) Doubly-Linked LRU

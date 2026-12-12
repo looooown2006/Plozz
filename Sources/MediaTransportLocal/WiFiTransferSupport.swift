@@ -639,19 +639,62 @@ public enum WiFiArchiveStreamer {
         let dosDate: UInt16
     }
 
+    /// Pre-validates archive format limits so oversized files fail fast instead of being silently skipped (fixes LOCAL-03).
+    public static func validateArchiveLimits(
+        items: [WiFiArchiveItem],
+        format: WiFiArchiveFormat
+    ) throws {
+        guard format == .zip else { return }
+        var simulatedOffset: UInt64 = 0
+        for item in items {
+            let nameLen = item.archivePath.utf8.count
+            guard item.byteSize >= 0,
+                  item.byteSize <= Int64(UInt32.max),
+                  nameLen <= Int(UInt16.max),
+                  simulatedOffset <= UInt64(UInt32.max) else {
+                throw NSError(
+                    domain: "WiFiArchiveStreamer",
+                    code: 413,
+                    userInfo: [
+                        NSLocalizedDescriptionKey: "File '\(item.archivePath)' exceeds standard 32-bit ZIP limit (4 GiB); please download as TAR instead."
+                    ]
+                )
+            }
+            let entryBytes = UInt64(30 + nameLen) + UInt64(item.byteSize)
+            let (nextOffset, overflow) = simulatedOffset.addingReportingOverflow(entryBytes)
+            guard !overflow, nextOffset <= UInt64(UInt32.max) else {
+                throw NSError(
+                    domain: "WiFiArchiveStreamer",
+                    code: 413,
+                    userInfo: [
+                        NSLocalizedDescriptionKey: "Total ZIP archive exceeds standard 32-bit ZIP limit (4 GiB); please download as TAR instead."
+                    ]
+                )
+            }
+            simulatedOffset = nextOffset
+        }
+    }
+
     private static func streamStoreZIP(
         items: [WiFiArchiveItem],
         chunkSize: Int,
         emitChunk: (Data) throws -> Void
     ) throws {
+        try validateArchiveLimits(items: items, format: .zip)
         let safeChunk = max(4096, chunkSize)
         var records: [ZIPCentralRecord] = []
         var offset: UInt64 = 0
 
         for item in items {
-            // Standard 32-bit ZIP store mode supports entries up to 4 GiB - 1.
+            // Standard 32-bit ZIP store mode supports entries up to 4 GiB - 1; fail loudly instead of silently omitting (fixes LOCAL-03).
             guard item.byteSize >= 0, item.byteSize <= Int64(UInt32.max), offset <= UInt64(UInt32.max) else {
-                continue
+                throw NSError(
+                    domain: "WiFiArchiveStreamer",
+                    code: 413,
+                    userInfo: [
+                        NSLocalizedDescriptionKey: "File '\(item.archivePath)' exceeds standard 32-bit ZIP limit (4 GiB); use TAR format instead."
+                    ]
+                )
             }
             let crc = try fileCRC32(at: item.fileURL)
             let nameBytes = Array(item.archivePath.utf8)

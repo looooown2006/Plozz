@@ -216,7 +216,7 @@ public final class AudioEqualizerEngine: @unchecked Sendable {
             let spec = bands[i]
             if i == 0 {
                 target.filterType = .lowShelf
-            } else if i == bands.count - 1 {
+            } else if i == count - 1 {
                 target.filterType = .highShelf
             } else {
                 target.filterType = .parametric

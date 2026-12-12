@@ -85,7 +85,8 @@ public struct QuarkPanSignInSheet: View {
         .onChange(of: authTab) { _, nextTab in
             errorMessage = nil
             if nextTab == .qrCode {
-                if qrSession == nil || qrSession?.isExpired == true {
+                // Restart polling if the poll task was cancelled when switching away from QR tab (fixes PM-04).
+                if qrSession == nil || qrSession?.isExpired == true || qrPollTask == nil {
                     startQRSession()
                 }
             } else {
@@ -349,6 +350,9 @@ public struct QuarkPanShareImportSheet: View {
     @State private var shareSession: QuarkPanShareSession?
     @State private var previewItems: [QuarkPanShareFileItem] = []
     @State private var selectedFIDs: Set<String> = []
+    @State private var previewGeneration: UInt64 = 0
+    @State private var previewBoundInput: String = ""
+    @State private var previewBoundAccountID: String?
     @State private var isLoading = false
     @State private var isSaving = false
     @State private var resultBanner: String?
@@ -413,10 +417,21 @@ public struct QuarkPanShareImportSheet: View {
             }
         }
         .onChange(of: shareInput) { _, newValue in
+            previewGeneration &+= 1
             parsedShare = QuarkPanShareService.parseShareLink(newValue)
             shareSession = nil
             previewItems = []
             selectedFIDs = []
+            previewBoundInput = ""
+            previewBoundAccountID = nil
+        }
+        .onChange(of: selectedAccountID) { _, _ in
+            previewGeneration &+= 1
+            shareSession = nil
+            previewItems = []
+            selectedFIDs = []
+            previewBoundInput = ""
+            previewBoundAccountID = nil
         }
     }
 
@@ -541,13 +556,23 @@ public struct QuarkPanShareImportSheet: View {
 
     private func previewShareFiles() async {
         guard let parsed = parsedShare, let account = selectedAccount else { return }
+        let capturedGen = previewGeneration
+        let capturedInput = shareInput
+        let capturedAccountID = account.id
         guard let tokens = await CloudDriveAccountStore.shared.tokens(for: account.id) else {
-            errorMessage = "账号凭证失效，请重新登录"
+            if previewGeneration == capturedGen {
+                errorMessage = "账号凭证失效，请重新登录"
+            }
             return
         }
+        guard previewGeneration == capturedGen, selectedAccount?.id == capturedAccountID else { return }
         isLoading = true
         errorMessage = nil
-        defer { isLoading = false }
+        defer {
+            if previewGeneration == capturedGen {
+                isLoading = false
+            }
+        }
         let service = QuarkPanShareService()
         do {
             let session = try await service.fetchShareToken(
@@ -555,16 +580,27 @@ public struct QuarkPanShareImportSheet: View {
                 passcode: parsed.passcode,
                 tokens: tokens
             )
+            guard previewGeneration == capturedGen, selectedAccount?.id == capturedAccountID else { return }
             let files = try await service.listSharedFiles(
                 pwdID: parsed.pwdID,
                 stoken: session.stoken,
                 tokens: tokens
             )
+            // Guard against stale async responses overwriting newer edited share input or account (fixes PM-05).
+            guard previewGeneration == capturedGen,
+                  shareInput == capturedInput,
+                  selectedAccount?.id == capturedAccountID else {
+                return
+            }
             shareSession = session
             previewItems = files
             selectedFIDs = Set(files.map(\.fid))
+            previewBoundInput = capturedInput
+            previewBoundAccountID = capturedAccountID
         } catch {
-            errorMessage = error.localizedDescription
+            if previewGeneration == capturedGen {
+                errorMessage = error.localizedDescription
+            }
         }
     }
 
@@ -585,7 +621,10 @@ public struct QuarkPanShareImportSheet: View {
 
         do {
             let result: QuarkPanSaveTaskResult
-            if let session = shareSession, !previewItems.isEmpty {
+            if let session = shareSession,
+               !previewItems.isEmpty,
+               previewBoundInput == shareInput,
+               previewBoundAccountID == account.id {
                 let chosen = previewItems.filter { selectedFIDs.contains($0.fid) }
                 let destFID = try await client.resolveFolderID(
                     relativePath: cleanedTarget,

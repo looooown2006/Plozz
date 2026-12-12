@@ -52,6 +52,7 @@ public final class SpotlightMediaIndexBridge: @unchecked Sendable {
 
     private let lock = NSLock()
     private var indexedRecords: [String: SpotlightMediaRecord] = [:]
+    private var commitGeneration: UInt64 = 0
     private let maxIndexedCount: Int
 
     public init(maxIndexedCount: Int = 250) {
@@ -79,31 +80,60 @@ public final class SpotlightMediaIndexBridge: @unchecked Sendable {
         return Array(sorted.prefix(maxIndexedCount))
     }
 
-    /// Indexes the given media records into CoreSpotlight and updates the local mirror.
+    /// Replaces the CoreSpotlight domain with `records` (deleting removed items even when empty) and updates the local mirror (fixes IOS-01).
     @discardableResult
     public func indexRecords(_ records: [SpotlightMediaRecord], commitToSystem: Bool = true) async -> Int {
         let prepared = prepareBatch(from: records)
+        let myGen: UInt64 = lock.withLock {
+            commitGeneration &+= 1
+            return commitGeneration
+        }
+        if !commitToSystem {
+            lock.withLock {
+                guard commitGeneration == myGen else { return }
+                indexedRecords.removeAll(keepingCapacity: true)
+                for item in prepared {
+                    indexedRecords[item.id] = item
+                }
+            }
+            return prepared.count
+        }
+        #if canImport(CoreSpotlight)
+        do {
+            // Delete previous domain entries first so cleared/deleted watch history never lingers in Spotlight.
+            try await CSSearchableIndex.default().deleteSearchableItems(withDomainIdentifiers: [Self.domainIdentifier])
+            if !prepared.isEmpty {
+                let searchableItems: [CSSearchableItem] = prepared.map { record in
+                    let attributes = Self.makeAttributeSet(for: record)
+                    return CSSearchableItem(
+                        uniqueIdentifier: record.spotlightIdentifier,
+                        domainIdentifier: Self.domainIdentifier,
+                        attributeSet: attributes
+                    )
+                }
+                try await CSSearchableIndex.default().indexSearchableItems(searchableItems)
+            }
+            lock.withLock {
+                guard commitGeneration == myGen else { return }
+                indexedRecords.removeAll(keepingCapacity: true)
+                for item in prepared {
+                    indexedRecords[item.id] = item
+                }
+            }
+            return prepared.count
+        } catch {
+            return lock.withLock { indexedRecords.count }
+        }
+        #else
         lock.withLock {
+            guard commitGeneration == myGen else { return }
             indexedRecords.removeAll(keepingCapacity: true)
             for item in prepared {
                 indexedRecords[item.id] = item
             }
         }
-        guard commitToSystem else { return prepared.count }
-        #if canImport(CoreSpotlight)
-        let searchableItems: [CSSearchableItem] = prepared.map { record in
-            let attributes = Self.makeAttributeSet(for: record)
-            return CSSearchableItem(
-                uniqueIdentifier: record.spotlightIdentifier,
-                domainIdentifier: Self.domainIdentifier,
-                attributeSet: attributes
-            )
-        }
-        if !searchableItems.isEmpty {
-            try? await CSSearchableIndex.default().indexSearchableItems(searchableItems)
-        }
-        #endif
         return prepared.count
+        #endif
     }
 
     /// Removes specific media IDs from both the local mirror and CoreSpotlight.

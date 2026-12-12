@@ -25,7 +25,7 @@ public actor CloudDriveFolderTrieCache {
         let key: String
         let namespace: String
         let pathSegments: [String]
-        var prev: LRUNode?
+        weak var prev: LRUNode?
         var next: LRUNode?
 
         init(key: String, namespace: String, pathSegments: [String]) {

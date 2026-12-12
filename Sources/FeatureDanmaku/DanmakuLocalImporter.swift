@@ -420,6 +420,13 @@ public enum DanmakuLocalImporter: Sendable {
 
     private static func detectFormat(from text: String) -> DanmakuLocalFormat {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Check ASS section headers before `[` JSON array detection so `[Script Info]` is never misclassified as JSON (fixes DM-02).
+        if trimmed.hasPrefix("[Script Info]") ||
+           trimmed.hasPrefix("[V4+ Styles]") ||
+           trimmed.hasPrefix("[V4 Styles]") ||
+           trimmed.hasPrefix("[Events]") {
+            return .ass
+        }
         if trimmed.hasPrefix("{") || trimmed.hasPrefix("[") {
             if trimmed.contains("\"comments\"") { return .danDanJSON }
             if trimmed.contains("\"danmakus\"") || trimmed.contains("\"danmaku\"") { return .acFunJSON }

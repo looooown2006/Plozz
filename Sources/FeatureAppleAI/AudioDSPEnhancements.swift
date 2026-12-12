@@ -542,8 +542,29 @@ public struct AudioChannelDownmixer: Sendable {
                 outLeft[i] = l * norm
                 outRight[i] = r * norm
             }
+        } else if chCount == 5 {
+            // 5.0 ITU-R: [0]=L, [1]=R, [2]=C, [3]=Ls, [4]=Rs (fixes AI-01).
+            let norm: Float = config.normalizeHeadroom ? (1.0 / (1.0 + cG + sG)) : 1.0
+            let lIn = inputs[0], rIn = inputs[1], cIn = inputs[2], lsIn = inputs[3], rsIn = inputs[4]
+            for i in 0..<frameCount {
+                let c = (cIn[i].isFinite ? cIn[i] : 0.0) * cG
+                let l = (lIn[i].isFinite ? lIn[i] : 0.0) + c + (lsIn[i].isFinite ? lsIn[i] : 0.0) * sG
+                let r = (rIn[i].isFinite ? rIn[i] : 0.0) + c + (rsIn[i].isFinite ? rsIn[i] : 0.0) * sG
+                outLeft[i] = l * norm
+                outRight[i] = r * norm
+            }
+        } else if chCount == 4 {
+            // 4.0 Quad/Surround: [0]=L, [1]=R, [2]=Ls, [3]=Rs (fixes AI-01).
+            let norm: Float = config.normalizeHeadroom ? (1.0 / (1.0 + sG)) : 1.0
+            let lIn = inputs[0], rIn = inputs[1], lsIn = inputs[2], rsIn = inputs[3]
+            for i in 0..<frameCount {
+                let l = (lIn[i].isFinite ? lIn[i] : 0.0) + (lsIn[i].isFinite ? lsIn[i] : 0.0) * sG
+                let r = (rIn[i].isFinite ? rIn[i] : 0.0) + (rsIn[i].isFinite ? rsIn[i] : 0.0) * sG
+                outLeft[i] = l * norm
+                outRight[i] = r * norm
+            }
         } else {
-            // 3.0 / 4.0 / 5.0 fallback
+            // 3.0 fallback: [0]=L, [1]=R, [2]=C
             let hasC = chCount >= 3
             let norm: Float = config.normalizeHeadroom ? (1.0 / (1.0 + (hasC ? cG : 0.0))) : 1.0
             let lIn = inputs[0], rIn = inputs[1]
@@ -668,7 +689,9 @@ public final class AudioDelayCompensator: @unchecked Sendable {
             let target = targetDelaySamples
             let prev = currentDelaySamples
             guard target > 0 || prev > 0 else { return }
-            let ch = min(channel, rings.count - 1)
+            // Reject unsupported channels >= rings.count instead of aliasing onto ring 15 (fixes AI-02).
+            guard channel < rings.count else { return }
+            let ch = channel
             let mask = ringCapacity - 1
             var wPos = writePositions[ch]
 

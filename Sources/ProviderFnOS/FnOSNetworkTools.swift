@@ -922,10 +922,13 @@ public actor FnOSWatchProgressSyncQueue {
             } catch {
                 failed += 1
                 record.attemptCount += 1
-                if record.attemptCount >= maxRetryAttempts {
-                    pendingByID.removeValue(forKey: record.id)
-                } else if pendingByID[record.id]?.updatedAt == record.updatedAt {
-                    pendingByID[record.id] = record
+                // Guard both retry-exhausted removal and write-back by updatedAt so newer progress arriving during await is never deleted (fixes FNOS-02).
+                if pendingByID[record.id]?.updatedAt == record.updatedAt {
+                    if record.attemptCount >= maxRetryAttempts {
+                        pendingByID.removeValue(forKey: record.id)
+                    } else {
+                        pendingByID[record.id] = record
+                    }
                 }
             }
         }

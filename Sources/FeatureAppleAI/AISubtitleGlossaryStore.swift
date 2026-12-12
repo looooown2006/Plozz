@@ -154,16 +154,22 @@ internal struct AhoCorasickReplacer: Sendable {
         guard !patterns.isEmpty, !text.isEmpty else { return text }
 
         let origChars = Array(text)
-        let lowerChars = Array(text.lowercased())
-        // Fast Unicode safety check: if case-folding changed character count (rare ligatures like ß -> ss),
-        // map per-character lowercasing to preserve 1:1 indices with `origChars`.
-        let scanChars: [Character]
-        if lowerChars.count == origChars.count {
-            scanChars = lowerChars
-        } else {
-            scanChars = origChars.map { ch in
-                let lowered = String(ch).lowercased()
-                return lowered.count == 1 ? lowered.first! : ch
+        // Build folded character stream alongside a 1:1 map back to original character indices
+        // so Unicode multi-char case-folding expansions (e.g. ß -> ss, İ -> i\u{0307}) match accurately (fixes AI-04).
+        var scanChars: [Character] = []
+        var origIndexForScanPos: [Int] = []
+        scanChars.reserveCapacity(origChars.count)
+        origIndexForScanPos.reserveCapacity(origChars.count)
+        for (origIdx, ch) in origChars.enumerated() {
+            let lowered = String(ch).lowercased()
+            if lowered.isEmpty {
+                scanChars.append(ch)
+                origIndexForScanPos.append(origIdx)
+            } else {
+                for lch in lowered {
+                    scanChars.append(lch)
+                    origIndexForScanPos.append(origIdx)
+                }
             }
         }
 
@@ -185,17 +191,27 @@ internal struct AhoCorasickReplacer: Sendable {
 
             let outs = nodes[state].output
             guard !outs.isEmpty else { continue }
-            let end = idx + 1
+            let scanEnd = idx + 1
             for patIdx in outs {
                 let pat = patterns[patIdx]
-                let start = end - pat.lowerLength
-                guard start >= 0 else { continue }
+                let scanStart = scanEnd - pat.lowerLength
+                guard scanStart >= 0 else { continue }
+                let origStart = origIndexForScanPos[scanStart]
+                let origEnd = origIndexForScanPos[scanEnd - 1] + 1
+                // Ensure the match aligns on full original-character boundaries when an original char expanded.
+                if scanStart > 0 && origIndexForScanPos[scanStart - 1] == origStart {
+                    continue
+                }
+                if scanEnd < origIndexForScanPos.count && origIndexForScanPos[scanEnd] == origEnd - 1 {
+                    continue
+                }
 
                 if pat.isCaseSensitive {
-                    guard pat.exactChars.count == pat.lowerLength else { continue }
+                    let origLen = origEnd - origStart
+                    guard pat.exactChars.count == origLen else { continue }
                     var exactOK = true
-                    for offset in 0..<pat.lowerLength {
-                        if origChars[start + offset] != pat.exactChars[offset] {
+                    for offset in 0..<origLen {
+                        if origChars[origStart + offset] != pat.exactChars[offset] {
                             exactOK = false
                             break
                         }
@@ -204,12 +220,12 @@ internal struct AhoCorasickReplacer: Sendable {
                 }
 
                 if pat.isWholeWord {
-                    if !Self.satisfiesWordBoundaries(chars: origChars, start: start, end: end) {
+                    if !Self.satisfiesWordBoundaries(chars: origChars, start: origStart, end: origEnd) {
                         continue
                     }
                 }
 
-                matches.append(CandidateMatch(start: start, end: end, patternIdx: patIdx))
+                matches.append(CandidateMatch(start: origStart, end: origEnd, patternIdx: patIdx))
             }
         }
 
@@ -244,30 +260,19 @@ internal struct AhoCorasickReplacer: Sendable {
     private static func satisfiesWordBoundaries(chars: [Character], start: Int, end: Int) -> Bool {
         let firstChar = chars[start]
         let lastChar = chars[end - 1]
-        // CJK scripts do not delimit words with spaces; enforce strict word-boundary checks
-        // only on Latin/ASCII alphanumeric/underscore edges.
-        if isASCIIWordChar(firstChar) && start > 0 && isASCIIWordChar(chars[start - 1]) {
+        // Enforce word boundaries consistently for both ASCII/Latin and CJK/Unicode alphanumerics (fixes AI-05).
+        if isWordChar(firstChar) && start > 0 && isWordChar(chars[start - 1]) {
             return false
         }
-        if isASCIIWordChar(lastChar) && end < chars.count && isASCIIWordChar(chars[end]) {
+        if isWordChar(lastChar) && end < chars.count && isWordChar(chars[end]) {
             return false
         }
         return true
     }
 
-    private static func isASCIIWordChar(_ ch: Character) -> Bool {
-        guard let scalar = ch.unicodeScalars.first, ch.unicodeScalars.count == 1 else {
-            return false
-        }
-        let v = scalar.value
-        if (v >= 0x30 && v <= 0x39) || (v >= 0x41 && v <= 0x5A) || (v >= 0x61 && v <= 0x7A) || v == 0x5F {
-            return true
-        }
-        // Extended Latin / Cyrillic letters (exclude CJK Unified Ideographs / Hiragana / Katakana / Hangul).
-        if v >= 0x00C0 && v <= 0x04FF {
-            return CharacterSet.alphanumerics.contains(scalar)
-        }
-        return false
+    private static func isWordChar(_ ch: Character) -> Bool {
+        if ch == "_" { return true }
+        return ch.unicodeScalars.contains { CharacterSet.alphanumerics.contains($0) }
     }
 }
 

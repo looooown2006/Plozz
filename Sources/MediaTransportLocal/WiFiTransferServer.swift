@@ -357,7 +357,13 @@ public final class WiFiTransferServer: ObservableObject {
             case seekingPartHeaders
             case skippingNonFilePart
             case streamingFileBody
+            case drainingTrailingParts
             case finished
+        }
+
+        private struct BoundaryMatch {
+            let index: Int
+            let isClosing: Bool
         }
 
         private let firstBoundaryMatcher: KMPByteMatcher
@@ -416,6 +422,12 @@ public final class WiFiTransferServer: ObservableObject {
                     let extractedName = Self.extractFilename(from: partHeaderText)
                     buffer = Data(buffer[headerRange.upperBound...])
                     if let extractedName, !extractedName.isEmpty {
+                        if parsedFileName != nil {
+                            // Endpoint accepts a single file per multipart upload; reject unexpected extra file parts (fixes LOCAL-02).
+                            throw NSError(domain: "WiFiTransferServer", code: 400, userInfo: [
+                                NSLocalizedDescriptionKey: "Only one file per multipart upload request is supported"
+                            ])
+                        }
                         parsedFileName = extractedName
                         phase = .streamingFileBody
                     } else {
@@ -424,9 +436,14 @@ public final class WiFiTransferServer: ObservableObject {
                     progress = true
 
                 case .skippingNonFilePart:
-                    if let bIdx = findValidatedBoundaryIndex(in: buffer) {
+                    if let match = findValidatedBoundaryMatch(in: buffer) {
+                        if match.isClosing {
+                            buffer.removeAll(keepingCapacity: false)
+                            phase = .finished
+                            return
+                        }
                         // Advance past leading `\r\n` so `seekingPartHeaders` sees `--<boundary>`.
-                        buffer = Data(buffer[(bIdx + 2)...])
+                        buffer = Data(buffer[(match.index + 2)...])
                         phase = .seekingPartHeaders
                         progress = true
                     } else {
@@ -437,15 +454,22 @@ public final class WiFiTransferServer: ObservableObject {
                     }
 
                 case .streamingFileBody:
-                    if let boundaryIdx = findValidatedBoundaryIndex(in: buffer) {
-                        if boundaryIdx > 0 {
-                            let finalSlice = buffer.prefix(boundaryIdx)
+                    if let match = findValidatedBoundaryMatch(in: buffer) {
+                        if match.index > 0 {
+                            let finalSlice = buffer.prefix(match.index)
                             try writePayload(finalSlice)
                             writtenBytes += Int64(finalSlice.count)
                         }
-                        buffer.removeAll(keepingCapacity: false)
-                        phase = .finished
-                        return
+                        if match.isClosing {
+                            // Only transition to `.finished` once the true closing `--boundary--` delimiter arrives (fixes LOCAL-02).
+                            buffer.removeAll(keepingCapacity: false)
+                            phase = .finished
+                            return
+                        }
+                        buffer = Data(buffer[(match.index + 2)...])
+                        phase = .drainingTrailingParts
+                        progress = true
+                        continue
                     }
 
                     // Keep `nextBoundaryCount + 2` overlap bytes so we can verify the 2 bytes (`--` or `\r\n`) following the boundary (B020).
@@ -458,14 +482,48 @@ public final class WiFiTransferServer: ObservableObject {
                         buffer = Data(buffer.suffix(keepTail))
                     }
 
+                case .drainingTrailingParts:
+                    // Inspect trailing parts after the uploaded file: reject a second file part, and wait for true `--boundary--` (fixes LOCAL-02).
+                    guard let bIdx = firstBoundaryMatcher.firstMatchIndex(in: buffer) else {
+                        if buffer.count > 64 * 1024 {
+                            throw NSError(domain: "WiFiTransferServer", code: 400)
+                        }
+                        return
+                    }
+                    let afterBoundary = bIdx + firstBoundaryMatcher.pattern.count
+                    if buffer.count < afterBoundary + 2 { return }
+                    let trail0 = buffer[buffer.index(buffer.startIndex, offsetBy: afterBoundary)]
+                    let trail1 = buffer[buffer.index(buffer.startIndex, offsetBy: afterBoundary + 1)]
+                    if trail0 == 0x2D && trail1 == 0x2D {
+                        buffer.removeAll(keepingCapacity: false)
+                        phase = .finished
+                        return
+                    }
+                    let headerEnd = Data("\r\n\r\n".utf8)
+                    guard let headerRange = buffer.range(of: headerEnd, options: [], in: afterBoundary..<buffer.count) else {
+                        if buffer.count > 64 * 1024 {
+                            throw NSError(domain: "WiFiTransferServer", code: 400)
+                        }
+                        return
+                    }
+                    let partHeaderText = String(data: buffer[afterBoundary..<headerRange.lowerBound], encoding: .utf8) ?? ""
+                    if let extraFile = Self.extractFilename(from: partHeaderText), !extraFile.isEmpty {
+                        throw NSError(domain: "WiFiTransferServer", code: 400, userInfo: [
+                            NSLocalizedDescriptionKey: "Only one file per multipart upload request is supported"
+                        ])
+                    }
+                    buffer = Data(buffer[headerRange.upperBound...])
+                    phase = .skippingNonFilePart
+                    progress = true
+
                 case .finished:
                     return
                 }
             }
         }
 
-        /// B020: Uses O(N) KMP to locate `\r\n--<boundary>` AND verifies the immediately following 2 bytes are `--` or `\r\n`.
-        private func findValidatedBoundaryIndex(in data: Data) -> Int? {
+        /// B020 / LOCAL-02: Uses O(N) KMP to locate `\r\n--<boundary>` and distinguishes closing `--` from next-part `\r\n`.
+        private func findValidatedBoundaryMatch(in data: Data) -> BoundaryMatch? {
             var searchOffset = 0
             while let idx = nextBoundaryMatcher.firstMatchIndex(in: data, from: searchOffset) {
                 let after = idx + nextBoundaryCount
@@ -478,7 +536,7 @@ public final class WiFiTransferServer: ObservableObject {
                 let isClosing = (b0 == 0x2D && b1 == 0x2D) // "--"
                 let isNextPart = (b0 == 0x0D && b1 == 0x0A) // "\r\n"
                 if isClosing || isNextPart {
-                    return idx
+                    return BoundaryMatch(index: idx, isClosing: isClosing)
                 }
                 // False positive inside binary file payload: advance past match and keep scanning.
                 searchOffset = idx + 1
@@ -954,14 +1012,32 @@ public final class WiFiTransferServer: ObservableObject {
 
         do {
             let finalURL: URL = try fileMoveLock.withLock {
+                // Validate symlink containment of upload destination inside targetDirectory before mkdir & move (fixes LOCAL-01).
+                let resolvedRoot = targetDirectory.resolvingSymlinksInPath().standardizedFileURL.path
+                let rootPrefix = resolvedRoot.hasSuffix("/") ? resolvedRoot : (resolvedRoot + "/")
+                func assertContained(_ candidate: URL) throws {
+                    let resolved = candidate.resolvingSymlinksInPath().standardizedFileURL.path
+                    guard resolved == resolvedRoot || resolved.hasPrefix(rootPrefix) else {
+                        throw NSError(domain: "WiFiTransferServer", code: 403, userInfo: [
+                            NSLocalizedDescriptionKey: "Upload destination escapes transfer root directory"
+                        ])
+                    }
+                }
+
                 var destFolder = targetDirectory
+                try assertContained(destFolder)
                 for component in subDirs {
                     destFolder = destFolder.appendingPathComponent(component, isDirectory: true)
+                    if FileManager.default.fileExists(atPath: destFolder.path) {
+                        try assertContained(destFolder)
+                    } else {
+                        try FileManager.default.createDirectory(at: destFolder, withIntermediateDirectories: false)
+                        try assertContained(destFolder)
+                    }
                 }
-                if !subDirs.isEmpty {
-                    try FileManager.default.createDirectory(at: destFolder, withIntermediateDirectories: true)
-                }
+                try assertContained(destFolder)
                 let target = Self.uniqueDestinationURL(in: destFolder, fileName: pathSpec.fileName)
+                try assertContained(target.deletingLastPathComponent())
                 try FileManager.default.moveItem(at: tempURL, to: target)
                 return target
             }
@@ -1227,6 +1303,21 @@ public final class WiFiTransferServer: ObservableObject {
         guard !archiveItems.isEmpty else {
             terminateConnection(on: connection, state: state, cancelConnection: false)
             sendHTTP(connection: connection, status: "404 Not Found", contentType: "application/json", body: Data("{\"ok\":false,\"error\":\"No files available to archive\"}".utf8))
+            return
+        }
+
+        // Pre-validate ZIP32 entry and archive offset limits before committing HTTP 200 (fixes LOCAL-03).
+        do {
+            try WiFiArchiveStreamer.validateArchiveLimits(items: archiveItems, format: format)
+        } catch {
+            terminateConnection(on: connection, state: state, cancelConnection: false)
+            let msg = Self.jsonEscape(error.localizedDescription)
+            sendHTTP(
+                connection: connection,
+                status: "413 Payload Too Large",
+                contentType: "application/json",
+                body: Data("{\"ok\":false,\"error\":\"\(msg)\"}".utf8)
+            )
             return
         }
 

@@ -617,7 +617,9 @@ public enum DanmakuPlatformParsers: Sendable {
                 let kMatches = kRegex.matches(in: block, range: bRange)
                 for km in kMatches where km.numberOfRanges >= 2 {
                     if let cs = Int(bNS.substring(with: km.range(at: 1))), cs > 0 {
-                        karaokeCs += cs
+                        // Saturating add prevents integer-overflow trap on malicious ASS karaoke tags (fixes DM-01).
+                        let (sum, overflow) = karaokeCs.addingReportingOverflow(cs)
+                        karaokeCs = overflow ? Int.max : sum
                     }
                 }
             }

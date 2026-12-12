@@ -458,13 +458,7 @@ public struct DanmakuFilterEngine: @unchecked Sendable {
         let perSecondCap = ruleSet.maxCommentsPerSecond
         let dedupEnabled = ruleSet.deduplicateRepeatedText
 
-        // Detect sortedness in O(1) incremental tracking so sorted streams keep O(1) memory while
-        // unsorted streams fall back seamlessly to per-second hash maps (fixing B068).
-        var isMonotonic = true
-        var lastSecond: Int64 = Int64.min
-        var countInLastSecond = 0
-        var seenInLastSecond = Set<String>()
-
+        // Use per-second buckets uniformly so out-of-order streams never lose earlier seconds' rate-limit or dedup state (fixes DM-03).
         var countsBySecond: [Int64: Int] = [:]
         var seenBySecond: [Int64: Set<String>] = [:]
 
@@ -486,54 +480,21 @@ public struct DanmakuFilterEngine: @unchecked Sendable {
             }
 
             let sec = Int64(comment.timeSeconds.rounded(.towardZero))
-            if isMonotonic && sec < lastSecond {
-                // Transition from streaming monotonic state to dictionary state without losing current bucket.
-                isMonotonic = false
-                if lastSecond != Int64.min {
-                    countsBySecond[lastSecond] = countInLastSecond
-                    if dedupEnabled {
-                        seenBySecond[lastSecond] = seenInLastSecond
-                    }
-                }
-            }
-
-            if isMonotonic {
-                if sec != lastSecond {
-                    lastSecond = sec
-                    countInLastSecond = 0
-                    if dedupEnabled {
-                        seenInLastSecond.removeAll(keepingCapacity: true)
-                    }
-                }
-                if dedupEnabled {
-                    let normalizedText = comment.text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                    if !seenInLastSecond.insert(normalizedText).inserted {
-                        stats.blockedByDuplicate += 1
-                        continue
-                    }
-                }
-                if perSecondCap > 0 && countInLastSecond >= perSecondCap && !comment.isLocal {
-                    stats.blockedByDensityCap += 1
+            if dedupEnabled {
+                let normalizedText = comment.text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                var bucketSet = seenBySecond[sec] ?? []
+                if !bucketSet.insert(normalizedText).inserted {
+                    stats.blockedByDuplicate += 1
                     continue
                 }
-                countInLastSecond += 1
-            } else {
-                if dedupEnabled {
-                    let normalizedText = comment.text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                    var bucketSet = seenBySecond[sec] ?? []
-                    if !bucketSet.insert(normalizedText).inserted {
-                        stats.blockedByDuplicate += 1
-                        continue
-                    }
-                    seenBySecond[sec] = bucketSet
-                }
-                let existingCount = countsBySecond[sec] ?? 0
-                if perSecondCap > 0 && existingCount >= perSecondCap && !comment.isLocal {
-                    stats.blockedByDensityCap += 1
-                    continue
-                }
-                countsBySecond[sec] = existingCount + 1
+                seenBySecond[sec] = bucketSet
             }
+            let existingCount = countsBySecond[sec] ?? 0
+            if perSecondCap > 0 && existingCount >= perSecondCap && !comment.isLocal {
+                stats.blockedByDensityCap += 1
+                continue
+            }
+            countsBySecond[sec] = existingCount + 1
 
             destination.append(comment)
             stats.passedCount += 1

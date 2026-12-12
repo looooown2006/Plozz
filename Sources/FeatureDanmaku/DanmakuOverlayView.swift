@@ -307,7 +307,7 @@ public final class DanmakuRenderCoordinator: @unchecked Sendable {
     private var _foldedCollapsedCount: Int = 0
     private let densityController = DanmakuDensityController(targetFPS: 60.0)
 
-    private var lastCommentsFingerprint: Int = 0
+    private var lastComments: [DanmakuComment]?
     private var lastRuleSet: DanmakuFilterRuleSet?
     private var lastFoldSetting: Bool?
     private var lastMutedCount: Int = -1
@@ -363,15 +363,15 @@ public final class DanmakuRenderCoordinator: @unchecked Sendable {
         ruleSet: DanmakuFilterRuleSet,
         foldRepeatedBursts: Bool
     ) {
-        let fingerprint = Self.fingerprint(comments)
         let mutedCount = DanmakuUserMuteStore.shared.count
-        if fingerprint == lastCommentsFingerprint
+        // Exact Equatable comparison ensures same-length text/color/mode edits never hit stale index cache (fixes DM-04).
+        if lastComments == comments
             && ruleSet == lastRuleSet
             && foldRepeatedBursts == lastFoldSetting
             && mutedCount == lastMutedCount {
             return
         }
-        lastCommentsFingerprint = fingerprint
+        lastComments = comments
         lastRuleSet = ruleSet
         lastFoldSetting = foldRepeatedBursts
         lastMutedCount = mutedCount

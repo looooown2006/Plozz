@@ -772,8 +772,8 @@ public struct PlayerEnhancementOverlay: View {
     }
 
     private func formatTime(_ seconds: TimeInterval) -> String {
-        let safeSeconds = seconds.isFinite ? seconds : 0
-        let total = max(0, Int(safeSeconds))
+        let safeSeconds = seconds.isFinite ? max(0, seconds) : 0
+        let total = Int(exactly: safeSeconds.rounded(.towardZero)) ?? 0
         let h = total / 3600
         let m = (total % 3600) / 60
         let s = total % 60
