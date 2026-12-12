@@ -428,7 +428,7 @@ public final class PersonDetailViewModel {
     static func rankedCredits(owned: [MediaItem], external: [PersonCredit]) -> [MediaItem] {
         let items = owned + external.map(\.item)
         let groups = TitleDedupe.groups(items, policy: .titleIgnoringYear)
-        return groups.map { indices -> (rank: Int, first: Int, item: MediaItem) in
+        let ranked: [(rank: Int, first: Int, item: MediaItem)] = groups.map { indices in
             let first = indices[0]
             let native = indices.prefix { $0 < owned.count }
             var winner = native.count > 1 ? MediaItem.collapsingDedupeGroup(native.map { items[$0] }) : items[first]
@@ -444,15 +444,22 @@ public final class PersonDetailViewModel {
             }
             // Only replace a catalog spelling, never a custom library title or a
             // merely similar work. The native item still owns navigation and artwork.
-            if let credit = externalIndices.lazy.map({ external[$0 - owned.count] }).first(where: {
-                $0.preferredTitle != nil && $0.item.providerIDs.providerID(.tmdb) != nil
-                    && $0.item.providerIDs.providerID(.tmdb) == winner.providerIDs.providerID(.tmdb)
-                    && (winner.title == $0.item.title || winner.title == $0.item.originalTitle)
-            }), let title = credit.preferredTitle {
-                winner.title = title
+            let winnerTMDB = winner.providerIDs.providerID(.tmdb)
+            if let winnerTMDB {
+                for index in externalIndices {
+                    let credit = external[index - owned.count]
+                    if let title = credit.preferredTitle,
+                       credit.item.providerIDs.providerID(.tmdb) == winnerTMDB,
+                       winner.title == credit.item.title || winner.title == credit.item.originalTitle {
+                        winner.title = title
+                        break
+                    }
+                }
             }
-            return (externalIndices.first ?? Int.max, first, winner)
-        }.sorted { ($0.rank, $0.first) < ($1.rank, $1.first) }.map(\.item)
+            return (rank: externalIndices.first ?? Int.max, first: first, item: winner)
+        }
+        let sorted = ranked.sorted { ($0.rank, $0.first) < ($1.rank, $1.first) }
+        return sorted.map(\.item)
     }
 
     /// A provider's family, for telemetry — so a log line says WHICH kind of
