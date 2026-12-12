@@ -59,9 +59,11 @@ struct LiveTVBoundedSourceRows<Content: View>: View {
     }
 
     private func maximumHeight(for rows: SubviewsCollection) -> CGFloat {
-        let measured = rows.prefix(5).map { heights[$0.id] ?? 100 }
-        return 8 + measured.prefix(4).reduce(0, +)
-            + (measured.last ?? 100) / 2 + 4 * SettingsRowMetrics.formRowSpacing
+        let measured: [CGFloat] = rows.prefix(5).map { heights[$0.id] ?? 100 }
+        let firstFour: CGFloat = measured.prefix(4).reduce(0, +)
+        let peek: CGFloat = (measured.last ?? 100) / 2
+        let spacing: CGFloat = 4 * SettingsRowMetrics.formRowSpacing
+        return 8 + firstFour + peek + spacing
     }
 }
 
