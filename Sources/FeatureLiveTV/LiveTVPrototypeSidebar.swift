@@ -83,6 +83,57 @@ struct PrototypeBrowseSidebar: View {
         #endif
     }
 
+    private var browsingCategoryItems: [String?] {
+        var result: [String?] = [nil]
+        result.append(contentsOf: model.browsingCategories.map { Optional($0.name) })
+        return result
+    }
+
+    @ViewBuilder
+    private func categoryRow(for category: String?) -> some View {
+        Button {
+            if let selectCategory { selectCategory(category) }
+            else { model.category = category }
+        } label: {
+            HStack(spacing: PrototypeLayout.smallGap) {
+                if let category { Text(category) } else { Text("All categories") }
+                Spacer(minLength: 0)
+                Text(model.categoryChannelCount(category), format: .number)
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                Image(systemName: "checkmark")
+                    .font(.caption)
+                    .opacity(model.category == category ? 1 : 0)
+                    .accessibilityHidden(true)
+            }
+            .lineLimit(2)
+            #if os(tvOS)
+            .frame(
+                maxWidth: .infinity, minHeight: PrototypeLayout.controlHeight, alignment: .leading
+            )
+            .padding(.horizontal, PrototypeLayout.gap)
+            #else
+            .frame(maxWidth: .infinity, alignment: .leading)
+            #endif
+            .contentShape(Rectangle())
+        }
+        #if os(tvOS)
+        .buttonStyle(PrototypeButtonStyle(padded: false, surface: .category))
+        .focusEffectDisabled()
+        .onMoveCommand { move(from: .category(category), direction: $0) }
+        #else
+        .buttonStyle(.bordered)
+        #endif
+        .focused($focused, equals: .category(category))
+        .background { nativeFocusRequest(for: .category(category)) }
+        .prototypeFocusGate(isFocusDisabled(.category(category)))
+        .id(Control.category(category))
+        .accessibilityAddTraits(model.category == category ? .isSelected : [])
+        .accessibilityLabel(category.map { Text(verbatim: $0) } ?? Text("All categories"))
+        .accessibilityValue(Text("\(model.categoryChannelCount(category)) channels"))
+        .accessibilityIdentifier("live-tv-sidebar-category-\(category ?? "all")")
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: PrototypeLayout.gap) {
             #if os(tvOS)
@@ -122,48 +173,8 @@ struct PrototypeBrowseSidebar: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(spacing: PrototypeLayout.smallGap) {
-                        ForEach([nil] + model.browsingCategories.map { Optional($0.name) }, id: \.self) { category in
-                            Button {
-                                if let selectCategory { selectCategory(category) }
-                                else { model.category = category }
-                            } label: {
-                                HStack(spacing: PrototypeLayout.smallGap) {
-                                    if let category { Text(category) } else { Text("All categories") }
-                                    Spacer(minLength: 0)
-                                    Text(model.categoryChannelCount(category), format: .number)
-                                        .font(.caption.monospacedDigit())
-                                        .foregroundStyle(.secondary)
-                                    Image(systemName: "checkmark")
-                                        .font(.caption)
-                                        .opacity(model.category == category ? 1 : 0)
-                                        .accessibilityHidden(true)
-                                }
-                                .lineLimit(2)
-                                #if os(tvOS)
-                                .frame(
-                                    maxWidth: .infinity, minHeight: PrototypeLayout.controlHeight, alignment: .leading
-                                )
-                                .padding(.horizontal, PrototypeLayout.gap)
-                                #else
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                #endif
-                                .contentShape(Rectangle())
-                            }
-                            #if os(tvOS)
-                            .buttonStyle(PrototypeButtonStyle(padded: false, surface: .category))
-                            .focusEffectDisabled()
-                            .onMoveCommand { move(from: .category(category), direction: $0) }
-                            #else
-                            .buttonStyle(.bordered)
-                            #endif
-                            .focused($focused, equals: .category(category))
-                            .background { nativeFocusRequest(for: .category(category)) }
-                            .prototypeFocusGate(isFocusDisabled(.category(category)))
-                            .id(Control.category(category))
-                            .accessibilityAddTraits(model.category == category ? .isSelected : [])
-                            .accessibilityLabel(category.map { Text(verbatim: $0) } ?? Text("All categories"))
-                            .accessibilityValue(Text("\(model.categoryChannelCount(category)) channels"))
-                            .accessibilityIdentifier("live-tv-sidebar-category-\(category ?? "all")")
+                        ForEach(browsingCategoryItems, id: \.self) { category in
+                            categoryRow(for: category)
                         }
                     }
                     .padding(.vertical, PrototypeLayout.smallGap)
