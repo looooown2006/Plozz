@@ -115,8 +115,8 @@ final class PersonalMediaExtensionsTests: XCTestCase {
         Dialogue: 0,0:00:01.00,0:00:05.00,Default,,0,0,0,,hello ass
         """
         let importedASS = DanmakuLocalImporter.importText(assSample)
-        XCTAssertEqual(importedASS.count, 1)
-        XCTAssertEqual(importedASS.first?.text, "hello ass")
+        XCTAssertEqual(importedASS.comments.count, 1)
+        XCTAssertEqual(importedASS.comments.first?.text, "hello ass")
 
         // DM-03: Out-of-order comments must still honor per-second rate limits and dedup.
         var rules = DanmakuFilterRuleSet()
@@ -129,7 +129,7 @@ final class PersonalMediaExtensionsTests: XCTestCase {
             DanmakuComment(timeSeconds: 0.4, text: "third")
         ]
         let filtered = engine.filter(outOfOrder)
-        XCTAssertEqual(filtered.count, 2)
+        XCTAssertEqual(filtered.filtered.count, 2)
 
         // PM-06: Finite huge Double timestamps must not trap during Int conversion.
         let hugeNote = VideoNoteEntry(mediaID: "m1", mediaTitle: "Huge", timestampSeconds: 1e100, content: "ok")
