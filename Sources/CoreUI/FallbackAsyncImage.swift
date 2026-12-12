@@ -388,19 +388,23 @@ enum ArtworkResolveKey {
         prefersLandscape: Bool = false,
         lookupIdentity: String? = nil
     ) -> String {
-        (
-            [
-                variant.rawValue,
-                maxAspectRatio.map { "\($0)" } ?? "nil",
-                pinIdentity.map { "pin:\($0)" } ?? "pin:nil",
-                "policy:\(providerPolicyIdentity)"
-            ]
-            + (prefersPrimaryReference ? ["primary-reference-first"] : [])
-            + (prefersLandscape ? ["landscape-first"] : [])
-            + (lookupIdentity.map { ["lookup:\($0)"] } ?? [])
-            + references.map(\.privacySafeIdentity)
-        )
-        .joined(separator: "\n")
+        var parts: [String] = [
+            variant.rawValue,
+            maxAspectRatio.map { "\($0)" } ?? "nil",
+            pinIdentity.map { "pin:\($0)" } ?? "pin:nil",
+            "policy:\(providerPolicyIdentity)"
+        ]
+        if prefersPrimaryReference {
+            parts.append("primary-reference-first")
+        }
+        if prefersLandscape {
+            parts.append("landscape-first")
+        }
+        if let lookupIdentity {
+            parts.append("lookup:\(lookupIdentity)")
+        }
+        parts.append(contentsOf: references.map(\.privacySafeIdentity))
+        return parts.joined(separator: "\n")
     }
 }
 
