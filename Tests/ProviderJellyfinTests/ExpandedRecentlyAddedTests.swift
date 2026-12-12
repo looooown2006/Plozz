@@ -206,9 +206,11 @@ final class ExpandedRecentlyAddedTests: XCTestCase {
         let small = 5..<17
         let http = LatestShelfHTTP(smallShelves: small)
         let items = try await read(loader(.jellyfin, http))
-        let expected = (0..<430).filter { $0 != 428 } + small.flatMap { library in
+        let large: [Int] = (0..<430).filter { $0 != 428 }
+        let extra: [Int] = small.flatMap { library in
             Array((1000 * library)..<(1000 * library + 11))
         }
+        let expected = large + extra
         XCTAssertEqual(items.map(\.id), expected.map { "item-\($0)" })
         let limits = await http.limitsByParent
         for library in small {
