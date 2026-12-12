@@ -1168,7 +1168,7 @@ public struct PlozziOSRootView: View {
                 progress: entry.progressRatio,
                 remainingLabel: entry.remainingLabel,
                 deepLinkURL: URL(string: "plozz://tab/records"),
-                updatedAt: entry.lastWatchedAt
+                updatedAt: entry.lastPlayedAt
             )
         }
         _ = try? ContinueWatchingWidgetSnapshotStore.shared.save(
@@ -1184,7 +1184,7 @@ public struct PlozziOSRootView: View {
                     sourceName: entry.sourceName,
                     keywords: [entry.fileName, entry.sourceName],
                     deepLinkURL: URL(string: "plozz://tab/records"),
-                    lastInteractedAt: entry.lastWatchedAt
+                    lastInteractedAt: entry.lastPlayedAt
                 )
             }
             Task.detached(priority: .utility) {
@@ -1213,7 +1213,8 @@ public struct PlozziOSRootView: View {
         case let .quarkShareSave(shareURL, passcode):
             showingPersonalAddStorage = true
             let suffix = passcode.map { "（提取码 \($0)）" } ?? ""
-            let label = shareURL == nil ? "已打开夸克转存入口" : "已识别夸克分享链接\(suffix)"
+            let label: LocalizedStringResource = shareURL == nil
+                ? "已打开夸克转存入口" : "已识别夸克分享链接\(suffix)"
             appModel.transientStatusPresenter.present(icon: "cloud.bolt.fill", text: label)
         case .wifiTransfer:
             showingWiFiTransfer = true
@@ -2228,7 +2229,8 @@ struct PlozziOSTabShell: View {
         }
     }
 
-    var body: some View {
+    @ViewBuilder
+    private var tabContent: some View {
         Group {
             // Setup owns an opaque cover. Rebuilding the hidden tab catalogue
             // for every library edit competes with the controls in that cover.
@@ -2248,6 +2250,10 @@ struct PlozziOSTabShell: View {
                     }
             }
         }
+    }
+
+    private var scopedTabContent: some View {
+        tabContent
         .onChange(of: appModel.profiles.activeProfile.needsSetup, initial: true) { _, needsSetup in
             if needsSetup { homeViewModelBox.discard { $0.invalidate() } }
         }
@@ -2268,9 +2274,11 @@ struct PlozziOSTabShell: View {
             }
         )
         .environment(appModel.profiles)
-        .environment(\.plozzHomeEntranceReady, homeEntrance.map { request in
-            { profileID in onHomeEntranceReady(request, profileID) }
-        })
+        .environment(\.plozzHomeEntranceReady, homeEntranceReady)
+    }
+
+    private var navigationTabContent: some View {
+        scopedTabContent
         .onChange(of: bypassedHomeEntranceID, initial: true) { _, id in
             guard let request = homeEntrance, request.id == id else { return }
             onHomeEntranceReady(request, request.profileID)
@@ -2310,6 +2318,10 @@ struct PlozziOSTabShell: View {
                 selectDestination(selectedDestination)
             }
         }
+    }
+
+    var body: some View {
+        navigationTabContent
         .onChange(of: isShowingMorePage) { _, showingMore in
             if showingMore { heroTrailerController.stop() }
         }
@@ -2464,6 +2476,11 @@ struct PlozziOSTabShell: View {
         }
     }
 
+    private var homeEntranceReady: (@MainActor (String) -> Void)? {
+        guard let request = homeEntrance else { return nil }
+        return { profileID in onHomeEntranceReady(request, profileID) }
+    }
+
     /// Corner radius pinned on the Settings sheet so the elevation border can
     /// trace the card's rounded edge exactly (SwiftUI's default sheet radius is
     /// unspecified, which would leave the overlay stroke and the real corner
@@ -2498,6 +2515,10 @@ struct PlozziOSTabShell: View {
 struct PlozziOSDownloadsTabLabel: View {
     private var navigationTitles = NavigationTitles()
     let model: PlozziOSDownloadsModel
+
+    init(model: PlozziOSDownloadsModel) {
+        self.model = model
+    }
 
     var body: some View {
         Label {
@@ -3253,6 +3274,12 @@ struct PlozziOSWatchlistLandingView: View {
     let onShowSettings: () -> Void
     @State private var watchlistIntentRevision = 0
 
+    init(appModel: PlozziOSAppModel, viewModel: HomeViewModel, onShowSettings: @escaping () -> Void) {
+        self.appModel = appModel
+        self.viewModel = viewModel
+        self.onShowSettings = onShowSettings
+    }
+
     var body: some View {
         @Bindable var browse = viewModel.watchlistBrowse
         ScrollView(.vertical) {
@@ -3400,6 +3427,16 @@ private struct PlozziOSHomeLandingView: View {
     let onAddServer: () -> Void
     let onShowSettings: () -> Void
     @State private var showingReceive = false
+
+    init(
+        appModel: PlozziOSAppModel, viewModel: HomeViewModel,
+        onAddServer: @escaping () -> Void, onShowSettings: @escaping () -> Void
+    ) {
+        self.appModel = appModel
+        self.viewModel = viewModel
+        self.onAddServer = onAddServer
+        self.onShowSettings = onShowSettings
+    }
 
     var body: some View {
         if appModel.accounts.isEmpty {

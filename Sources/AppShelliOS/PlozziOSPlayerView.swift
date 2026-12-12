@@ -597,7 +597,7 @@ struct PlozziOSPlayerView: View {
                 progress: rec.progressRatio,
                 remainingLabel: rec.remainingLabel,
                 deepLinkURL: URL(string: "plozz://tab/records"),
-                updatedAt: rec.lastWatchedAt
+                updatedAt: rec.lastPlayedAt
             )
         }
         _ = try? ContinueWatchingWidgetSnapshotStore.shared.save(items: widgetItems)

@@ -494,6 +494,11 @@ private struct PlozziOSSearchTitle: View {
     let filterModel: DiscoverBrowseModel?
     let onShowSettings: () -> Void
 
+    init(filterModel: DiscoverBrowseModel?, onShowSettings: @escaping () -> Void) {
+        self.filterModel = filterModel
+        self.onShowSettings = onShowSettings
+    }
+
     var body: some View {
         PlozziOSPageHeader(navigationTitles(NavigationLibraryLayout.searchKey, default: Text("Search"))) {
             if let filterModel {

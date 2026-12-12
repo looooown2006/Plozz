@@ -1127,6 +1127,19 @@ private struct PlozziOSSettingsCompactMenu: View {
     /// open. View state, cleared when the profile changes.
     @State private var isParentalUnlocked = false
 
+    init(
+        appModel: PlozziOSAppModel, onAddServer: @escaping () -> Void,
+        onAddUser: @escaping (MediaServer) -> Void = { _ in },
+        onSwitchProfile: @escaping () -> Void = {},
+        onSwitchTo: @escaping (String) -> Void = { _ in }
+    ) {
+        self.appModel = appModel
+        self.onAddServer = onAddServer
+        self.onAddUser = onAddUser
+        self.onSwitchProfile = onSwitchProfile
+        self.onSwitchTo = onSwitchTo
+    }
+
     /// Whether this profile shows a separate parent-controlled group. Only a
     /// Kids Profile does, and only once a Parental PIN exists.
     private var showsParentalControlsSection: Bool {

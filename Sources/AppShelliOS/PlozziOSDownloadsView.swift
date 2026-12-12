@@ -23,6 +23,16 @@ struct PlozziOSDownloadsView: View {
     @State private var detailNav: PlozziOSDownloadDetailNav?
     @State private var showsDownloadSettings = false
 
+    init(
+        model: PlozziOSDownloadsModel, appModel: PlozziOSAppModel,
+        onShowSettings: @escaping () -> Void, notificationPresentationID: UUID? = nil
+    ) {
+        self.model = model
+        self.appModel = appModel
+        self.onShowSettings = onShowSettings
+        self.notificationPresentationID = notificationPresentationID
+    }
+
     var body: some View {
         let library = appModel.isOfflineMode ? model.offlineLibrary : model.library
         Group {
