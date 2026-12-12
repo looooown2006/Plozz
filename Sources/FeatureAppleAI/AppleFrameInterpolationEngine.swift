@@ -4,7 +4,7 @@ import CoreMedia
 #if canImport(Accelerate)
 import Accelerate
 #endif
-#if canImport(VideoToolbox) && os(iOS)
+#if canImport(VideoToolbox) && os(iOS) && !targetEnvironment(simulator)
 import VideoToolbox
 #endif
 #if canImport(Darwin)
@@ -366,7 +366,7 @@ public actor AppleFrameInterpolationEngine {
     /// Maximum resolution tier permitted by the running iOS version and hardware.
     public static func systemMaxResolutionTier() -> AIFrameInterpolationResolutionTier {
         let osVersion = ProcessInfo.processInfo.operatingSystemVersion
-        #if canImport(VideoToolbox) && os(iOS)
+        #if canImport(VideoToolbox) && os(iOS) && !targetEnvironment(simulator)
         if #available(iOS 26.0, *) {
             return maxResolutionTier(
                 forOSMajorVersion: osVersion.majorVersion,
@@ -383,7 +383,7 @@ public actor AppleFrameInterpolationEngine {
         let osVersion = info.operatingSystemVersion
         let machine = currentMachineIdentifier()
         var hwSupported = false
-        #if canImport(VideoToolbox) && os(iOS)
+        #if canImport(VideoToolbox) && os(iOS) && !targetEnvironment(simulator)
         if #available(iOS 26.0, *) {
             hwSupported = VTFrameRateConversionConfiguration.isSupported
         }
@@ -614,7 +614,7 @@ public actor AppleFrameInterpolationEngine {
     }
 
     private nonisolated static func measureSyntheticFrameTimeMs(width: Int, height: Int) async -> Double? {
-        #if canImport(VideoToolbox) && os(iOS)
+        #if canImport(VideoToolbox) && os(iOS) && !targetEnvironment(simulator)
         if #available(iOS 26.0, *) {
             guard let config = VTFrameRateConversionConfiguration(
                 frameWidth: width,
@@ -812,13 +812,13 @@ public final class AppleFrameInterpolationSession: @unchecked Sendable {
         let auxAttributes: CFDictionary
         var ringBuffers: [CVPixelBuffer]
         var ringCursor: Int = 0
-        #if canImport(VideoToolbox) && os(iOS)
+        #if canImport(VideoToolbox) && os(iOS) && !targetEnvironment(simulator)
         let processor: Any?
         #endif
         var isProcessing = false
         var pendingCleanup = false
 
-        #if canImport(VideoToolbox) && os(iOS)
+        #if canImport(VideoToolbox) && os(iOS) && !targetEnvironment(simulator)
         init(
             generation: UInt64,
             pool: CVPixelBufferPool?,
@@ -847,7 +847,7 @@ public final class AppleFrameInterpolationSession: @unchecked Sendable {
         #endif
 
         func teardownNow() {
-            #if canImport(VideoToolbox) && os(iOS)
+            #if canImport(VideoToolbox) && os(iOS) && !targetEnvironment(simulator)
             if #available(iOS 26.0, *), let vt = processor as? VTFrameProcessor {
                 vt.endSession()
             }
@@ -1061,7 +1061,7 @@ public final class AppleFrameInterpolationSession: @unchecked Sendable {
             return (gen, existing)
         }
         previousToClean?.teardownNow()
-        #if canImport(VideoToolbox) && os(iOS)
+        #if canImport(VideoToolbox) && os(iOS) && !targetEnvironment(simulator)
         if #available(iOS 26.0, *) {
             guard VTFrameRateConversionConfiguration.isSupported,
                   let config = VTFrameRateConversionConfiguration(
@@ -1226,7 +1226,7 @@ public final class AppleFrameInterpolationSession: @unchecked Sendable {
             return .skippedThermalThrottle
         }
 
-        #if canImport(VideoToolbox) && os(iOS)
+        #if canImport(VideoToolbox) && os(iOS) && !targetEnvironment(simulator)
         if #available(iOS 26.0, *) {
             enum AcquireResult {
                 case acquired(ActiveResources, VTFrameProcessor, Bool)
@@ -1408,7 +1408,7 @@ public final class AppleFrameInterpolationSession: @unchecked Sendable {
             return .skippedThermalThrottle
         }
 
-        #if canImport(VideoToolbox) && os(iOS)
+        #if canImport(VideoToolbox) && os(iOS) && !targetEnvironment(simulator)
         if #available(iOS 26.0, *) {
             enum AcquireResult {
                 case acquired(ActiveResources, VTFrameProcessor, Bool)
