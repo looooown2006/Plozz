@@ -100,9 +100,9 @@ public struct AIFrameInterpolationCadenceScheduler: Sendable {
             // Exact 24->60fps (5 output frames per 2 source intervals = 2.5x):
             // Even interval generates 2 sub-frames ([1/3, 2/3]), odd interval generates 1 sub-frame ([0.5]).
             // Including both original source frames yields 3 + 2 = 5 frames per 2/24s = exact 60.0fps!
-            phases = (frameIndex & 1) == 0 ? [1.0 / 3.0, 2.0 / 3.0] : [0.5]
+            phases = (frameIndex & 1) == 0 ? [Float(1.0 / 3.0), Float(2.0 / 3.0)] : [0.5]
         } else if abs(ratio - 3.0) < 0.15 {
-            phases = [1.0 / 3.0, 2.0 / 3.0]
+            phases = [Float(1.0 / 3.0), Float(2.0 / 3.0)]
         } else if abs(ratio - 4.0) < 0.2 {
             // 30->120fps or 24->96fps
             phases = [0.25, 0.5, 0.75]
