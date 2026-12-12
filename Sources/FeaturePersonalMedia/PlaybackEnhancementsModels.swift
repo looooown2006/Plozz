@@ -751,8 +751,9 @@ public struct ChapterTimelineMarker: Identifiable, Hashable, Sendable {
     ) {
         self.id = id
         self.title = title
-        self.startSeconds = startSeconds.isFinite ? max(0, startSeconds) : 0
-        self.endSeconds = endSeconds.flatMap { $0.isFinite ? max(self.startSeconds, $0) : nil }
+        let safeStart = startSeconds.isFinite ? max(0, startSeconds) : 0
+        self.startSeconds = safeStart
+        self.endSeconds = endSeconds.flatMap { $0.isFinite ? max(safeStart, $0) : nil }
         self.kind = kind
     }
 
