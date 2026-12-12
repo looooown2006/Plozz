@@ -6,7 +6,7 @@ on:
     paths:
       - "App/PlozziOS/**"
       - "Sources/**"
-      - "Tests/PersonalMediaExtensionsTests/**"
+      - "Tests/**"
       - "Package.swift"
       - "Package.resolved"
       - "project.yml"
@@ -15,7 +15,7 @@ on:
     paths:
       - "App/PlozziOS/**"
       - "Sources/**"
-      - "Tests/PersonalMediaExtensionsTests/**"
+      - "Tests/**"
       - "Package.swift"
       - "Package.resolved"
       - "project.yml"

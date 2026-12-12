@@ -55,8 +55,14 @@ final class FTPTransferLifecycleTests: XCTestCase {
             .init("SIZE /movie.bin", "213 10\r\n"),
             .init("MDTM /movie.bin", "213 20231114221320\r\n"),
         ]
-        let steps = login() + metadata + transfer() + login() + metadata + transfer(offset: 6)
-            + [.init("QUIT", "221 Goodbye\r\n")]
+        var steps: [FTPHandshakeServer.Step] = []
+        steps.append(contentsOf: login())
+        steps.append(contentsOf: metadata)
+        steps.append(contentsOf: transfer())
+        steps.append(contentsOf: login())
+        steps.append(contentsOf: metadata)
+        steps.append(contentsOf: transfer(offset: 6))
+        steps.append(.init("QUIT", "221 Goodbye\r\n"))
         let server = try FTPHandshakeServer(steps: steps, payload: payload)
         defer { server.stop() }
         let backend = try await connect(server)
@@ -205,10 +211,12 @@ final class FTPTransferLifecycleTests: XCTestCase {
     }
 
     func testContiguousReadsReuseTransferAndPermit250Completion() async throws {
-        let steps = login() + [
-            .init("SIZE /movie.bin", "213 10\r\n"),
-            .init("MDTM /movie.bin", "213 20231114221320\r\n"),
-        ] + transfer() + [.init("QUIT", "221 Goodbye\r\n")]
+        var steps: [FTPHandshakeServer.Step] = []
+        steps.append(contentsOf: login())
+        steps.append(.init("SIZE /movie.bin", "213 10\r\n"))
+        steps.append(.init("MDTM /movie.bin", "213 20231114221320\r\n"))
+        steps.append(contentsOf: transfer())
+        steps.append(.init("QUIT", "221 Goodbye\r\n"))
         let server = try FTPHandshakeServer(steps: steps, payload: payload, completion: "250 Complete\r\n")
         defer { server.stop() }
         let backend = try await connect(server)
@@ -273,14 +281,14 @@ final class FTPTransferLifecycleTests: XCTestCase {
 
     func testUnsupportedMLSDUsesFreshConnectionForLIST() async throws {
         let features = " REST STREAM\r\n MLST type*;size*;modify*;\r\n"
-        let steps = login(features: features) + [
-            .init("EPSV", "229 Passive (|||PORT|)\r\n"),
-            .init("MLSD /", "502 Unsupported\r\n"),
-        ] + login(features: features) + [
-            .init("EPSV", "229 Passive (|||PORT|)\r\n"),
-            .init("LIST /", "150 Listing\r\n"),
-            .init("QUIT", "221 Goodbye\r\n"),
-        ]
+        var steps: [FTPHandshakeServer.Step] = []
+        steps.append(contentsOf: login(features: features))
+        steps.append(.init("EPSV", "229 Passive (|||PORT|)\r\n"))
+        steps.append(.init("MLSD /", "502 Unsupported\r\n"))
+        steps.append(contentsOf: login(features: features))
+        steps.append(.init("EPSV", "229 Passive (|||PORT|)\r\n"))
+        steps.append(.init("LIST /", "150 Listing\r\n"))
+        steps.append(.init("QUIT", "221 Goodbye\r\n"))
         let server = try FTPHandshakeServer(
             steps: steps, payload: Data("-rw-r--r-- 1 owner group 10 Nov 14 2023 movie.bin\r\n".utf8)
         )
