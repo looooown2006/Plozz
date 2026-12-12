@@ -2,17 +2,30 @@ import Foundation
 import CoreModels
 import MediaTransportCore
 
-/// Unified `MediaTransportFileSystem` backed by any `CloudDriveBackendClient`.
+/// Unified `MediaTransportFileSystem` backed by any `CloudDriveBackendClient` (including Quark Pan).
 ///
 /// Performance & reliability features:
-/// - **Stale-While-Revalidate Directory Cache** with **O(1) Prefix Invalidation** via inverted ancestor index.
+/// - **Stale-While-Revalidate Directory Cache** with **O(1) Prefix Invalidation** and **O(1) `stat()` index** (B009).
+/// - **Monotonic Cache Generation Guard** preventing stale in-flight fetches from repopulating invalidated dirs (B007).
 /// - **Single-Flight Request Coalescing** deduplicating concurrent `list(relativePath:)` calls.
-/// - **Single-Flight Token Auto-Refresh & Retry** transparently recovering from HTTP 401 token expiry.
-/// - **Shared HTTP/2 Connection Pool** for metadata & streaming.
+/// - **Single-Flight Token Auto-Refresh & Retry** with failed-token deduplication (B008) & cookie-auth support.
+/// - **Shared HTTP/2 Connection Pool** + optional persistent L2 disk chunk cache for instant seek reuse.
 public actor CloudDriveMediaFileSystem: MediaTransportFileSystem {
     private struct CachedDirectory {
         let entries: [RemoteFileEntry]
+        let entriesByRelativePath: [String: RemoteFileEntry]
         let cachedAt: Date
+
+        init(entries: [RemoteFileEntry], cachedAt: Date) {
+            self.entries = entries
+            var map: [String: RemoteFileEntry] = [:]
+            map.reserveCapacity(entries.count)
+            for entry in entries {
+                map[entry.relativePath] = entry
+            }
+            self.entriesByRelativePath = map
+            self.cachedAt = cachedAt
+        }
     }
 
     private let account: CloudDriveAccount
@@ -20,6 +33,7 @@ public actor CloudDriveMediaFileSystem: MediaTransportFileSystem {
     private let accountStore: CloudDriveAccountStore
     private let oauthClient: CloudDriveOAuthClient
     private let urlSession: URLSession
+    private let l2ChunkCache: CloudDriveL2DiskChunkCache?
     private let cacheTTL: TimeInterval
     private let staleTTL: TimeInterval
     private let maxCachedDirectories: Int
@@ -30,6 +44,7 @@ public actor CloudDriveMediaFileSystem: MediaTransportFileSystem {
     private var inFlightListTasks: [String: Task<[RemoteFileEntry], Error>] = [:]
     private var backgroundRevalidations: Set<String> = []
     private var inFlightRefreshTask: Task<CloudDriveTokens, Error>?
+    private var cacheGeneration: UInt64 = 0
 
     public init(
         account: CloudDriveAccount,
@@ -37,6 +52,7 @@ public actor CloudDriveMediaFileSystem: MediaTransportFileSystem {
         accountStore: CloudDriveAccountStore = .shared,
         oauthClient: CloudDriveOAuthClient = CloudDriveOAuthClient(),
         urlSession: URLSession = CloudDriveHTTPPool.shared.streamingSession,
+        l2ChunkCache: CloudDriveL2DiskChunkCache? = nil,
         cacheTTL: TimeInterval = 60,
         staleTTL: TimeInterval = 300,
         maxCachedDirectories: Int = 256
@@ -46,23 +62,35 @@ public actor CloudDriveMediaFileSystem: MediaTransportFileSystem {
         self.accountStore = accountStore
         self.oauthClient = oauthClient
         self.urlSession = urlSession
+        self.l2ChunkCache = l2ChunkCache
         self.cacheTTL = max(1, cacheTTL)
         self.staleTTL = max(cacheTTL, staleTTL)
         self.maxCachedDirectories = max(16, maxCachedDirectories)
     }
 
-    /// Invalidates all cached directories.
+    /// Invalidates all cached directories and detaches any pre-invalidation in-flight list tasks.
     public func invalidateCache() {
+        cacheGeneration &+= 1
         directoryCache.removeAll()
         keysByPrefix.removeAll()
+        inFlightListTasks.removeAll()
     }
 
-    /// O(1) amortized prefix invalidation: removes only cached keys equal to or beneath `prefix`.
+    /// O(1) amortized prefix invalidation: removes only cached keys equal to or beneath `prefix`
+    /// and detaches matching pre-invalidation in-flight list tasks.
     public func invalidateCache(prefix: String) {
+        cacheGeneration &+= 1
         let normalized = Self.normalizeKey(prefix)
         if normalized.isEmpty {
-            invalidateCache()
+            directoryCache.removeAll()
+            keysByPrefix.removeAll()
+            inFlightListTasks.removeAll()
             return
+        }
+        for key in Array(inFlightListTasks.keys) {
+            if key == normalized || key.hasPrefix(normalized + "/") {
+                inFlightListTasks.removeValue(forKey: key)
+            }
         }
         guard let affectedKeys = keysByPrefix.removeValue(forKey: normalized) else {
             return
@@ -119,11 +147,13 @@ public actor CloudDriveMediaFileSystem: MediaTransportFileSystem {
     public func stat(relativePath: String) async throws -> RemoteFileEntry {
         let trimmed = Self.normalizeKey(relativePath)
         let parent = parentRelativePath(of: trimmed)
+        let now = Date()
+        // O(1) dictionary lookup inside cached parent directory (fixes B009).
         if !trimmed.isEmpty,
            let cached = directoryCache[parent],
-           Date().timeIntervalSince(cached.cachedAt) < staleTTL,
-           let match = cached.entries.first(where: { $0.relativePath == trimmed }) {
-            if Date().timeIntervalSince(cached.cachedAt) >= cacheTTL {
+           now.timeIntervalSince(cached.cachedAt) < staleTTL,
+           let match = cached.entriesByRelativePath[trimmed] {
+            if now.timeIntervalSince(cached.cachedAt) >= cacheTTL {
                 triggerBackgroundRevalidation(for: parent)
             }
             return match
@@ -158,13 +188,7 @@ public actor CloudDriveMediaFileSystem: MediaTransportFileSystem {
 
     public func readSmallFile(relativePath: String, maximumBytes: Int) async throws -> Data {
         guard maximumBytes > 0 else { return Data() }
-        let descriptor = try await withAutoRefresh { tokens in
-            try await self.client.resolveDownload(
-                relativePath: relativePath,
-                rootPath: self.account.rootPath,
-                tokens: tokens
-            )
-        }
+        let descriptor = try await resolveDownload(relativePath: relativePath)
         let readLength: Int
         if descriptor.byteSize > 0 {
             readLength = Int(min(descriptor.byteSize, Int64(maximumBytes)))
@@ -173,19 +197,17 @@ public actor CloudDriveMediaFileSystem: MediaTransportFileSystem {
         }
         guard readLength > 0 else { return Data() }
 
+        // Use withAutoRefresh instead of unconditional forceRefresh so cookie/manual-token accounts
+        // (e.g. Quark Pan) can seamlessly re-resolve expired CDN links without requiring an OAuth refreshToken (fixes B008).
         let source = CloudDriveRangeByteSource(
             initialDescriptor: descriptor,
             session: urlSession,
             chunkSize: min(readLength, 2 * 1024 * 1024),
             maxCachedChunks: 2,
-            maxPrefetchChunks: 0
+            maxPrefetchChunks: 0,
+            l2DiskCache: nil
         ) { [self] in
-            let freshTokens = try await self.validTokens(forceRefresh: true)
-            return try await self.client.resolveDownload(
-                relativePath: relativePath,
-                rootPath: self.account.rootPath,
-                tokens: freshTokens
-            )
+            try await self.resolveDownload(relativePath: relativePath)
         }
         do {
             let data = try await source.read(at: 0, length: readLength)
@@ -199,23 +221,15 @@ public actor CloudDriveMediaFileSystem: MediaTransportFileSystem {
 
     public func openSource(for locator: NetworkFileLocator) async throws -> MediaTransportSourceLease {
         let relativePath = locator.relativePath
-        let descriptor = try await withAutoRefresh { tokens in
-            try await self.client.resolveDownload(
-                relativePath: relativePath,
-                rootPath: self.account.rootPath,
-                tokens: tokens
-            )
-        }
+        let descriptor = try await resolveDownload(relativePath: relativePath)
+        let cacheKey = "\(account.id)::\(Self.normalizeKey(relativePath))"
         let source = CloudDriveRangeByteSource(
             initialDescriptor: descriptor,
-            session: urlSession
+            session: urlSession,
+            l2DiskCache: l2ChunkCache,
+            l2CacheNamespace: cacheKey
         ) { [self] in
-            let freshTokens = try await self.validTokens(forceRefresh: true)
-            return try await self.client.resolveDownload(
-                relativePath: relativePath,
-                rootPath: self.account.rootPath,
-                tokens: freshTokens
-            )
+            try await self.resolveDownload(relativePath: relativePath)
         }
         return MediaTransportSourceLease(source: source)
     }
@@ -227,11 +241,11 @@ public actor CloudDriveMediaFileSystem: MediaTransportFileSystem {
             return try await existing.value
         }
 
+        let startGeneration = cacheGeneration
         let task = Task<[RemoteFileEntry], Error> {
-            let entries = try await self.withAutoRefresh { tokens in
+            try await self.withAutoRefresh { tokens in
                 try await self.client.list(relativePath: key, rootPath: self.account.rootPath, tokens: tokens)
             }
-            return entries
         }
         inFlightListTasks[key] = task
 
@@ -240,7 +254,10 @@ public actor CloudDriveMediaFileSystem: MediaTransportFileSystem {
             if inFlightListTasks[key] == task {
                 inFlightListTasks.removeValue(forKey: key)
             }
-            storeCachedDirectory(key: key, entries: entries)
+            // Only cache if no cache invalidation occurred while this request was in flight (fixes B007).
+            if cacheGeneration == startGeneration {
+                storeCachedDirectory(key: key, entries: entries)
+            }
             return entries
         } catch {
             if inFlightListTasks[key] == task {
@@ -253,9 +270,11 @@ public actor CloudDriveMediaFileSystem: MediaTransportFileSystem {
     private func triggerBackgroundRevalidation(for key: String) {
         guard !backgroundRevalidations.contains(key), inFlightListTasks[key] == nil else { return }
         backgroundRevalidations.insert(key)
-        Task(priority: .utility) {
-            defer { self.finishBackgroundRevalidation(for: key) }
+        // Capture [weak self] so background revalidation never retains a torn-down filesystem (fixes B010).
+        Task(priority: .utility) { [weak self] in
+            guard let self else { return }
             _ = try? await self.fetchAndCacheDirectory(key: key)
+            await self.finishBackgroundRevalidation(for: key)
         }
     }
 
@@ -265,8 +284,8 @@ public actor CloudDriveMediaFileSystem: MediaTransportFileSystem {
 
     private func storeCachedDirectory(key: String, entries: [RemoteFileEntry]) {
         let now = Date()
-        // Prune expired entries and enforce bounded memory retention (maxCachedDirectories).
-        if directoryCache.count >= maxCachedDirectories {
+        // Only evict when inserting a brand-new key at capacity (never evict unrelated entries on overwrite).
+        if directoryCache[key] == nil && directoryCache.count >= maxCachedDirectories {
             let expiredKeys = directoryCache.compactMap { k, v in
                 now.timeIntervalSince(v.cachedAt) >= staleTTL ? k : nil
             }
@@ -301,7 +320,7 @@ public actor CloudDriveMediaFileSystem: MediaTransportFileSystem {
             .joined(separator: "/")
     }
 
-    /// Returns all non-empty ancestor prefixes including `key` itself (e.g. `"a/b/c"` -> `["a", "a/b", "a/b/c"]`).
+    /// Returns all ancestor prefixes including `key` itself (e.g. `"a/b/c"` -> `["", "a", "a/b", "a/b/c"]`).
     private static func ancestorPrefixes(of key: String) -> [String] {
         guard !key.isEmpty else { return [""] }
         let parts = key.split(separator: "/")
@@ -321,17 +340,17 @@ public actor CloudDriveMediaFileSystem: MediaTransportFileSystem {
     private func withAutoRefresh<T: Sendable>(
         _ operation: @Sendable (CloudDriveTokens) async throws -> T
     ) async throws -> T {
-        let tokens = try await validTokens(forceRefresh: false)
+        let tokens = try await validTokens(forceRefresh: false, failedAccessToken: nil)
         do {
             return try await operation(tokens)
         } catch let error as MediaTransportError {
             guard case .authentication = error else { throw error }
-            let refreshed = try await validTokens(forceRefresh: true)
+            let refreshed = try await validTokens(forceRefresh: true, failedAccessToken: tokens.accessToken)
             return try await operation(refreshed)
         }
     }
 
-    private func validTokens(forceRefresh: Bool = false) async throws -> CloudDriveTokens {
+    private func validTokens(forceRefresh: Bool = false, failedAccessToken: String? = nil) async throws -> CloudDriveTokens {
         if let existingTask = inFlightRefreshTask {
             return try await existingTask.value
         }
@@ -339,6 +358,15 @@ public actor CloudDriveMediaFileSystem: MediaTransportFileSystem {
         guard let current = await accountStore.tokens(for: account.id) else {
             throw MediaTransportError.authentication(reason: "cloud drive credentials missing")
         }
+
+        // If another caller already refreshed the token away from `failedAccessToken`, reuse it instead of double-refreshing (fixes B008).
+        if forceRefresh,
+           let failedAccessToken,
+           current.accessToken != failedAccessToken,
+           !current.isExpired {
+            return current
+        }
+
         if !forceRefresh && !current.isExpired {
             return current
         }
@@ -349,17 +377,17 @@ public actor CloudDriveMediaFileSystem: MediaTransportFileSystem {
 
         let provider = account.provider
         let accountID = account.id
-        let oauthClient = self.oauthClient
-        let accountStore = self.accountStore
+        let oauth = self.oauthClient
+        let store = self.accountStore
 
         let refreshTask = Task<CloudDriveTokens, Error> {
-            let refreshed = try await oauthClient.refreshToken(
+            let refreshed = try await oauth.refreshToken(
                 provider: provider,
                 currentTokens: current,
                 fallbackConfig: CloudDriveOAuthConfig.fromBundle(provider: provider)
             )
             // Conditional save prevents resurrecting deleted accounts in Keychain.
-            let saved = try await accountStore.saveTokensIfAccountExists(refreshed, for: accountID)
+            let saved = try await store.saveTokensIfAccountExists(refreshed, for: accountID)
             guard saved else {
                 throw MediaTransportError.authentication(reason: "cloud account was removed during token refresh")
             }
@@ -383,6 +411,7 @@ public enum CloudDriveClientFactory {
     ) -> any CloudDriveBackendClient {
         switch provider {
         case .baiduPan: return BaiduPanClient(session: session)
+        case .quarkPan: return QuarkPanClient(session: session)
         case .cloud123: return Cloud123Client(session: session)
         case .guangya: return GuangyaCloudClient(session: session)
         case .oneDrive: return OneDriveClient(session: session)
@@ -434,7 +463,12 @@ public struct CloudDriveMediaTransportAdapter: MediaTransportAdapter, Sendable {
             throw MediaTransportError.authentication(reason: "cloud account not found")
         }
         let client = CloudDriveClientFactory.makeClient(for: provider)
-        let fs = CloudDriveMediaFileSystem(account: account, client: client, accountStore: accountStore)
+        let fs = CloudDriveMediaFileSystem(
+            account: account,
+            client: client,
+            accountStore: accountStore,
+            l2ChunkCache: CloudDriveL2DiskChunkCache.shared
+        )
         return CloudDriveTransportSession(key: key, fileSystem: fs)
     }
 }

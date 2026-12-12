@@ -62,6 +62,7 @@ jobs:
           persist-credentials: false
 
       - name: Select latest Xcode & inspect toolchain
+        id: toolchain
         run: |
           set -euo pipefail
           LATEST_XCODE="$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -n 1 || true)"
@@ -69,8 +70,13 @@ jobs:
             echo "Selecting $LATEST_XCODE"
             sudo xcode-select -s "$LATEST_XCODE/Contents/Developer"
           fi
-          xcodebuild -version
-          swift --version
+          XCODE_VER="$(xcodebuild -version | tr '\n' ' ' | xargs)"
+          SWIFT_VER="$(swift --version | head -n 1)"
+          echo "$XCODE_VER"
+          echo "$SWIFT_VER"
+          echo "xcode_version=$XCODE_VER" >> "$GITHUB_OUTPUT"
+          echo "swift_version=$SWIFT_VER" >> "$GITHUB_OUTPUT"
+          echo "xcode_key=$(xcodebuild -version | awk 'NR==1{print $2}')" >> "$GITHUB_OUTPUT"
 
       - name: Install XcodeGen if missing
         run: |
@@ -88,8 +94,9 @@ jobs:
             ~/Library/Caches/org.swift.swiftpm
             .build/SourcePackages
             .build/spm-cache
-          key: ${{ runner.os }}-spm-ios-${{ hashFiles('Package.resolved', 'Package.swift') }}
+          key: ${{ runner.os }}-xcode-${{ steps.toolchain.outputs.xcode_key }}-spm-ios-${{ hashFiles('Package.resolved', 'Package.swift') }}
           restore-keys: |
+            ${{ runner.os }}-xcode-${{ steps.toolchain.outputs.xcode_key }}-spm-ios-
             ${{ runner.os }}-spm-ios-
 
       - name: Prepare secret-free local xcconfig stub
@@ -102,15 +109,37 @@ jobs:
           printf '// Intentionally empty for unsigned CI build (zero hardcoded secrets).\n' > Config/Secrets.local.xcconfig
 
       - name: Run PersonalMediaExtensionsTests (iOS Simulator)
-        if: ${{ inputs.run_tests != false }}
+        id: tests
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.run_tests != false }}
         run: |
           set -euo pipefail
           mkdir -p .build/SourcePackages .build/artifacts
-          SIM_DEST="$(xcrun simctl list devices available iPhone | awk -F '[()]' '/iPhone/{print "platform=iOS Simulator,id=" $2; exit}')"
-          if [ -z "$SIM_DEST" ]; then
+          SIM_UDID="$(python3 - <<'PY'
+          import json, re, subprocess
+          raw = subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "--json"])
+          data = json.loads(raw)
+          candidates = []
+          for runtime, devices in data.get("devices", {}).items():
+              m = re.search(r"iOS-(\d+)-(\d+)", runtime)
+              if not m:
+                  continue
+              ver = (int(m.group(1)), int(m.group(2)))
+              if ver[0] < 18:
+                  continue
+              for dev in devices:
+                  if dev.get("isAvailable") and "iPhone" in dev.get("name", ""):
+                      candidates.append((ver, dev.get("name", ""), dev.get("udid", "")))
+          candidates.sort(key=lambda x: (x[0], x[1]), reverse=True)
+          print(candidates[0][2] if candidates else "")
+          PY
+          )"
+          if [ -n "$SIM_UDID" ]; then
+            SIM_DEST="platform=iOS Simulator,id=$SIM_UDID"
+          else
             SIM_DEST="generic/platform=iOS Simulator"
           fi
           echo "Running PersonalMediaExtensionsTests on destination: $SIM_DEST"
+          echo "destination=$SIM_DEST" >> "$GITHUB_OUTPUT"
           xcodebuild test \
             -scheme Plozz-Package \
             -only-testing:PersonalMediaExtensionsTests \
@@ -188,6 +217,9 @@ jobs:
               "NSLocalNetworkUsageDescription",
               "NSFaceIDUsageDescription",
               "NSPhotoLibraryUsageDescription",
+              "NSSpeechRecognitionUsageDescription",
+              "NSCameraUsageDescription",
+              "NSUserActivityTypes",
               "UIBackgroundModes",
               "CFBundleURLTypes",
           ]
@@ -200,6 +232,7 @@ jobs:
               "OMDBAPIKey", "TMDBBearerToken", "TVDBAPIKey", "TraktClientID",
               "AniListClientSecret", "LastFmSharedSecret", "PlozzSentryDSN",
               "BaiduPanClientSecret", "Cloud123ClientSecret",
+              "QuarkPanClientSecret", "QuarkPanCookie",
           ]
           leaked = [k for k in secret_keys if str(info.get(k, "")).strip()]
           if leaked:
@@ -211,9 +244,51 @@ jobs:
           IPA_PATH="$PWD/.build/artifacts/$IPA_NAME"
           (cd "$STAGE_DIR" && ditto -c -k --norsrc --keepParent Payload "$IPA_PATH")
           shasum -a 256 "$IPA_PATH" > "$IPA_PATH.sha256"
+          IPA_SHA256="$(awk '{print $1}' "$IPA_PATH.sha256")"
+          IPA_BYTES="$(stat -f%z "$IPA_PATH")"
+          IPA_MB="$(python3 -c "print(f'{int($IPA_BYTES) / (1024*1024):.2f} MB')")"
+          MANIFEST_PATH="$PWD/.build/artifacts/Plozz-iOS-manifest.json"
+          python3 - "$MANIFEST_PATH" "$IPA_NAME" "$IPA_SHA256" "$IPA_BYTES" "${GITHUB_SHA}" "${{ steps.toolchain.outputs.xcode_version }}" "${{ steps.toolchain.outputs.swift_version }}" <<'PY'
+          import json, sys, datetime
+          out_path, ipa_name, sha256, size_bytes, commit_sha, xcode_ver, swift_ver = sys.argv[1:8]
+          manifest = {
+              "schemaVersion": 1,
+              "artifact": ipa_name,
+              "sha256": sha256,
+              "sizeBytes": int(size_bytes),
+              "commitSHA": commit_sha,
+              "xcodeVersion": xcode_ver,
+              "swiftVersion": swift_ver,
+              "unsignedForSideload": True,
+              "builtAtUTC": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+          }
+          with open(out_path, "w", encoding="utf-8") as handle:
+              json.dump(manifest, handle, indent=2, sort_keys=True)
+              handle.write("\n")
+          PY
+          echo "ipa_name=$IPA_NAME" >> "$GITHUB_OUTPUT"
           echo "ipa_path=$IPA_PATH" >> "$GITHUB_OUTPUT"
           echo "sha_path=$IPA_PATH.sha256" >> "$GITHUB_OUTPUT"
+          echo "manifest_path=$MANIFEST_PATH" >> "$GITHUB_OUTPUT"
+          echo "ipa_sha256=$IPA_SHA256" >> "$GITHUB_OUTPUT"
+          echo "ipa_mb=$IPA_MB" >> "$GITHUB_OUTPUT"
           ls -lh "$IPA_PATH"
+
+      - name: Write GitHub build summary
+        if: always()
+        run: |
+          {
+            echo "### Plozz iOS Unsigned IPA Build Summary"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| Runner | \`${{ inputs.runner || 'macos-15' }}\` |"
+            echo "| Xcode | \`${{ steps.toolchain.outputs.xcode_version || 'unknown' }}\` |"
+            echo "| Swift | \`${{ steps.toolchain.outputs.swift_version || 'unknown' }}\` |"
+            echo "| Tests | \`${{ steps.tests.outcome || 'skipped' }}\` (${{ steps.tests.outputs.destination || 'n/a' }}) |"
+            echo "| Artifact | \`${{ steps.package.outputs.ipa_name || 'none' }}\` (${{ steps.package.outputs.ipa_mb || '0 MB' }}) |"
+            echo "| SHA-256 | \`${{ steps.package.outputs.ipa_sha256 || 'n/a' }}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload unsigned iOS IPA artifact
         uses: actions/upload-artifact@v4
@@ -222,6 +297,7 @@ jobs:
           path: |
             ${{ steps.package.outputs.ipa_path }}
             ${{ steps.package.outputs.sha_path }}
+            ${{ steps.package.outputs.manifest_path }}
           if-no-files-found: error
           retention-days: 14
 

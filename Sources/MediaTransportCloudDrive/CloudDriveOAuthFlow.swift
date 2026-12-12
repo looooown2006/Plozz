@@ -9,12 +9,91 @@ import UIKit
 #endif
 #endif
 
-/// Builds OAuth2 authorization requests, exchanges authorization codes, and refreshes tokens.
+/// Helper for parsing, validating, and packaging Cookie/QR credentials (e.g. Quark Pan `__pus`/`__puus`/`ctoken`)
+/// into `CloudDriveTokens` alongside OAuth2 flows.
+public enum CloudDriveCookieAuthHelper {
+    /// Parses a raw HTTP `Cookie` string (`k1=v1; k2=v2`) into a clean dictionary.
+    public static func parseCookieDictionary(_ rawCookie: String) -> [String: String] {
+        var result: [String: String] = [:]
+        let cleaned = rawCookie
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "\r", with: "")
+            .replacingOccurrences(of: "\n", with: ";")
+        let strippedPrefix: String
+        if cleaned.lowercased().hasPrefix("cookie:") {
+            strippedPrefix = String(cleaned.dropFirst(7))
+        } else {
+            strippedPrefix = cleaned
+        }
+        for pair in strippedPrefix.split(separator: ";") {
+            let trimmed = pair.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let eqIdx = trimmed.firstIndex(of: "=") else { continue }
+            let key = String(trimmed[..<eqIdx]).trimmingCharacters(in: .whitespaces)
+            let value = String(trimmed[trimmed.index(after: eqIdx)...]).trimmingCharacters(in: .whitespaces)
+            if !key.isEmpty && !value.isEmpty {
+                result[key] = value
+            }
+        }
+        return result
+    }
+
+    /// Validates that a Quark Pan cookie string carries at least one essential session key (`__pus`, `__puus`, `ctoken`, `b-user-id`).
+    public static func hasQuarkSessionKeys(_ rawCookie: String) -> Bool {
+        let dict = parseCookieDictionary(rawCookie)
+        let keys = Set(dict.keys)
+        return keys.contains("__pus")
+            || keys.contains("__puus")
+            || keys.contains("ctoken")
+            || keys.contains("b-user-id")
+    }
+
+    /// Packages a raw browser or QR-scanned Cookie string into `CloudDriveTokens` with normalized headers.
+    public static func buildCookieTokens(
+        provider: CloudDriveProvider,
+        cookieString: String,
+        expiresAt: Date? = nil,
+        additionalHeaders: [String: String] = [:]
+    ) -> CloudDriveTokens {
+        let dict = parseCookieDictionary(cookieString)
+        let normalizedCookie: String
+        if dict.isEmpty {
+            normalizedCookie = cookieString.trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            normalizedCookie = dict.keys.sorted().map { "\($0)=\(dict[$0] ?? "")" }.joined(separator: "; ")
+        }
+        var headers = additionalHeaders
+        headers["Cookie"] = normalizedCookie
+        if provider == .quarkPan {
+            if headers["Referer"]?.isEmpty != false {
+                headers["Referer"] = QuarkPanClient.defaultReferer
+            }
+            if headers["User-Agent"]?.isEmpty != false {
+                headers["User-Agent"] = QuarkPanClient.requiredUserAgent
+            }
+        }
+        let primaryToken = dict["__puus"] ?? dict["__pus"] ?? dict["ctoken"] ?? normalizedCookie
+        return CloudDriveTokens(
+            accessToken: primaryToken,
+            refreshToken: nil,
+            expiresAt: expiresAt,
+            clientID: nil,
+            clientSecret: nil,
+            extraHeaders: headers
+        )
+    }
+}
+
+/// Builds OAuth2 authorization requests, exchanges authorization codes, handles cookie/QR credentials, and refreshes tokens.
 public struct CloudDriveOAuthClient: Sendable {
     private let session: URLSession
+    private let retryPolicy: CloudDriveRetryPolicy
 
-    public init(session: URLSession = CloudDriveHTTPPool.shared.apiSession) {
+    public init(
+        session: URLSession = CloudDriveHTTPPool.shared.apiSession,
+        retryPolicy: CloudDriveRetryPolicy = .default
+    ) {
         self.session = session
+        self.retryPolicy = retryPolicy
     }
 
     public struct PKCEPair: Sendable {
@@ -49,6 +128,9 @@ public struct CloudDriveOAuthClient: Sendable {
         state: String = UUID().uuidString,
         pkce: PKCEPair? = nil
     ) throws -> URL {
+        if config.provider == .quarkPan && config.clientID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return config.provider.authorizationEndpoint
+        }
         let clientID = config.clientID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clientID.isEmpty else {
             throw MediaTransportError.invalidInput(reason: "missing OAuth client ID")
@@ -86,7 +168,7 @@ public struct CloudDriveOAuthClient: Sendable {
             break
         }
 
-        if let pkce, config.provider != .baiduPan {
+        if let pkce, config.provider != .baiduPan, config.provider != .quarkPan {
             items.append(URLQueryItem(name: "code_challenge", value: pkce.challenge))
             items.append(URLQueryItem(name: "code_challenge_method", value: "S256"))
         }
@@ -140,10 +222,33 @@ public struct CloudDriveOAuthClient: Sendable {
         if let secret = config.clientSecret, !secret.isEmpty {
             params["client_secret"] = secret
         }
-        if let pkceVerifier, config.provider != .baiduPan {
+        if let pkceVerifier, config.provider != .baiduPan, config.provider != .quarkPan {
             params["code_verifier"] = pkceVerifier
         }
         return try await performTokenRequest(provider: config.provider, params: params, config: config)
+    }
+
+    /// Validates a Quark Pan Cookie string and returns normalized `CloudDriveTokens`.
+    public func authenticateWithCookie(
+        provider: CloudDriveProvider,
+        cookieString: String,
+        verifyRemotely: Bool = true
+    ) async throws -> CloudDriveTokens {
+        guard provider.supportsCookieAuth else {
+            throw MediaTransportError.unsupportedCapability("\(provider.displayName) does not support cookie auth")
+        }
+        let tokens = CloudDriveCookieAuthHelper.buildCookieTokens(
+            provider: provider,
+            cookieString: cookieString
+        )
+        guard tokens.cookieHeaderValue?.isEmpty == false else {
+            throw MediaTransportError.invalidInput(reason: "cookie string is empty")
+        }
+        if verifyRemotely && provider == .quarkPan {
+            let client = QuarkPanClient(session: session, retryPolicy: retryPolicy)
+            _ = try await client.fetchMemberInfo(tokens: tokens)
+        }
+        return tokens
     }
 
     /// Exchanges client credentials for 123 Cloud Drive open API access token.
@@ -164,15 +269,12 @@ public struct CloudDriveOAuthClient: Sendable {
         ]
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
 
-        let (data, response): (Data, URLResponse)
-        do {
-            (data, response) = try await session.data(for: request)
-        } catch {
-            throw CloudDriveHTTPExecutor.mapTransportError(error)
-        }
-        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-            throw MediaTransportError.authentication(reason: "\(provider.displayName) token request failed")
-        }
+        let (data, _) = try await CloudDriveHTTPExecutor.performData(
+            request: request,
+            session: session,
+            providerName: provider.displayName,
+            retryPolicy: retryPolicy
+        )
         let json = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
         if let code = (json["code"] as? NSNumber)?.intValue, code != 0 {
             let message = (json["message"] as? String) ?? "error \(code)"
@@ -201,7 +303,7 @@ public struct CloudDriveOAuthClient: Sendable {
         )
     }
 
-    /// Refreshes an expired access token using the stored refresh token.
+    /// Refreshes an expired access token using the stored refresh token, client credentials, or cookie keep-alive.
     public func refreshToken(
         provider: CloudDriveProvider,
         currentTokens: CloudDriveTokens,
@@ -216,6 +318,11 @@ public struct CloudDriveOAuthClient: Sendable {
                 clientSecret: clientSecret,
                 preservedHeaders: currentTokens.extraHeaders
             )
+        }
+
+        // Cookie-authenticated Quark Pan sessions re-validate / merge updated Set-Cookie headers on keep-alive.
+        if provider == .quarkPan && (currentTokens.refreshToken?.isEmpty ?? true) {
+            return try await keepAliveQuarkCookieSession(currentTokens)
         }
 
         guard let refresh = currentTokens.refreshToken, !refresh.isEmpty else {
@@ -245,6 +352,37 @@ public struct CloudDriveOAuthClient: Sendable {
         )
     }
 
+    private func keepAliveQuarkCookieSession(_ currentTokens: CloudDriveTokens) async throws -> CloudDriveTokens {
+        let existingCookie = try QuarkPanClient.extractCookieHeader(from: currentTokens)
+        let url = URL(string: "https://drive-pc.quark.cn/1/clouddrive/member?pr=ucpro&fr=pc&fetch_subscribe=true")!
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 15
+        try QuarkPanClient.applyQuarkHeaders(tokens: currentTokens, to: &request)
+
+        let (json, http) = try await CloudDriveHTTPExecutor.performJSON(
+            request: request,
+            session: session,
+            providerName: "Quark Pan Session",
+            retryPolicy: retryPolicy
+        )
+        try QuarkPanClient.checkQuarkResponse(json)
+
+        // Merge any refreshed Set-Cookie values (e.g. rotated `__puus`) back into the stored Cookie header.
+        var merged = CloudDriveCookieAuthHelper.parseCookieDictionary(existingCookie)
+        let updated = QuarkPanQRLoginService.extractCookies(from: http)
+        for (k, v) in updated {
+            merged[k] = v
+        }
+        let mergedCookie = QuarkPanQRLoginService.formatCookieHeader(merged)
+        return CloudDriveCookieAuthHelper.buildCookieTokens(
+            provider: .quarkPan,
+            cookieString: mergedCookie.isEmpty ? existingCookie : mergedCookie,
+            expiresAt: currentTokens.expiresAt,
+            additionalHeaders: currentTokens.extraHeaders
+        )
+    }
+
     private func performTokenRequest(
         provider: CloudDriveProvider,
         params: [String: String],
@@ -267,16 +405,44 @@ public struct CloudDriveOAuthClient: Sendable {
             request.httpBody = Self.formURLEncodedBody(sortedParams)
         }
 
-        let (data, response): (Data, URLResponse)
-        do {
-            (data, response) = try await session.data(for: request)
-        } catch {
-            throw CloudDriveHTTPExecutor.mapTransportError(error)
+        // Retry transient network/5xx failures while surfacing rich 4xx OAuth JSON error descriptions (fixes B030).
+        var attempt = 0
+        var lastData = Data()
+        var lastHTTP: HTTPURLResponse?
+        while true {
+            try Task.checkCancellation()
+            let (data, response): (Data, URLResponse)
+            do {
+                (data, response) = try await session.data(for: request)
+            } catch {
+                let mapped = CloudDriveHTTPExecutor.mapTransportError(error)
+                if retryPolicy.shouldRetry(mapped), attempt < retryPolicy.maxAttempts {
+                    attempt += 1
+                    try await CloudDriveHTTPExecutor.sleepRespectingCancellation(retryPolicy.delayNanoseconds(forAttempt: attempt))
+                    continue
+                }
+                throw mapped
+            }
+            guard let http = response as? HTTPURLResponse else {
+                throw MediaTransportError.protocolViolation(reason: "non-HTTP OAuth response")
+            }
+            if (500...599).contains(http.statusCode), attempt < retryPolicy.maxAttempts {
+                attempt += 1
+                try await CloudDriveHTTPExecutor.sleepRespectingCancellation(retryPolicy.delayNanoseconds(forAttempt: attempt))
+                continue
+            }
+            lastData = data
+            lastHTTP = http
+            break
         }
-        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-            throw MediaTransportError.authentication(reason: "OAuth token exchange failed")
+
+        let json = (try? JSONSerialization.jsonObject(with: lastData) as? [String: Any]) ?? [:]
+        guard let http = lastHTTP, (200...299).contains(http.statusCode) else {
+            let reason = (json["error_description"] as? String)
+                ?? (json["error"] as? String)
+                ?? "OAuth token exchange failed (\(lastHTTP?.statusCode ?? 0))"
+            throw MediaTransportError.authentication(reason: reason)
         }
-        let json = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
         guard let accessToken = json["access_token"] as? String, !accessToken.isEmpty else {
             let reason = (json["error_description"] as? String) ?? (json["error"] as? String) ?? "missing access_token"
             throw MediaTransportError.authentication(reason: reason)
@@ -304,15 +470,12 @@ public struct CloudDriveOAuthClient: Sendable {
         return Data(encoded.utf8)
     }
 
+    /// Lock-free `ISO8601FormatStyle` parser avoiding per-call `ISO8601DateFormatter` allocation (fixes B023).
     private static func parseISO8601Date(_ string: String) -> Date? {
-        let withFrac = ISO8601DateFormatter()
-        withFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = withFrac.date(from: string) {
-            return date
+        if let d = try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(string) {
+            return d
         }
-        let plain = ISO8601DateFormatter()
-        plain.formatOptions = [.withInternetDateTime]
-        return plain.date(from: string)
+        return try? Date.ISO8601FormatStyle(includingFractionalSeconds: false).parse(string)
     }
 }
 

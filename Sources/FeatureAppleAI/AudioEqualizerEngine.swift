@@ -135,7 +135,8 @@ public struct AudioEqualizerConfig: Codable, Equatable, Sendable {
 }
 
 /// Real-time 5-band cascaded biquad equalizer accelerated via Accelerate `vDSP_biquad`
-/// with scalar fallback, NaN/Inf sanitization, and smooth soft-limiting headroom protection.
+/// with scalar fallback, zero-allocation chunked audio-thread execution, NaN/Inf sanitization,
+/// and C1 smooth soft-limiting headroom protection.
 public final class AudioEqualizerEngine: @unchecked Sendable {
     private struct BiquadSection {
         var b0: Double
@@ -145,11 +146,16 @@ public final class AudioEqualizerEngine: @unchecked Sendable {
         var a2: Double
     }
 
+    private static let maxPreallocatedChannels = 8
+    private static let processingChunkFrames = 1024
+
     private let lock = NSLock()
     private var _config: AudioEqualizerConfig
     private var sections: [BiquadSection] = []
-    private var channelDelays: [[Float]] = []
-    private var scratch: [Float] = []
+    private var channelDelays: [[Float]]
+    private var scratch: [Float]
+    private var interleavedChannelScratch: [Float]
+    private var cachedPreampLinear: Float = 1.0
 
     #if canImport(Accelerate)
     private var vdspSetup: vDSP_biquad_Setup?
@@ -157,6 +163,12 @@ public final class AudioEqualizerEngine: @unchecked Sendable {
 
     public init(config: AudioEqualizerConfig = AudioEqualizerConfig()) {
         self._config = config
+        let delayLen = 2 * AudioEqualizerConfig.bandCount + 2
+        self.channelDelays = (0..<Self.maxPreallocatedChannels).map { _ in
+            [Float](repeating: 0.0, count: delayLen)
+        }
+        self.scratch = [Float](repeating: 0.0, count: Self.processingChunkFrames)
+        self.interleavedChannelScratch = [Float](repeating: 0.0, count: Self.processingChunkFrames)
         rebuildFiltersLocked()
     }
 
@@ -217,35 +229,93 @@ public final class AudioEqualizerEngine: @unchecked Sendable {
     }
 
     /// Processes a single mono float PCM buffer in-place (channel index 0 by default).
+    /// Real-time audio-thread safe: uses pre-allocated fixed delay lines & chunked L1-cache scratch
+    /// for zero heap allocations on standard channel layouts (0...7).
     public func processInPlace(samples: UnsafeMutablePointer<Float>, count: Int, channel: Int = 0) {
         guard count > 0, channel >= 0 else { return }
         lock.withLock {
-            sanitizeInPlace(samples: samples, count: count)
-            guard !_config.isUnityPassThrough else { return }
+            if _config.isUnityPassThrough {
+                sanitizeInPlace(samples: samples, count: count)
+                return
+            }
             ensureDelayLinesLocked(channelCount: channel + 1)
-            processChannelLocked(samples: samples, count: count, channel: channel)
+            processChannelLocked(samples: samples, count: count, channel: channel, applySoftLimiter: true)
         }
     }
 
-    /// Processes an `AVAudioPCMBuffer` (non-interleaved float32) in-place across all channels.
+    /// Processes an `AVAudioPCMBuffer` (non-interleaved or interleaved float32) in-place across all channels.
     public func processBuffer(_ buffer: AVAudioPCMBuffer) {
         let frameCount = Int(buffer.frameLength)
         let channelCount = Int(buffer.format.channelCount)
         guard frameCount > 0, channelCount > 0, let channelData = buffer.floatChannelData else { return }
         let sampleRate = buffer.format.sampleRate
+        let isInterleaved = buffer.format.isInterleaved
         lock.withLock {
-            if sampleRate.isFinite, sampleRate >= 8_000.0, abs(sampleRate - _config.sampleRate) > 1.0 {
+            if sampleRate.isFinite,
+               sampleRate >= 8_000.0,
+               sampleRate <= 384_000.0,
+               abs(sampleRate - _config.sampleRate) > 1.0 {
                 _config.sampleRate = sampleRate
                 rebuildFiltersLocked()
                 resetDelayLinesLocked()
             }
+            let bypass = _config.isUnityPassThrough
+            if isInterleaved {
+                let base = channelData[0]
+                if bypass {
+                    sanitizeInPlace(samples: base, count: frameCount * channelCount)
+                    return
+                }
+                ensureDelayLinesLocked(channelCount: channelCount)
+                processInterleavedLocked(base: base, frameCount: frameCount, channelCount: channelCount)
+                return
+            }
+            if bypass {
+                for ch in 0..<channelCount {
+                    sanitizeInPlace(samples: channelData[ch], count: frameCount)
+                }
+                return
+            }
             ensureDelayLinesLocked(channelCount: channelCount)
             for ch in 0..<channelCount {
-                let ptr = channelData[ch]
-                sanitizeInPlace(samples: ptr, count: frameCount)
-                guard !_config.isUnityPassThrough else { continue }
-                processChannelLocked(samples: ptr, count: frameCount, channel: ch)
+                processChannelLocked(samples: channelData[ch], count: frameCount, channel: ch, applySoftLimiter: true)
             }
+        }
+    }
+
+    private func processInterleavedLocked(
+        base: UnsafeMutablePointer<Float>,
+        frameCount: Int,
+        channelCount: Int
+    ) {
+        let chunkCap = max(64, interleavedChannelScratch.count)
+        var offset = 0
+        while offset < frameCount {
+            let n = min(chunkCap, frameCount - offset)
+            for ch in 0..<channelCount {
+                interleavedChannelScratch.withUnsafeMutableBufferPointer { buf in
+                    guard let ptr = buf.baseAddress else { return }
+                    for i in 0..<n {
+                        ptr[i] = base[(offset + i) * channelCount + ch]
+                    }
+                    processChannelLocked(samples: ptr, count: n, channel: ch, applySoftLimiter: true)
+                    for i in 0..<n {
+                        base[(offset + i) * channelCount + ch] = ptr[i]
+                    }
+                }
+            }
+            offset += n
+        }
+    }
+
+    /// Internal fused helper used by `AudioMasterDSPPipeline` to skip redundant soft-limiting
+    /// when a master limiter runs immediately after EQ in the same L1 cache pass.
+    internal func processInPlaceWithoutLimiter(samples: UnsafeMutablePointer<Float>, count: Int, channel: Int) {
+        guard count > 0, channel >= 0 else { return }
+        lock.withLock {
+            guard !_config.isUnityPassThrough else { return }
+            ensureDelayLinesLocked(channelCount: channel + 1)
+            processChannelLocked(samples: samples, count: count, channel: channel, applySoftLimiter: false)
         }
     }
 
@@ -293,6 +363,7 @@ public final class AudioEqualizerEngine: @unchecked Sendable {
             built.append(section)
         }
         sections = built
+        cachedPreampLinear = powf(10.0, _config.preampDB / 20.0)
 
         #if canImport(Accelerate)
         if let existing = vdspSetup {
@@ -311,69 +382,103 @@ public final class AudioEqualizerEngine: @unchecked Sendable {
         #endif
     }
 
-    private func processChannelLocked(samples: UnsafeMutablePointer<Float>, count: Int, channel: Int) {
-        let preampLinear = powf(10.0, _config.preampDB / 20.0)
-        if abs(preampLinear - 1.0) > 0.0005 {
-            #if canImport(Accelerate)
-            var gain = preampLinear
-            vDSP_vsmul(samples, 1, &gain, samples, 1, vDSP_Length(count))
-            #else
-            for i in 0..<count {
-                samples[i] *= preampLinear
-            }
-            #endif
-        }
-
-        #if canImport(Accelerate)
-        if let setup = vdspSetup {
-            if scratch.count < count {
-                scratch = [Float](repeating: 0.0, count: count)
-            }
-            scratch.withUnsafeMutableBufferPointer { outBuf in
-                guard let outBase = outBuf.baseAddress else { return }
-                channelDelays[channel].withUnsafeMutableBufferPointer { delayBuf in
-                    guard let delayBase = delayBuf.baseAddress else { return }
-                    vDSP_biquad(
-                        setup,
-                        delayBase,
-                        samples,
-                        1,
-                        outBase,
-                        1,
-                        vDSP_Length(count)
-                    )
-                }
-                samples.update(from: outBase, count: count)
-            }
-        } else {
-            processScalarBiquadsLocked(samples: samples, count: count, channel: channel)
-        }
-        #else
-        processScalarBiquadsLocked(samples: samples, count: count, channel: channel)
-        #endif
-
-        // Guard against any numerical divergence and apply C1 soft-clipping ceiling above 0.92.
-        var delayPoisoned = false
-        for d in channelDelays[channel] where !d.isFinite {
-            delayPoisoned = true
-            break
-        }
-        if delayPoisoned {
-            for j in channelDelays[channel].indices {
-                channelDelays[channel][j] = 0.0
-            }
-        }
-
+    private func processChannelLocked(
+        samples: UnsafeMutablePointer<Float>,
+        count: Int,
+        channel: Int,
+        applySoftLimiter: Bool
+    ) {
+        let preampLinear = cachedPreampLinear
+        let applyPreamp = abs(preampLinear - 1.0) > 0.0005
+        let chunkCap = max(64, scratch.count)
         let knee: Float = 0.92
         let headroom: Float = 1.0 - knee
-        for i in 0..<count {
-            let x = samples[i]
-            if !x.isFinite {
-                samples[i] = x.isNaN ? 0.0 : (x.sign == .minus ? -1.0 : 1.0)
-            } else if abs(x) > knee {
-                let sign: Float = x < 0 ? -1.0 : 1.0
-                samples[i] = sign * (knee + headroom * tanhf((abs(x) - knee) / headroom))
+        let invHeadroom: Float = 1.0 / headroom
+
+        var offset = 0
+        while offset < count {
+            let n = min(chunkCap, count - offset)
+            let chunkPtr = samples.advanced(by: offset)
+
+            // Pass 1 (fused sanitize + preamp in L1 cache):
+            if applyPreamp {
+                for i in 0..<n {
+                    let s = chunkPtr[i]
+                    if !s.isFinite {
+                        chunkPtr[i] = (s.isNaN ? 0.0 : (s.sign == .minus ? -1.0 : 1.0)) * preampLinear
+                    } else {
+                        chunkPtr[i] = s * preampLinear
+                    }
+                }
+            } else {
+                sanitizeInPlace(samples: chunkPtr, count: n)
             }
+
+            // Pass 2 (vDSP cascaded 5-band biquad into pre-allocated fixed scratch — zero allocation):
+            #if canImport(Accelerate)
+            if let setup = vdspSetup {
+                scratch.withUnsafeMutableBufferPointer { outBuf in
+                    guard let outBase = outBuf.baseAddress else { return }
+                    channelDelays[channel].withUnsafeMutableBufferPointer { delayBuf in
+                        guard let delayBase = delayBuf.baseAddress else { return }
+                        vDSP_biquad(
+                            setup,
+                            delayBase,
+                            chunkPtr,
+                            1,
+                            outBase,
+                            1,
+                            vDSP_Length(n)
+                        )
+                    }
+                    chunkPtr.update(from: outBase, count: n)
+                }
+            } else {
+                processScalarBiquadsLocked(samples: chunkPtr, count: n, channel: channel)
+            }
+            #else
+            processScalarBiquadsLocked(samples: chunkPtr, count: n, channel: channel)
+            #endif
+
+            // Guard against numerical divergence in IIR delay lines.
+            var delayPoisoned = false
+            for d in channelDelays[channel] where !d.isFinite {
+                delayPoisoned = true
+                break
+            }
+            if delayPoisoned {
+                for j in channelDelays[channel].indices {
+                    channelDelays[channel][j] = 0.0
+                }
+            }
+
+            // Pass 3 (optional C1 soft-clipping ceiling above 0.92 with vDSP fast-path peak check):
+            if applySoftLimiter {
+                var needsLimiter = true
+                #if canImport(Accelerate)
+                var peak: Float = 0.0
+                vDSP_maxmgv(chunkPtr, 1, &peak, vDSP_Length(n))
+                if peak.isFinite && peak <= knee {
+                    needsLimiter = false
+                }
+                #endif
+                if needsLimiter {
+                    for i in 0..<n {
+                        let x = chunkPtr[i]
+                        if !x.isFinite {
+                            chunkPtr[i] = x.isNaN ? 0.0 : (x.sign == .minus ? -1.0 : 1.0)
+                        } else {
+                            let mag = abs(x)
+                            if mag > knee {
+                                let shaped = knee + headroom * tanhf((mag - knee) * invHeadroom)
+                                chunkPtr[i] = x < 0 ? -shaped : shaped
+                            }
+                        }
+                    }
+                }
+            }
+
+            offset += n
         }
     }
 
@@ -423,6 +528,7 @@ public final class AudioEqualizerEngine: @unchecked Sendable {
         let a0 = 1.0 + alpha / a
         let a1 = -2.0 * cosW0
         let a2 = 1.0 - alpha / a
+        guard abs(a0) > 1e-12 else { return BiquadSection(b0: 1.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0) }
 
         return BiquadSection(b0: b0 / a0, b1: b1 / a0, b2: b2 / a0, a1: a1 / a0, a2: a2 / a0)
     }
@@ -441,6 +547,7 @@ public final class AudioEqualizerEngine: @unchecked Sendable {
         let a0 = (a + 1.0) + (a - 1.0) * cosW0 + twoSqrtAAlpha
         let a1 = -2.0 * ((a - 1.0) + (a + 1.0) * cosW0)
         let a2 = (a + 1.0) + (a - 1.0) * cosW0 - twoSqrtAAlpha
+        guard abs(a0) > 1e-12 else { return BiquadSection(b0: 1.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0) }
 
         return BiquadSection(b0: b0 / a0, b1: b1 / a0, b2: b2 / a0, a1: a1 / a0, a2: a2 / a0)
     }
@@ -459,6 +566,7 @@ public final class AudioEqualizerEngine: @unchecked Sendable {
         let a0 = (a + 1.0) - (a - 1.0) * cosW0 + twoSqrtAAlpha
         let a1 = 2.0 * ((a - 1.0) - (a + 1.0) * cosW0)
         let a2 = (a + 1.0) - (a - 1.0) * cosW0 - twoSqrtAAlpha
+        guard abs(a0) > 1e-12 else { return BiquadSection(b0: 1.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0) }
 
         return BiquadSection(b0: b0 / a0, b1: b1 / a0, b2: b2 / a0, a1: a1 / a0, a2: a2 / a0)
     }

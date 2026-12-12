@@ -3,12 +3,12 @@ import SwiftUI
 import UIKit
 #endif
 
-/// Records tab matching ddPlayer parity (P11 + P12):
+/// Records tab matching ddPlayer parity (P11 + P12 + P070):
 /// - Top segmented tabs: 继续观看 / 收藏 / 视频笔记
-/// - Top-right menu: 搜索 / 批量管理 / 导出笔记 / 清空最近记录（带确认）
-/// - Category filter pills with cached O(1) counts: 全部 / 视频 / 图片 / 音频
-/// - Pre-grouped Today / Yesterday / Earlier sections + debounced search + LazyVStack
-/// - Video Notes with timestamp jump, tags, search, and Markdown export
+/// - Top-right menu: 搜索 / 批量管理 / 导出 Markdown / 导出 Anki 卡片 / 观影统计 / 清空最近记录
+/// - Category filter pills with O(1) cached counts + pre-lowercased fast search
+/// - Modular subviews preventing Xcode 26.3 type-check bloat (Codex #10)
+/// - Cancellable toast timer (B083) & Quark/Baidu header forwarding on direct resume
 public struct RecordsCenterView: View {
     public enum Segment: String, CaseIterable, Identifiable {
         case continueWatching = "继续观看"
@@ -31,7 +31,7 @@ public struct RecordsCenterView: View {
     @State private var selectedIDs: Set<String> = []
     @State private var favoritesVideosFirst = true
 
-    // Cached derived lists (never recomputed inside body)
+    // Cached derived lists (recomputed per-segment, never inside body)
     @State private var displayedHistorySections: [HistoryDaySection] = []
     @State private var displayedFavorites: [FolderFavoriteEntry] = []
     @State private var displayedNotes: [VideoNoteEntry] = []
@@ -44,10 +44,17 @@ public struct RecordsCenterView: View {
     @State private var noteContentDraft = ""
     @State private var noteTagsDraft = ""
     @State private var showingClearHistoryConfirm = false
-    @State private var exportedMarkdownPreview: String?
+    @State private var exportedTextPreview: ExportPreviewPayload?
     @State private var statusToast: String?
+    @State private var toastDismissTask: Task<Void, Never>?
     @State private var activePlaybackItem: DirectPlaybackItem?
     @State private var playbackAlertMessage: String?
+
+    private struct ExportPreviewPayload: Identifiable {
+        let id = UUID()
+        let title: String
+        let content: String
+    }
 
     public init(
         store: PersonalMediaRecordsStore = .shared,
@@ -62,71 +69,53 @@ public struct RecordsCenterView: View {
     public var body: some View {
         VStack(spacing: 0) {
             topSegmentBar
-
             if isSearching {
                 searchBar
             }
-
             if let statusToast {
-                HStack(spacing: 6) {
-                    Image(systemName: "checkmark.circle.fill")
-                        .foregroundStyle(.green)
-                    Text(statusToast)
-                        .font(.caption)
-                    Spacer()
-                }
-                .padding(.horizontal, 16)
-                .padding(.bottom, 6)
+                toastBanner(statusToast)
             }
-
-            switch selectedSegment {
-            case .continueWatching:
-                continueWatchingBody
-            case .favorites:
-                favoritesBody
-            case .videoNotes:
-                videoNotesBody
-            }
+            activeSegmentBody
         }
         .navigationTitle("记录")
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
-        .toolbar {
-            toolbarContent
-        }
+        .toolbar { toolbarContent }
         .task(id: searchText) {
             if searchText.isEmpty {
                 debouncedSearchText = ""
-                recomputeDisplayedData()
+                recomputeCurrentSegment()
                 return
             }
             try? await Task.sleep(nanoseconds: 180_000_000)
             guard !Task.isCancelled else { return }
             debouncedSearchText = searchText
-            recomputeDisplayedData()
+            recomputeCurrentSegment()
         }
         .onAppear {
             store.refreshDateGrouping()
-            recomputeDisplayedData()
+            recomputeAllSegments()
         }
-        .onChange(of: selectedCategory) { _, _ in recomputeDisplayedData() }
-        .onChange(of: favoritesVideosFirst) { _, _ in recomputeDisplayedData() }
-        .onChange(of: selectedNoteTag) { _, _ in recomputeDisplayedData() }
-        .onChange(of: store.cachedDaySections) { _, _ in recomputeDisplayedData() }
-        .onChange(of: store.favorites) { _, _ in recomputeDisplayedData() }
-        .onChange(of: store.notes) { _, _ in recomputeDisplayedData() }
+        .onDisappear {
+            toastDismissTask?.cancel()
+            toastDismissTask = nil
+        }
+        .onChange(of: selectedSegment) { _, _ in recomputeCurrentSegment() }
+        .onChange(of: selectedCategory) { _, _ in recomputeHistoryOnly() }
+        .onChange(of: favoritesVideosFirst) { _, _ in recomputeFavoritesOnly() }
+        .onChange(of: selectedNoteTag) { _, _ in recomputeNotesOnly() }
+        .onChange(of: store.cachedDaySections) { _, _ in recomputeHistoryOnly() }
+        .onChange(of: store.favorites) { _, _ in recomputeFavoritesOnly() }
+        .onChange(of: store.notes) { _, _ in recomputeNotesOnly() }
         .sheet(isPresented: $showingNewNoteSheet) {
             noteEditorSheet(isEditing: false)
         }
         .sheet(item: $editingNote) { _ in
             noteEditorSheet(isEditing: true)
         }
-        .sheet(isPresented: Binding(
-            get: { exportedMarkdownPreview != nil },
-            set: { if !$0 { exportedMarkdownPreview = nil } }
-        )) {
-            markdownExportSheet
+        .sheet(item: $exportedTextPreview) { payload in
+            exportPreviewSheet(payload)
         }
         #if os(iOS) || os(tvOS)
         .fullScreenCover(item: $activePlaybackItem) { item in
@@ -153,6 +142,30 @@ public struct RecordsCenterView: View {
         } message: {
             Text(playbackAlertMessage ?? "")
         }
+    }
+
+    @ViewBuilder
+    private var activeSegmentBody: some View {
+        switch selectedSegment {
+        case .continueWatching:
+            continueWatchingBody
+        case .favorites:
+            favoritesBody
+        case .videoNotes:
+            videoNotesBody
+        }
+    }
+
+    private func toastBanner(_ text: String) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "checkmark.circle.fill")
+                .foregroundStyle(.green)
+            Text(text)
+                .font(.caption)
+            Spacer()
+        }
+        .padding(.horizontal, 16)
+        .padding(.bottom, 6)
     }
 
     // MARK: - Subviews
@@ -236,9 +249,20 @@ public struct RecordsCenterView: View {
                     }
                     if selectedSegment == .videoNotes {
                         Button {
-                            exportedMarkdownPreview = store.exportNotesMarkdown()
+                            exportedTextPreview = ExportPreviewPayload(
+                                title: "学习笔记 Markdown",
+                                content: VideoNoteFlashcardExporter.exportMarkdownStudySheet(notes: store.notes)
+                            )
                         } label: {
-                            Label("导出 Markdown", systemImage: "doc.plaintext")
+                            Label("导出 Markdown 学习表", systemImage: "doc.plaintext")
+                        }
+                        Button {
+                            exportedTextPreview = ExportPreviewPayload(
+                                title: "Anki 卡片 TSV",
+                                content: VideoNoteFlashcardExporter.exportAnkiTSV(notes: store.notes)
+                            )
+                        } label: {
+                            Label("导出 Anki 卡片 (TSV)", systemImage: "rectangle.on.rectangle")
                         }
                     }
                     Divider()
@@ -288,34 +312,7 @@ public struct RecordsCenterView: View {
     private var continueWatchingBody: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 14) {
-                // O(1) cached category count pills
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 10) {
-                        ForEach(MediaRecordCategory.allCases) { category in
-                            let count = store.cachedCategoryCounts[category] ?? 0
-                            Button {
-                                selectedCategory = category
-                            } label: {
-                                Text("\(category.rawValue) \(count)")
-                                    .font(.subheadline.weight(.medium))
-                                    .padding(.horizontal, 14)
-                                    .padding(.vertical, 7)
-                                    .background(
-                                        selectedCategory == category ? Color.primary : Color.secondary.opacity(0.12),
-                                        in: Capsule()
-                                    )
-                                    #if os(iOS)
-                                    .foregroundStyle(selectedCategory == category ? Color(.systemBackground) : .primary)
-                                    #else
-                                    .foregroundStyle(selectedCategory == category ? Color.black : .primary)
-                                    #endif
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                    .padding(.horizontal, 16)
-                }
-
+                categoryFilterPills
                 if displayedHistorySections.isEmpty {
                     ContentUnavailableView(
                         debouncedSearchText.isEmpty ? "暂无观看记录" : "无匹配记录",
@@ -326,8 +323,24 @@ public struct RecordsCenterView: View {
                     ForEach(displayedHistorySections) { group in
                         Section {
                             ForEach(group.items) { entry in
-                                historyRow(entry)
-                                    .padding(.horizontal, 16)
+                                RecordsHistoryRowCard(
+                                    entry: entry,
+                                    isBatchEditing: isBatchEditing,
+                                    isSelected: selectedIDs.contains(entry.id),
+                                    onTap: {
+                                        if isBatchEditing {
+                                            toggleSelection(entry.id)
+                                        } else if let onSelectHistoryItem {
+                                            onSelectHistoryItem(entry)
+                                        } else {
+                                            playHistoryDirectly(entry)
+                                        }
+                                    },
+                                    onDelete: {
+                                        store.removeHistory(ids: [entry.id])
+                                    }
+                                )
+                                .padding(.horizontal, 16)
                             }
                         } header: {
                             HStack(spacing: 6) {
@@ -346,75 +359,32 @@ public struct RecordsCenterView: View {
         }
     }
 
-    private func historyRow(_ entry: WatchHistoryEntry) -> some View {
-        Button {
-            if isBatchEditing {
-                toggleSelection(entry.id)
-            } else if let onSelectHistoryItem {
-                onSelectHistoryItem(entry)
-            } else {
-                playHistoryDirectly(entry)
-            }
-        } label: {
-            HStack(spacing: 12) {
-                if isBatchEditing {
-                    Image(systemName: selectedIDs.contains(entry.id) ? "checkmark.circle.fill" : "circle")
-                        .foregroundStyle(selectedIDs.contains(entry.id) ? Color.accentColor : .secondary)
-                }
-
-                ZStack {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(Color.secondary.opacity(0.2))
-                    if let thumb = entry.thumbnailURLString, let url = URL(string: thumb) {
-                        AsyncImage(url: url) { image in
-                            image.resizable().scaledToFill()
-                        } placeholder: {
-                            Image(systemName: categoryIcon(entry.category))
-                                .foregroundStyle(.secondary)
-                        }
-                    } else {
-                        Image(systemName: categoryIcon(entry.category))
-                            .foregroundStyle(.secondary)
+    private var categoryFilterPills: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 10) {
+                ForEach(MediaRecordCategory.allCases) { category in
+                    let count = store.cachedCategoryCounts[category] ?? 0
+                    Button {
+                        selectedCategory = category
+                    } label: {
+                        Text("\(category.rawValue) \(count)")
+                            .font(.subheadline.weight(.medium))
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 7)
+                            .background(
+                                selectedCategory == category ? Color.primary : Color.secondary.opacity(0.12),
+                                in: Capsule()
+                            )
+                            #if os(iOS)
+                            .foregroundStyle(selectedCategory == category ? Color(.systemBackground) : .primary)
+                            #else
+                            .foregroundStyle(selectedCategory == category ? Color.black : .primary)
+                            #endif
                     }
+                    .buttonStyle(.plain)
                 }
-                .frame(width: 92, height: 54)
-                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(entry.fileName)
-                        .font(.subheadline.weight(.semibold))
-                        .lineLimit(1)
-                        .foregroundStyle(.primary)
-
-                    ProgressView(value: entry.progressRatio)
-                        .tint(.primary)
-
-                    HStack(spacing: 4) {
-                        Text(entry.remainingLabel)
-                        Text("·")
-                        Text(entry.sourceName)
-                        if entry.byteSize > 0 {
-                            Text("·")
-                            Text(ByteCountFormatter.string(fromByteCount: entry.byteSize, countStyle: .file))
-                        }
-                    }
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                }
-
-                Spacer(minLength: 0)
             }
-            .padding(10)
-            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        }
-        .buttonStyle(.plain)
-        .contextMenu {
-            Button(role: .destructive) {
-                store.removeHistory(ids: [entry.id])
-            } label: {
-                Label("删除记录", systemImage: "trash")
-            }
+            .padding(.horizontal, 16)
         }
     }
 
@@ -479,13 +449,23 @@ public struct RecordsCenterView: View {
                     }
                     Spacer()
                     if !store.notes.isEmpty {
-                        Button {
-                            exportedMarkdownPreview = store.exportNotesMarkdown()
+                        Menu {
+                            Button("导出 Markdown 学习表") {
+                                exportedTextPreview = ExportPreviewPayload(
+                                    title: "学习笔记 Markdown",
+                                    content: VideoNoteFlashcardExporter.exportMarkdownStudySheet(notes: store.notes)
+                                )
+                            }
+                            Button("导出 Anki 卡片 (TSV)") {
+                                exportedTextPreview = ExportPreviewPayload(
+                                    title: "Anki 卡片 TSV",
+                                    content: VideoNoteFlashcardExporter.exportAnkiTSV(notes: store.notes)
+                                )
+                            }
                         } label: {
                             Label("导出", systemImage: "square.and.arrow.up")
                                 .font(.subheadline)
                         }
-                        .buttonStyle(.borderless)
                     }
                 }
             }
@@ -516,71 +496,35 @@ public struct RecordsCenterView: View {
                 )
             } else {
                 ForEach(displayedNotes) { note in
-                    Button {
-                        if isBatchEditing {
-                            toggleSelection(note.id)
-                        } else if let onSelectNoteJump {
-                            onSelectNoteJump(note)
-                        } else {
-                            playNoteDirectly(note)
-                        }
-                    } label: {
-                        HStack(alignment: .top, spacing: 10) {
+                    RecordsVideoNoteRow(
+                        note: note,
+                        isBatchEditing: isBatchEditing,
+                        isSelected: selectedIDs.contains(note.id),
+                        onTap: {
                             if isBatchEditing {
-                                Image(systemName: selectedIDs.contains(note.id) ? "checkmark.circle.fill" : "circle")
-                                    .foregroundStyle(selectedIDs.contains(note.id) ? Color.accentColor : .secondary)
-                                    .padding(.top, 2)
+                                toggleSelection(note.id)
+                            } else if let onSelectNoteJump {
+                                onSelectNoteJump(note)
+                            } else {
+                                playNoteDirectly(note)
                             }
-                            VStack(alignment: .leading, spacing: 6) {
-                                HStack {
-                                    Text(note.mediaTitle)
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(.primary)
-                                    Spacer()
-                                    Text(note.formattedTimestamp)
-                                        .font(.caption.monospacedDigit())
-                                        .padding(.horizontal, 8)
-                                        .padding(.vertical, 2)
-                                        .background(Color.accentColor.opacity(0.15), in: Capsule())
-                                }
-                                Text(note.content)
-                                    .font(.footnote)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(3)
-                                if !note.tags.isEmpty {
-                                    HStack(spacing: 6) {
-                                        ForEach(note.tags, id: \.self) { tag in
-                                            Text("#\(tag)")
-                                                .font(.caption2)
-                                                .foregroundStyle(Color.accentColor)
-                                        }
-                                    }
-                                }
-                            }
-                            .padding(.vertical, 4)
-                        }
-                    }
-                    .buttonStyle(.plain)
-                    .contextMenu {
-                        Button {
+                        },
+                        onEdit: {
                             noteTitleDraft = note.mediaTitle
                             noteContentDraft = note.content
                             noteTagsDraft = note.tags.joined(separator: ", ")
                             editingNote = note
-                        } label: {
-                            Label("编辑笔记", systemImage: "pencil")
-                        }
-                        Button {
-                            exportedMarkdownPreview = store.exportNotesMarkdown(forMediaID: note.mediaID)
-                        } label: {
-                            Label("导出本片笔记", systemImage: "doc.plaintext")
-                        }
-                        Button(role: .destructive) {
+                        },
+                        onExportMediaNotes: {
+                            exportedTextPreview = ExportPreviewPayload(
+                                title: "\(note.mediaTitle) 笔记",
+                                content: store.exportNotesMarkdown(forMediaID: note.mediaID)
+                            )
+                        },
+                        onDelete: {
                             store.removeNotes(ids: [note.id])
-                        } label: {
-                            Label("删除笔记", systemImage: "trash")
                         }
-                    }
+                    )
                 }
                 .onDelete { offsets in
                     let ids = Set(offsets.compactMap { idx in
@@ -657,10 +601,10 @@ public struct RecordsCenterView: View {
         }
     }
 
-    private var markdownExportSheet: some View {
+    private func exportPreviewSheet(_ payload: ExportPreviewPayload) -> some View {
         NavigationStack {
             ScrollView {
-                Text(exportedMarkdownPreview ?? "")
+                Text(payload.content)
                     .font(.footnote.monospaced())
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding()
@@ -668,26 +612,24 @@ public struct RecordsCenterView: View {
                     .textSelection(.enabled)
                     #endif
             }
-            .navigationTitle("导出 Markdown")
+            .navigationTitle(payload.title)
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭") { exportedMarkdownPreview = nil }
+                    Button("关闭") { exportedTextPreview = nil }
                 }
                 #if os(iOS)
-                if let markdown = exportedMarkdownPreview {
-                    ToolbarItem(placement: .primaryAction) {
-                        HStack(spacing: 12) {
-                            Button("复制") {
-                                UIPasteboard.general.string = markdown
-                                showToast("已复制 Markdown")
-                                exportedMarkdownPreview = nil
-                            }
-                            ShareLink(item: markdown) {
-                                Image(systemName: "square.and.arrow.up")
-                            }
+                ToolbarItem(placement: .primaryAction) {
+                    HStack(spacing: 12) {
+                        Button("复制") {
+                            UIPasteboard.general.string = payload.content
+                            showToast("已复制到剪贴板")
+                            exportedTextPreview = nil
+                        }
+                        ShareLink(item: payload.content) {
+                            Image(systemName: "square.and.arrow.up")
                         }
                     }
                 }
@@ -696,37 +638,41 @@ public struct RecordsCenterView: View {
         }
     }
 
-    // MARK: - Helpers
+    // MARK: - Segmented Incremental Recompute (B083)
 
-    private func recomputeDisplayedData() {
+    private func recomputeAllSegments() {
+        recomputeHistoryOnly()
+        recomputeFavoritesOnly()
+        recomputeNotesOnly()
+    }
+
+    private func recomputeCurrentSegment() {
+        switch selectedSegment {
+        case .continueWatching: recomputeHistoryOnly()
+        case .favorites: recomputeFavoritesOnly()
+        case .videoNotes: recomputeNotesOnly()
+        }
+    }
+
+    private func recomputeHistoryOnly() {
         displayedHistorySections = store.groupedHistory(
             category: selectedCategory,
             searchQuery: debouncedSearchText
         )
+    }
 
-        let query = debouncedSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let favs = store.favorites.filter { fav in
-            guard !query.isEmpty else { return true }
-            return fav.title.localizedCaseInsensitiveContains(query)
-                || fav.path.localizedCaseInsensitiveContains(query)
-                || fav.sourceName.localizedCaseInsensitiveContains(query)
-        }
-        displayedFavorites = favs.sorted { lhs, rhs in
-            if favoritesVideosFirst && lhs.isVideo != rhs.isVideo {
-                return lhs.isVideo && !rhs.isVideo
-            }
-            return lhs.addedAt > rhs.addedAt
-        }
+    private func recomputeFavoritesOnly() {
+        displayedFavorites = store.filteredFavorites(
+            searchQuery: debouncedSearchText,
+            videosFirst: favoritesVideosFirst
+        )
+    }
 
-        displayedNotes = store.notes.filter { note in
-            if let tag = selectedNoteTag, !note.tags.contains(tag) {
-                return false
-            }
-            guard !query.isEmpty else { return true }
-            return note.mediaTitle.localizedCaseInsensitiveContains(query)
-                || note.content.localizedCaseInsensitiveContains(query)
-                || note.tags.contains { $0.localizedCaseInsensitiveContains(query) }
-        }
+    private func recomputeNotesOnly() {
+        displayedNotes = store.filteredNotes(
+            searchQuery: debouncedSearchText,
+            tag: selectedNoteTag
+        )
     }
 
     private var currentVisibleIDs: Set<String> {
@@ -780,18 +726,12 @@ public struct RecordsCenterView: View {
         return VideoNoteEntry.normalizeTags(input.components(separatedBy: separators))
     }
 
-    private func categoryIcon(_ category: MediaRecordCategory) -> String {
-        switch category {
-        case .audio: return "music.note"
-        case .image: return "photo"
-        case .video, .all: return "play.fill"
-        }
-    }
-
     private func showToast(_ text: String) {
         statusToast = text
-        Task {
+        toastDismissTask?.cancel()
+        toastDismissTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 2_000_000_000)
+            guard !Task.isCancelled else { return }
             if statusToast == text {
                 statusToast = nil
             }
@@ -822,12 +762,7 @@ public struct RecordsCenterView: View {
         overrideStartPosition: TimeInterval?
     ) -> DirectPlaybackItem? {
         let startPosition = overrideStartPosition ?? entry.positionSeconds
-        var headers = entry.httpHeaders ?? [:]
-        if entry.sourceKind == "baiduPan" || entry.sourceKind == "baidu_pan" || entry.sourceKind == "baidu-pan" {
-            if headers["User-Agent"] == nil {
-                headers["User-Agent"] = "pan.baidu.com"
-            }
-        }
+        let headers = entry.httpHeaders ?? [:]
 
         if let raw = entry.mediaURLString, let url = URL(string: raw) {
             return DirectPlaybackItem(
@@ -863,14 +798,156 @@ public struct RecordsCenterView: View {
     }
 }
 
-/// High-resolution photo gallery viewer with `CGImageSource` downsampling,
-/// adjacent-2 prefetching cache, memory-warning eviction, and pinch-to-zoom.
+private struct RecordsHistoryRowCard: View {
+    let entry: WatchHistoryEntry
+    let isBatchEditing: Bool
+    let isSelected: Bool
+    let onTap: () -> Void
+    let onDelete: () -> Void
+
+    var body: some View {
+        Button(action: onTap) {
+            HStack(spacing: 12) {
+                if isBatchEditing {
+                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                        .foregroundStyle(isSelected ? Color.accentColor : .secondary)
+                }
+
+                ZStack {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(Color.secondary.opacity(0.2))
+                    if let thumb = entry.thumbnailURLString, let url = URL(string: thumb) {
+                        AsyncImage(url: url) { image in
+                            image.resizable().scaledToFill()
+                        } placeholder: {
+                            Image(systemName: categoryIcon)
+                                .foregroundStyle(.secondary)
+                        }
+                    } else {
+                        Image(systemName: categoryIcon)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .frame(width: 92, height: 54)
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(entry.fileName)
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                        .foregroundStyle(.primary)
+
+                    ProgressView(value: entry.progressRatio)
+                        .tint(.primary)
+
+                    HStack(spacing: 4) {
+                        Text(entry.remainingLabel)
+                        Text("·")
+                        Text(entry.sourceName)
+                        if entry.byteSize > 0 {
+                            Text("·")
+                            Text(ByteCountFormatter.string(fromByteCount: entry.byteSize, countStyle: .file))
+                        }
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                }
+
+                Spacer(minLength: 0)
+            }
+            .padding(10)
+            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .contextMenu {
+            Button(role: .destructive, action: onDelete) {
+                Label("删除记录", systemImage: "trash")
+            }
+        }
+    }
+
+    private var categoryIcon: String {
+        switch entry.category {
+        case .audio: return "music.note"
+        case .image: return "photo"
+        case .video, .all: return "play.fill"
+        }
+    }
+}
+
+private struct RecordsVideoNoteRow: View {
+    let note: VideoNoteEntry
+    let isBatchEditing: Bool
+    let isSelected: Bool
+    let onTap: () -> Void
+    let onEdit: () -> Void
+    let onExportMediaNotes: () -> Void
+    let onDelete: () -> Void
+
+    var body: some View {
+        Button(action: onTap) {
+            HStack(alignment: .top, spacing: 10) {
+                if isBatchEditing {
+                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                        .foregroundStyle(isSelected ? Color.accentColor : .secondary)
+                        .padding(.top, 2)
+                }
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text(note.mediaTitle)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                        Spacer()
+                        Text(note.formattedTimestamp)
+                            .font(.caption.monospacedDigit())
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 2)
+                            .background(Color.accentColor.opacity(0.15), in: Capsule())
+                    }
+                    Text(note.content)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(3)
+                    if !note.tags.isEmpty {
+                        HStack(spacing: 6) {
+                            ForEach(note.tags, id: \.self) { tag in
+                                Text("#\(tag)")
+                                    .font(.caption2)
+                                    .foregroundStyle(Color.accentColor)
+                            }
+                        }
+                    }
+                }
+                .padding(.vertical, 4)
+            }
+        }
+        .buttonStyle(.plain)
+        .contextMenu {
+            Button(action: onEdit) {
+                Label("编辑笔记", systemImage: "pencil")
+            }
+            Button(action: onExportMediaNotes) {
+                Label("导出本片笔记", systemImage: "doc.plaintext")
+            }
+            Button(role: .destructive, action: onDelete) {
+                Label("删除笔记", systemImage: "trash")
+            }
+        }
+    }
+}
+
+/// High-resolution photo gallery viewer with off-actor `CGImageSource` downsampling,
+/// adjacent-2 prefetching cache, EXIF info badge, memory-warning eviction, and pinch-to-zoom.
 public struct PhotoGalleryViewer: View {
     public let photoURLs: [URL]
+    public let httpHeaders: [String: String]
     @State private var currentIndex: Int
+    @State private var currentMetadata: PhotoImageMetadata?
 
-    public init(photoURLs: [URL], initialIndex: Int = 0) {
+    public init(photoURLs: [URL], initialIndex: Int = 0, httpHeaders: [String: String] = [:]) {
         self.photoURLs = photoURLs
+        self.httpHeaders = httpHeaders
         _currentIndex = State(initialValue: max(0, min(initialIndex, max(0, photoURLs.count - 1))))
     }
 
@@ -878,7 +955,7 @@ public struct PhotoGalleryViewer: View {
         ZStack(alignment: .bottom) {
             TabView(selection: $currentIndex) {
                 ForEach(photoURLs.indices, id: \.self) { index in
-                    DownsampledPhotoPage(url: photoURLs[index])
+                    DownsampledPhotoPage(url: photoURLs[index], httpHeaders: httpHeaders)
                         .id(photoURLs[index].absoluteString)
                         .tag(index)
                 }
@@ -888,21 +965,30 @@ public struct PhotoGalleryViewer: View {
             #endif
             .background(Color.black.ignoresSafeArea())
 
-            if photoURLs.count > 1 {
-                Text("\(currentIndex + 1) / \(photoURLs.count)")
-                    .font(.caption.monospacedDigit().weight(.medium))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 5)
-                    .background(.black.opacity(0.55), in: Capsule())
-                    .padding(.bottom, 18)
+            HStack(spacing: 10) {
+                if photoURLs.count > 1 {
+                    Text("\(currentIndex + 1) / \(photoURLs.count)")
+                        .font(.caption.monospacedDigit().weight(.medium))
+                }
+                if let meta = currentMetadata, meta.pixelWidth > 0 {
+                    Text(meta.resolutionLabel)
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.white.opacity(0.8))
+                }
             }
+            .foregroundStyle(.white)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 5)
+            .background(.black.opacity(0.55), in: Capsule())
+            .padding(.bottom, 18)
         }
         .onAppear {
             triggerPrefetch(around: currentIndex)
+            refreshMetadata(at: currentIndex)
         }
         .onChange(of: currentIndex) { _, newIndex in
             triggerPrefetch(around: newIndex)
+            refreshMetadata(at: newIndex)
         }
         .onDisappear {
             Task {
@@ -914,14 +1000,31 @@ public struct PhotoGalleryViewer: View {
     private func triggerPrefetch(around index: Int) {
         guard PersonalMediaPreferencesStore.shared.general.prefetchAdjacentPhotos else { return }
         let urls = photoURLs
+        let headers = httpHeaders
         Task(priority: .utility) {
-            await PhotoGalleryImageCache.shared.prefetchAdjacent(urls: urls, around: index, maxPixelSize: 1600)
+            await PhotoGalleryImageCache.shared.prefetchAdjacent(
+                urls: urls,
+                around: index,
+                maxPixelSize: 1600,
+                httpHeaders: headers
+            )
+        }
+    }
+
+    private func refreshMetadata(at index: Int) {
+        guard photoURLs.indices.contains(index) else { return }
+        let targetURL = photoURLs[index]
+        Task {
+            let meta = await PhotoGalleryImageCache.shared.cachedMetadata(for: targetURL)
+            guard !Task.isCancelled else { return }
+            currentMetadata = meta
         }
     }
 }
 
 private struct DownsampledPhotoPage: View {
     let url: URL
+    let httpHeaders: [String: String]
 
     @State private var cgImage: CGImage?
     @State private var failed = false
@@ -1015,7 +1118,11 @@ private struct DownsampledPhotoPage: View {
             gestureScale = 1.0
             settledOffset = .zero
             dragOffset = .zero
-            let decoded = await PhotoGalleryImageCache.shared.loadDownsampledImage(from: url, maxPixelSize: 1600)
+            let decoded = await PhotoGalleryImageCache.shared.loadDownsampledImage(
+                from: url,
+                maxPixelSize: 1600,
+                httpHeaders: httpHeaders
+            )
             guard !Task.isCancelled else { return }
             if let decoded {
                 cgImage = decoded

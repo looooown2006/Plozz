@@ -56,6 +56,7 @@ public final class MediaShareTransportDiagnosticsRegistry: @unchecked Sendable {
     }
 
     private let lock = NSLock()
+    private let maxTrackedIdentifiers = 64
     private var orderedIdentifiers: [String] = []
     private var records: [String: MutableRecord] = [:]
 
@@ -64,24 +65,28 @@ public final class MediaShareTransportDiagnosticsRegistry: @unchecked Sendable {
     public func register(transportIdentifiers: [String]) {
         lock.lock()
         defer { lock.unlock() }
-        for id in transportIdentifiers {
-            if records[id] == nil {
-                orderedIdentifiers.append(id)
-                records[id] = MutableRecord()
+        for rawID in transportIdentifiers {
+            let id = rawID.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !id.isEmpty, records[id] == nil, orderedIdentifiers.count < maxTrackedIdentifiers else {
+                continue
             }
+            orderedIdentifiers.append(id)
+            records[id] = MutableRecord()
         }
     }
 
     public func recordConnectSuccess(transportIdentifier: String, latencyMs: Double) {
+        let sanitizedLatency = latencyMs.isFinite ? max(0, latencyMs) : 0
         lock.lock()
         defer { lock.unlock() }
         if records[transportIdentifier] == nil {
+            guard orderedIdentifiers.count < maxTrackedIdentifiers else { return }
             orderedIdentifiers.append(transportIdentifier)
             records[transportIdentifier] = MutableRecord()
         }
         var record = records[transportIdentifier] ?? MutableRecord()
         record.successCount += 1
-        record.lastLatencyMs = max(0, latencyMs)
+        record.lastLatencyMs = sanitizedLatency
         record.lastErrorDescription = nil
         record.lastCheckedAt = Date()
         records[transportIdentifier] = record
@@ -92,16 +97,19 @@ public final class MediaShareTransportDiagnosticsRegistry: @unchecked Sendable {
         latencyMs: Double,
         errorDescription: String
     ) {
+        let sanitizedLatency = latencyMs.isFinite ? max(0, latencyMs) : 0
+        let boundedError = String(errorDescription.prefix(240))
         lock.lock()
         defer { lock.unlock() }
         if records[transportIdentifier] == nil {
+            guard orderedIdentifiers.count < maxTrackedIdentifiers else { return }
             orderedIdentifiers.append(transportIdentifier)
             records[transportIdentifier] = MutableRecord()
         }
         var record = records[transportIdentifier] ?? MutableRecord()
         record.failureCount += 1
-        record.lastLatencyMs = max(0, latencyMs)
-        record.lastErrorDescription = errorDescription
+        record.lastLatencyMs = sanitizedLatency
+        record.lastErrorDescription = boundedError
         record.lastCheckedAt = Date()
         records[transportIdentifier] = record
     }
@@ -217,6 +225,8 @@ struct MediaShareTransportComposition: Sendable {
                     + Double(elapsed.components.attoseconds) / 1e15
                 diagnostics.recordConnectSuccess(transportIdentifier: transportID, latencyMs: ms)
                 return session
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
                 let elapsed = ContinuousClock.now - start
                 let ms = Double(elapsed.components.seconds) * 1000.0
@@ -286,12 +296,21 @@ struct MediaShareTransportComposition: Sendable {
 
     // MARK: - Adapters
 
+    /// Explicit Quark Pan transport identifier (`cloud-quark-pan`) registered alongside all other cloud providers.
+    static let quarkPanTransportIdentifier: String = CloudDriveProvider.quarkPan.transportIdentifier
+
     /// The set of media-share transport adapters, keyed by the scheme
     /// (`transportIdentifier`) their endpoints use.
     static func makeMediaShareAdapters(
         accountStore: any AccountPersisting
     ) -> [any MediaTransportAdapter] {
-        [
+        var cloudAdapters: [any MediaTransportAdapter] = CloudDriveProvider.allCases.map { provider in
+            CloudDriveMediaTransportAdapter(provider: provider)
+        }
+        if !cloudAdapters.contains(where: { $0.transportIdentifier == quarkPanTransportIdentifier }) {
+            cloudAdapters.append(CloudDriveMediaTransportAdapter(provider: .quarkPan))
+        }
+        return [
             makeSMBAdapter(accountStore: accountStore),
             makeWebDAVAdapter(scheme: .http, accountStore: accountStore),
             makeWebDAVAdapter(scheme: .https, accountStore: accountStore),
@@ -299,9 +318,7 @@ struct MediaShareTransportComposition: Sendable {
             makeNFSAdapter(accountStore: accountStore),
             makeFTPAdapter(scheme: .ftp, accountStore: accountStore),
             makeFTPAdapter(scheme: .ftps, accountStore: accountStore),
-        ] + CloudDriveProvider.allCases.map { provider in
-            CloudDriveMediaTransportAdapter(provider: provider)
-        }
+        ] + cloudAdapters
     }
 
     /// NFS has no password, but its envelope carries the advertised export

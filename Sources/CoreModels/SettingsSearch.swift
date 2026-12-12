@@ -261,9 +261,17 @@ public struct SettingsSearchEntry: Identifiable, Hashable, Sendable {
             if page == .theme { return [.localized("Appearance")] }
             if page == .musicPlayer { return [.localized("Appearance"), .localized("Music player")] }
         }
-        return destinationPage(on: platform).path + (subtitlePage == .appearance ? [] : [.localized(subtitlePage.title)])
-            + (skipKind.map { [.localized($0.settingsTitle)] } ?? [])
-            + (qualityNetwork.map { [.localized($0.title)] } ?? [])
+        var result: [SettingsSearchLabel] = destinationPage(on: platform).path
+        if subtitlePage != .appearance {
+            result.append(.localized(subtitlePage.title))
+        }
+        if let skipKind {
+            result.append(.localized(skipKind.settingsTitle))
+        }
+        if let qualityNetwork {
+            result.append(.localized(qualityNetwork.title))
+        }
+        return result
     }
 
     public func destinationPage(on platform: Platform) -> SettingsSearchPage {
@@ -300,14 +308,18 @@ public struct SettingsSearchIndex {
                 Self.tokens(Self.normalize(resolve($0), locale: locale), locale: locale)
                     .filter { !Self.queryFillers.contains($0) }.joined(separator: " ")
             }
-            let path = (
-                entry.destinationPath(on: .phone) + entry.destinationPath(on: .television)
-                    + (entry.contentCategory.map { [.localized($0.displayName)] } ?? [])
-            ).map { $0.resolved(locale: locale) }.joined(separator: " ")
+            var pathLabels: [SettingsSearchLabel] = entry.destinationPath(on: .phone)
+            pathLabels.append(contentsOf: entry.destinationPath(on: .television))
+            if let contentCategory = entry.contentCategory {
+                pathLabels.append(.localized(contentCategory.displayName))
+            }
+            let path = pathLabels.map { $0.resolved(locale: locale) }.joined(separator: " ")
+            var allSearchParts: [String] = [title, aliases, path]
+            allSearchParts.append(contentsOf: preferredQueries)
             return Document(
                 entry: entry, title: title,
                 words: Self.tokens(
-                    ([title, aliases, path] + preferredQueries).joined(separator: " "), locale: locale
+                    allSearchParts.joined(separator: " "), locale: locale
                 ),
                 aliases: aliases,
                 preferredQueries: Set(preferredQueries)
@@ -389,19 +401,25 @@ public enum SettingsSearchCatalog {
         isEnabled: Bool, mode: NightShiftScheduleMode
     ) -> [String] {
         guard isEnabled else { return targets(on: .circadian) }
-        return (mode == .solar ? [] : ["circadian-region"])
-            + (mode == .manual ? [] : ["circadian-on", "circadian-off"])
-            + (mode == .alwaysOn ? ["circadian-fade"] : [])
+        var result: [String] = []
+        if mode != .solar { result.append("circadian-region") }
+        if mode != .manual { result.append(contentsOf: ["circadian-on", "circadian-off"]) }
+        if mode == .alwaysOn { result.append("circadian-fade") }
+        return result
     }
 
-    public static let entries: [SettingsSearchEntry] = baseEntries + baseEntries.filter {
-        $0.page == .subtitleStyle && $0.subtitlePage != .dual && $0.id != "file-ass-override"
-    }.map { entry in
-        SettingsSearchEntry(
-            "live-\(entry.id)", page: .liveSubtitleStyle, title: entry.title, keywords: entry.keywords,
-            platform: entry.platform, minimumOSVersion: entry.minimumOSVersion,
-            anchorID: entry.anchorID, subtitlePage: entry.subtitlePage
-        )
+    public static let entries: [SettingsSearchEntry] = makeAllEntries()
+
+    private static func makeAllEntries() -> [SettingsSearchEntry] {
+        var result: [SettingsSearchEntry] = baseEntries
+        for entry in baseEntries where entry.page == .subtitleStyle && entry.subtitlePage != .dual && entry.id != "file-ass-override" {
+            result.append(SettingsSearchEntry(
+                "live-\(entry.id)", page: .liveSubtitleStyle, title: entry.title, keywords: entry.keywords,
+                platform: entry.platform, minimumOSVersion: entry.minimumOSVersion,
+                anchorID: entry.anchorID, subtitlePage: entry.subtitlePage
+            ))
+        }
+        return result
     }
 
     public static var carouselHeroTargets: [String] {
@@ -416,302 +434,383 @@ public enum SettingsSearchCatalog {
         entries.filter { $0.page == page }.map(\.id)
     }
 
-    private static let baseEntries: [SettingsSearchEntry] = [
-        .init("disc-playback", page: .playback, title: "Disc playback",
+    private static let baseEntries: [SettingsSearchEntry] = makeBaseEntries()
+
+    private static func makeBaseEntries() -> [SettingsSearchEntry] {
+        var result: [SettingsSearchEntry] = []
+        result.reserveCapacity(256)
+        result.append(contentsOf: playbackBaseEntries)
+        result.append(contentsOf: subtitleAndThemeBaseEntries)
+        result.append(contentsOf: screenAndLiveTVBaseEntries)
+        result.append(contentsOf: homeEntries)
+        result.append(contentsOf: additionalEntries)
+        result.append(contentsOf: familyEntries)
+        return result
+    }
+
+    private static let playbackBaseEntries: [SettingsSearchEntry] = [
+        SettingsSearchEntry("disc-playback", page: .playback, title: "Disc playback",
               keywords: "blu-ray bdmv menu play video default"),
-        .init("ask-before-resuming", page: .playback, title: "Ask to resume or start over",
+        SettingsSearchEntry("ask-before-resuming", page: .playback, title: "Ask to resume or start over",
               keywords: "continue watching restart beginning prompt confirmation resume playback"),
-        .init("resume-rewind", page: .playback, title: "Rewind on resume",
+        SettingsSearchEntry("resume-rewind", page: .playback, title: "Rewind on resume",
               keywords: "resume rewind go back a few seconds recap where I left off"),
-        .init("skip-backward", page: .playback, title: "Jump back",
+        SettingsSearchEntry("skip-backward", page: .playback, title: "Jump back",
               keywords: "rewind jump back seconds interval backward skip steps"),
-        .init("skip-forward", page: .playback, title: "Jump forward",
+        SettingsSearchEntry("skip-forward", page: .playback, title: "Jump forward",
               keywords: "fast forward jump ahead seconds interval forward skip steps"),
-        .init("jump-without-showing-controls", page: .playback, title: "Jump without showing controls",
+        SettingsSearchEntry("jump-without-showing-controls", page: .playback, title: "Jump without showing controls",
               keywords: "left right remote skip interval hide overlay transport", platform: .television),
-        .init("auto-hide-controls", page: .playback, title: "Auto-hide controls",
+        SettingsSearchEntry("auto-hide-controls", page: .playback, title: "Auto-hide controls",
               keywords: "hide player controls fade keep visible while playing paused",
               preferredQueries: ["hide player controls"]),
-        .init("show-controls-on-tap", page: .playback, title: "Show and hide controls by tapping the remote",
+        SettingsSearchEntry("show-controls-on-tap", page: .playback, title: "Show and hide controls by tapping the remote",
               keywords: "show controls on tap touch surface touchpad transport overlay click", platform: .television),
-        .init("version-selection", page: .playback, title: "Version selection",
+        SettingsSearchEntry("version-selection", page: .playback, title: "Version selection",
               keywords: "choose select version edition video file quality ask automatically multiple versions"),
-        .init("remember-series-version", page: .playback, title: "Remember series version choices",
+        SettingsSearchEntry("remember-series-version", page: .playback, title: "Remember series version choices",
               keywords: "remember edition file choice episodes"),
-        .init("autoplay-next-episode", page: .playback, title: "Autoplay next episode",
+        SettingsSearchEntry("autoplay-next-episode", page: .playback, title: "Autoplay next episode",
               keywords: "automatically start play next episode binge stop after each episode continuous playback"),
-        .init("autoplay-next-playlist", page: .playback, title: "Autoplay next playlist item",
+        SettingsSearchEntry("autoplay-next-playlist", page: .playback, title: "Autoplay next playlist item",
               keywords: "automatically start play next video playlist continuous playback"),
-        .init("player-tab-chapters", page: .playerTabs, title: "Chapters",
+        SettingsSearchEntry("player-tab-chapters", page: .playerTabs, title: "Chapters",
               keywords: "player tabs show hide chapters scenes navigation"),
-        .init("player-tab-cast", page: .playerTabs, title: .localized(PlayerOptionalTab.cast.title),
+        SettingsSearchEntry("player-tab-cast", page: .playerTabs, title: .localized(PlayerOptionalTab.cast.title),
               keywords: "player tabs show hide cast actors people"),
-        .init("player-tab-episodes", page: .playerTabs, title: "Episodes",
+        SettingsSearchEntry("player-tab-episodes", page: .playerTabs, title: "Episodes",
               keywords: "player tabs show hide episodes season series navigation"),
-        .init("player-tab-playlist", page: .playerTabs, title: "Playlist",
+        SettingsSearchEntry("player-tab-playlist", page: .playerTabs, title: "Playlist",
               keywords: "player tabs show hide playlist queue navigation"),
-        .init("continue-watching-in-player", page: .playerTabs, title: .localized(PlayerOptionalTab.continueWatching.title),
+        SettingsSearchEntry("continue-watching-in-player", page: .playerTabs, title: .localized(PlayerOptionalTab.continueWatching.title),
               keywords: "player tabs show hide continue watching switch title resume another movie show"),
-        .init("show-up-next-card", page: .playback, title: "Show Up Next card",
+        SettingsSearchEntry("show-up-next-card", page: .playback, title: "Show Up Next card",
               keywords: "next video episode playlist popup end credits"),
-        .init("audio-language", page: .playback, title: "Preferred audio language",
+        SettingsSearchEntry("audio-language", page: .playback, title: "Preferred audio language",
               keywords: "spoken language original dubbed dubbing voices movies anime"),
-        .init("remember-audio", page: .playback, title: "Remember audio per series",
+        SettingsSearchEntry("remember-audio", page: .playback, title: "Remember audio per series",
               keywords: "remember sound track language episodes commentary mix surround stereo"),
-        .init("lossless-audio", page: .playback, title: "Prefer lossless audio",
+        SettingsSearchEntry("lossless-audio", page: .playback, title: "Prefer lossless audio",
               keywords: "sound surround compressed HDMI ARC receiver audio compatibility"),
-        .init("identify-songs", page: .playback, title: "Identify songs",
+        SettingsSearchEntry("identify-songs", page: .playback, title: "Identify songs",
               keywords: "shazam music song soundtrack what song is playing apple music"),
-        .init("read-ahead", page: .playback, title: "Video buffer",
+        SettingsSearchEntry("read-ahead", page: .playback, title: "Video buffer",
               keywords: "buffering streaming cache ahead slow network stuttering loading memory"),
-        .init("video-upscaling", page: .playback, title: "Video upscaling",
+        SettingsSearchEntry("video-upscaling", page: .playback, title: "Video upscaling",
               keywords: "picture resolution SDR automatic standard animation anime4k super resolution metalfx"),
-        .init("live-buffer", page: .playback, title: "Live TV buffer",
+        SettingsSearchEntry("live-buffer", page: .playback, title: "Live TV buffer",
               keywords: "live channel buffering cache ahead slow network memory"),
-        .init("local-live-rewind", page: .playback, title: "Local live rewind",
+        SettingsSearchEntry("local-live-rewind", page: .playback, title: "Local live rewind",
               keywords: "iptv channel pause rewind timeshift dvr temporary storage"),
-        .init("skip-intros", page: .playback, title: "Skip intros, credits & more",
+        SettingsSearchEntry("skip-intros", page: .playback, title: "Skip intros, credits & more",
               keywords: "opening ending credits recap automatically skip intro markers"),
-        .init("seek-without-pausing", page: .playback, title: "Seek without pausing",
+        SettingsSearchEntry("seek-without-pausing", page: .playback, title: "Seek without pausing",
               keywords: "scrub swipe accidentally jump timeline pause seeking"),
-        .init("background-audio", page: .playback, title: "Background Audio",
+        SettingsSearchEntry("background-audio", page: .playback, title: "Background Audio",
               keywords: "keep sound playing locked screen other apps background playback", platform: .mobile),
-        .init("player-orientation", page: .playback, title: "Player orientation",
+        SettingsSearchEntry("player-orientation", page: .playback, title: "Player orientation",
               keywords: "rotate rotation landscape lock portrait screen orientation", platform: .phone),
-        .init("volume-brightness", page: .playback, title: "Volume and brightness gestures",
+        SettingsSearchEntry("volume-brightness", page: .playback, title: "Volume and brightness gestures",
               keywords: "swipe sound louder quieter dim bright screen gestures gesture control", platform: .mobile),
-        .init("display-fades", page: .playback, title: "Fade on display changes",
-              keywords: "black screen HDR dynamic range frame rate transition", platform: .television),
-        .init("subtitle-default", page: .subtitles, title: "Show subtitles",
+        SettingsSearchEntry("display-fades", page: .playback, title: "Fade on display changes",
+              keywords: "black screen HDR dynamic range frame rate transition", platform: .television)
+    ]
+
+    private static let subtitleAndThemeBaseEntries: [SettingsSearchEntry] = [
+        SettingsSearchEntry("subtitle-default", page: .subtitles, title: "Show subtitles",
               keywords: "captions turn on off forced foreign dialogue movies anime"),
-        .init("subtitle-language", page: .subtitles, title: "Subtitle language",
+        SettingsSearchEntry("subtitle-language", page: .subtitles, title: "Subtitle language",
               keywords: "captions translation preferred language"),
-        .init("subtitle-sdh", page: .subtitles, title: "SDH subtitles",
+        SettingsSearchEntry("subtitle-sdh", page: .subtitles, title: "SDH subtitles",
               keywords: "deaf hearing impaired closed captions sound descriptions accessibility"),
-        .init("subtitle-remember", page: .subtitles, title: "Remember subtitles per series",
+        SettingsSearchEntry("subtitle-remember", page: .subtitles, title: "Remember subtitles per series",
               keywords: "remember captions language track episodes"),
-        .init("live-subtitle-style", page: .subtitles, title: "Use a separate style for Live TV",
+        SettingsSearchEntry("live-subtitle-style", page: .subtitles, title: "Use a separate style for Live TV",
               keywords: "live television channel captions appearance different"),
-        .init("subtitle-size", page: .subtitleStyle, title: "Subtitle size",
+        SettingsSearchEntry("subtitle-size", page: .subtitleStyle, title: "Subtitle size",
               keywords: "make subtitles bigger larger smaller captions text size hard to read"),
-        .init("subtitle-font", page: .subtitleStyle, title: "Subtitle font",
+        SettingsSearchEntry("subtitle-font", page: .subtitleStyle, title: "Subtitle font",
               keywords: "captions typeface lettering font family"),
-        .init("subtitle-color", page: .subtitleStyle, title: "Subtitle color",
+        SettingsSearchEntry("subtitle-color", page: .subtitleStyle, title: "Subtitle color",
               keywords: "captions text colour yellow white"),
-        .init("subtitle-reference", page: .subtitleStyle, title: "Position",
+        SettingsSearchEntry("subtitle-reference", page: .subtitleStyle, title: "Position",
               keywords: "subtitles captions bottom of screen bottom of video picture black bars letterbox",
               preferredQueries: SubtitleStyle.PositionReference.allCases.map(\.displayName)),
-        .init("subtitle-position", page: .subtitleStyle, title: "Vertical offset",
+        SettingsSearchEntry("subtitle-position", page: .subtitleStyle, title: "Vertical offset",
               keywords: "captions move up down vertical placement position on screen bottom top"),
-        .init("subtitle-avoid-controls", page: .subtitleStyle, title: SubtitleStyle.controlAvoidanceTitle,
+        SettingsSearchEntry("subtitle-avoid-controls", page: .subtitleStyle, title: SubtitleStyle.controlAvoidanceTitle,
               keywords: "subtitles captions automatic movement move position playback controls progress bar play button overlap"),
-        .init("theme", page: .theme, title: "Theme",
+        SettingsSearchEntry("theme", page: .theme, title: "Theme",
               keywords: "dark light mode appearance background colors colours"),
-        .init("plozz-logo", page: .theme, title: "Plozz logo",
+        SettingsSearchEntry("plozz-logo", page: .theme, title: "Plozz logo",
               keywords: "app icon home screen mascot classic branding"),
-        .init("gradient-backgrounds", page: .theme, title: "Gradient Backgrounds",
+        SettingsSearchEntry("gradient-backgrounds", page: .theme, title: "Gradient Backgrounds",
               keywords: "background colors colours flat gradient"),
-        .init("liquid-glass", page: .theme, title: "Liquid Glass",
+        SettingsSearchEntry("liquid-glass", page: .theme, title: "Liquid Glass",
               keywords: "transparency transparent opaque glass readable reduce effects"),
-        .init("card-labels", page: .cards, title: "Labels",
+        SettingsSearchEntry("card-labels", page: .cards, title: "Labels",
               keywords: "show hide card titles names captions under posters show poster titles"),
-        .init("watch-indicators", page: .cards, title: "Watch indicators",
+        SettingsSearchEntry("watch-indicators", page: .cards, title: "Watch indicators",
               keywords: "watched unwatched checkmark badge status finished"),
-        .init("episode-count", page: .cards, title: "Show unwatched episode count",
+        SettingsSearchEntry("episode-count", page: .cards, title: "Show unwatched episode count",
               keywords: "remaining episodes number badge count"),
-        .init("progress-bars", page: .cards, title: "Show progress bars",
+        SettingsSearchEntry("progress-bars", page: .cards, title: "Show progress bars",
               keywords: "watched playback progress bar line card poster"),
-        .init("card-style", page: .cards, title: "Style",
+        SettingsSearchEntry("card-style", page: .cards, title: "Style",
               keywords: "cards posters corners rounded square shape appearance"),
-        .init("display-size", page: .cards, title: "Display Size",
+        SettingsSearchEntry("display-size", page: .cards, title: "Display Size",
               keywords: "make cards posters bigger larger smaller grid columns spacing scale"),
-        .init("card-focus", page: .cards, title: "Focus",
+        SettingsSearchEntry("card-focus", page: .cards, title: "Focus",
               keywords: "selected card highlight zoom lift outline remote", platform: .television),
-        .init("circadian", page: .circadian, title: "Circadian Mode",
-              keywords: "night shift warm screen blue light evening night mode"),
-        .init("content-ratings", page: .allScreens, title: "Show content ratings",
+        SettingsSearchEntry("circadian", page: .circadian, title: "Circadian Mode",
+              keywords: "night shift warm screen blue light evening night mode")
+    ]
+
+    private static let screenAndLiveTVBaseEntries: [SettingsSearchEntry] = [
+        SettingsSearchEntry("content-ratings", page: .allScreens, title: "Show content ratings",
               keywords: "age classification badges parental PG movie rating"),
-        .init("spoilers", page: .allScreens, title: "Protect unwatched episodes",
+        SettingsSearchEntry("spoilers", page: .allScreens, title: "Protect unwatched episodes",
               keywords: "hide spoilers blur thumbnails unwatched episodes plot"),
-        .init("hide-ratings", page: .allScreens, title: "Hide ratings until watched",
+        SettingsSearchEntry("hide-ratings", page: .allScreens, title: "Hide ratings until watched",
               keywords: "spoiler review scores blur hide ratings"),
-        .init("navigation-layout", page: .navigation, title: "App navigation",
+        SettingsSearchEntry("navigation-layout", page: .navigation, title: "App navigation",
               keywords: "navigation tabs sidebar top bar rail menu layout", platform: .television),
-        .init("navigation-order", page: .navigation, title: "Hide or Reorder Navigation",
+        SettingsSearchEntry("navigation-order", page: .navigation, title: "Hide or Reorder Navigation",
               keywords: "move rearrange tabs libraries navigation menu order hide"),
-        .init("discover-in-search", page: .searchScreen, title: "Show Discover in Search",
+        SettingsSearchEntry("discover-in-search", page: .searchScreen, title: "Show Discover in Search",
               keywords: "discover trending popular upcoming browse search hide"),
-        .init("hero-enabled", page: .hero, title: "Show hero",
+        SettingsSearchEntry("hero-enabled", page: .hero, title: "Show hero",
               keywords: "home hero carousel spotlight banner featured showcase enable disable turn on off hide",
               preferredQueries: ["hero", "home banner", "spotlight"]),
-        .init("detail-background", page: .heroTrailers, title: "Detail background",
+        SettingsSearchEntry("detail-background", page: .heroTrailers, title: "Detail background",
               keywords: "movie show details hero trailer theme music behind artwork"),
-        .init("detail-size", page: .detail, title: "Logo & text size",
+        SettingsSearchEntry("detail-size", page: .detail, title: "Logo & text size",
               keywords: "movie show details title logo synopsis description bigger larger smaller"),
-        .init("detail-ratings", page: .detail, title: "Show ratings",
+        SettingsSearchEntry("detail-ratings", page: .detail, title: "Show ratings",
               keywords: "movie show ratings review scores reviews stars external"),
-        .init("detail-age", page: .detail, title: "Show Common Sense age",
+        SettingsSearchEntry("detail-age", page: .detail, title: "Show Common Sense age",
               keywords: "movie show family guidance recommended age children appropriate"),
-        .init("live-start", page: .liveTV, title: "Live TV opens to",
+        SettingsSearchEntry("live-start", page: .liveTV, title: "Live TV opens to",
               keywords: "start live channel guide categories default screen"),
-        .init("channel-order", page: .liveTV, title: "Channel order",
+        SettingsSearchEntry("channel-order", page: .liveTV, title: "Channel order",
               keywords: "sort channels alphabetically name number order"),
-        .init("live-clean-channel-names", page: .liveTV, title: "Clean channel names",
+        SettingsSearchEntry("live-clean-channel-names", page: .liveTV, title: "Clean channel names",
               keywords: "iptv names cleanup decorations spacing region quality labels"),
-        .init("guide-preferences", page: .liveTV, title: "Guide preferences",
+        SettingsSearchEntry("guide-preferences", page: .liveTV, title: "Guide preferences",
               keywords: "channel preview keep watching browsing recently watched guide"),
-        .init("channel-visibility", page: .liveTV, title: "Channel visibility",
+        SettingsSearchEntry("channel-visibility", page: .liveTV, title: "Channel visibility",
               keywords: "hide channels favorites only guide listings filters"),
-        .init("language", page: .language, title: "Language",
+        SettingsSearchEntry("language", page: .language, title: "Language",
               keywords: "app interface translation language change menus")
-    ] + homeEntries + additionalEntries + familyEntries
+    ]
 
-    private static let familyEntries: [SettingsSearchEntry] =
-        SettingsSearchQualityNetwork.allCases.flatMap { network in
-            [
-                SettingsSearchEntry(
-                    "quality-custom-height-\(network.rawValue)", page: .streamingAdvanced,
-                    title: "Maximum resolution", keywords: "custom streaming quality resolution limit height",
-                    anchorID: "quality-custom-height", qualityNetwork: network
-                ),
-                SettingsSearchEntry(
-                    "quality-custom-bitrate-\(network.rawValue)", page: .streamingAdvanced,
-                    title: "Total bitrate (Kbps)", keywords: "custom streaming quality bitrate bandwidth data limit",
-                    anchorID: "quality-custom-bitrate", qualityNetwork: network
-                )
-            ]
-        } + CardCaptionView.customizableCases.map { view in
-            SettingsSearchEntry(
+    private static let familyEntries: [SettingsSearchEntry] = makeFamilyEntries()
+
+    private static func makeFamilyEntries() -> [SettingsSearchEntry] {
+        var result: [SettingsSearchEntry] = []
+        result.append(contentsOf: makeQualityNetworkFamilyEntries())
+        result.append(contentsOf: makeCardLabelFamilyEntries())
+        result.append(contentsOf: makeArtworkFamilyEntries())
+        result.append(contentsOf: makeContentCategoryFamilyEntries())
+        result.append(contentsOf: makeSkipRuleFamilyEntries())
+        return result
+    }
+
+    private static func makeQualityNetworkFamilyEntries() -> [SettingsSearchEntry] {
+        var result: [SettingsSearchEntry] = []
+        for network in SettingsSearchQualityNetwork.allCases {
+            result.append(SettingsSearchEntry(
+                "quality-custom-height-\(network.rawValue)", page: .streamingAdvanced,
+                title: "Maximum resolution", keywords: "custom streaming quality resolution limit height",
+                anchorID: "quality-custom-height", qualityNetwork: network
+            ))
+            result.append(SettingsSearchEntry(
+                "quality-custom-bitrate-\(network.rawValue)", page: .streamingAdvanced,
+                title: "Total bitrate (Kbps)", keywords: "custom streaming quality bitrate bandwidth data limit",
+                anchorID: "quality-custom-bitrate", qualityNetwork: network
+            ))
+        }
+        return result
+    }
+
+    private static func makeCardLabelFamilyEntries() -> [SettingsSearchEntry] {
+        CardCaptionView.customizableCases.map { view in
+            let page: SettingsSearchPage = (view == .home || view == .homeLibraries || view == .continueWatching)
+                ? .homeLabels : .cardLabels
+            return SettingsSearchEntry(
                 "card-label-view-\(view.rawValue)",
-                page: [.home, .homeLibraries, .continueWatching].contains(view) ? .homeLabels : .cardLabels,
-                title: view.displayName, keywords: "card labels captions titles names text under posters show hide"
+                page: page,
+                title: view.displayName,
+                keywords: "card labels captions titles names text under posters show hide"
             )
-        } + ArtworkArea.allCases.map { area in
-            SettingsSearchEntry(
+        }
+    }
+
+    private static func makeArtworkFamilyEntries() -> [SettingsSearchEntry] {
+        ArtworkArea.allCases.map { area in
+            let platform: SettingsSearchEntry.Platform?
+            if area == .topShelf || area == .music || area == .recommendedHero {
+                platform = .television
+            } else if area == .downloads {
+                platform = .mobile
+            } else {
+                platform = nil
+            }
+            return SettingsSearchEntry(
                 "artwork-view-\(area.rawValue)", page: .artwork, title: area.displayName,
                 keywords: "artwork posters background backdrop logo local server library online metadata providers",
-                platform: [.topShelf, .music, .recommendedHero].contains(area)
-                    ? .television : area == .downloads ? .mobile : nil
+                platform: platform
             )
-        } + SubtitleContentCategory.allCases.filter { $0 != .other }.flatMap { category in
-            [
-                SettingsSearchEntry(
-                    "audio-language-\(category.rawValue)", page: .playback, title: category.displayName,
-                    keywords: "preferred audio language spoken voices dub dubbing original",
-                    contentCategory: category
-                ),
-                SettingsSearchEntry(
-                    "subtitle-default-\(category.rawValue)", page: .subtitles, title: category.displayName,
-                    keywords: "subtitle captions show forced foreign language separate",
-                    contentCategory: category
-                ),
-                SettingsSearchEntry(
-                    "skip-content-\(category.rawValue)", page: .skipMarkers, title: category.displayName,
-                    keywords: "enable skip intros credits markers movies shows anime",
-                    contentCategory: category
-                )
-            ]
-        } + MediaSegment.Kind.skippable.flatMap { kind in
-            SubtitleContentCategory.allCases.filter { $0 != .other }.flatMap { category in
-                [
-                    SettingsSearchEntry(
-                        "skip-rule-\(kind.rawValue)-\(category.rawValue)", page: .skipMarkers,
-                        title: category.displayName, keywords: "skip behavior automatically instant manual disabled default",
-                        skipKind: kind, contentCategory: category
-                    ),
-                    SettingsSearchEntry(
-                        "skip-rule-\(kind.rawValue)-\(category.rawValue)-delay", page: .skipMarkers,
-                        title: "Skip after", keywords: "skip delay seconds countdown wait duration",
-                        skipKind: kind, contentCategory: category
-                    )
-                ]
+        }
+    }
+
+    private static func makeContentCategoryFamilyEntries() -> [SettingsSearchEntry] {
+        var result: [SettingsSearchEntry] = []
+        for category in SubtitleContentCategory.allCases where category != .other {
+            result.append(SettingsSearchEntry(
+                "audio-language-\(category.rawValue)", page: .playback, title: category.displayName,
+                keywords: "preferred audio language spoken voices dub dubbing original",
+                contentCategory: category
+            ))
+            result.append(SettingsSearchEntry(
+                "subtitle-default-\(category.rawValue)", page: .subtitles, title: category.displayName,
+                keywords: "subtitle captions show forced foreign language separate",
+                contentCategory: category
+            ))
+            result.append(SettingsSearchEntry(
+                "skip-content-\(category.rawValue)", page: .skipMarkers, title: category.displayName,
+                keywords: "enable skip intros credits markers movies shows anime",
+                contentCategory: category
+            ))
+        }
+        return result
+    }
+
+    private static func makeSkipRuleFamilyEntries() -> [SettingsSearchEntry] {
+        var result: [SettingsSearchEntry] = []
+        let categories = SubtitleContentCategory.allCases.filter { $0 != .other }
+        for kind in MediaSegment.Kind.skippable {
+            for category in categories {
+                result.append(SettingsSearchEntry(
+                    "skip-rule-\(kind.rawValue)-\(category.rawValue)", page: .skipMarkers,
+                    title: category.displayName, keywords: "skip behavior automatically instant manual disabled default",
+                    skipKind: kind, contentCategory: category
+                ))
+                result.append(SettingsSearchEntry(
+                    "skip-rule-\(kind.rawValue)-\(category.rawValue)-delay", page: .skipMarkers,
+                    title: "Skip after", keywords: "skip delay seconds countdown wait duration",
+                    skipKind: kind, contentCategory: category
+                ))
             }
         }
+        return result
+    }
 
-    private static let homeEntries: [SettingsSearchEntry] = [
-        .init("home-layout", page: .homeRowStyle, title: "Row style",
+    private static let homeEntries: [SettingsSearchEntry] = makeHomeEntries()
+
+    private static func makeHomeEntries() -> [SettingsSearchEntry] {
+        var result: [SettingsSearchEntry] = homeStaticEntries
+        result.append(contentsOf: makeHeroSourceEntries())
+        result.append(contentsOf: makeHeroDiscoveryEntries())
+        return result
+    }
+
+    private static let homeStaticEntries: [SettingsSearchEntry] = [
+        SettingsSearchEntry("home-layout", page: .homeRowStyle, title: "Row style",
               keywords: "home layout classic showcase rows shelves", platform: .television),
-        .init("home-row-style", page: .home, title: "Row style",
+        SettingsSearchEntry("home-row-style", page: .home, title: "Row style",
               keywords: "home layout classic showcase rows shelves", platform: .television),
-        .init("hero-logo-size", page: .hero, title: "Logo size",
+        SettingsSearchEntry("hero-logo-size", page: .hero, title: "Logo size",
               keywords: "hero banner title logo bigger smaller"),
-        .init("hero-text-size", page: .hero, title: "Text size",
+        SettingsSearchEntry("hero-text-size", page: .hero, title: "Text size",
               keywords: "hero synopsis description font bigger smaller"),
-        .init("hero-items", page: .hero, title: "Items to show",
+        SettingsSearchEntry("hero-items", page: .hero, title: "Items to show",
               keywords: "hero carousel banner number count limit"),
-        .init("hero-auto-advance", page: .hero, title: "Advance automatically",
+        SettingsSearchEntry("hero-auto-advance", page: .hero, title: "Advance automatically",
               keywords: "hero carousel banner rotate rotation timer slideshow"),
-        .init("hero-advance-seconds", page: .hero, title: "Seconds per item",
+        SettingsSearchEntry("hero-advance-seconds", page: .hero, title: "Seconds per item",
               keywords: "hero carousel banner rotation timer delay interval speed duration"),
-        .init("hero-ratings", page: .heroRatings, title: "Show ratings",
+        SettingsSearchEntry("hero-ratings", page: .heroRatings, title: "Show ratings",
               keywords: "hero review scores stars ratings"),
-        .init("hero-age", page: .heroRatings, title: "Show Common Sense age",
+        SettingsSearchEntry("hero-age", page: .heroRatings, title: "Show Common Sense age",
               keywords: "hero family guidance children recommended age"),
-        .init("hero-rating-count", page: .heroRatings, title: "Maximum ratings shown",
+        SettingsSearchEntry("hero-rating-count", page: .heroRatings, title: "Maximum ratings shown",
               keywords: "hero review scores number limit"),
-        .init("trailer-sources", page: .heroTrailers, title: "Trailers",
+        SettingsSearchEntry("trailer-sources", page: .heroTrailers, title: "Trailers",
               keywords: "trailers music youtube server only off disable manual button sources"),
-        .init("hero-trailers", page: .heroTrailers, title: "Home autoplay",
+        SettingsSearchEntry("hero-trailers", page: .heroTrailers, title: "Home autoplay",
               keywords: "hero background video preview motion autoplay"),
-        .init("hero-trailers-muted", page: .heroTrailers, title: "Start muted",
+        SettingsSearchEntry("hero-trailers-muted", page: .heroTrailers, title: "Start muted",
               keywords: "hero trailer sound audio silent background"),
-        .init("hero-content", page: .hero, title: "Hero content sources",
+        SettingsSearchEntry("hero-content", page: .hero, title: "Hero content sources",
               keywords: "hero banner carousel choose featured titles movies shows"),
-        .init("hero-watchlist-rotation", page: .heroContent, title: "Prefer less recently shown Watchlist items",
+        SettingsSearchEntry("hero-watchlist-rotation", page: .heroContent, title: "Prefer less recently shown Watchlist items",
               keywords: "hero watchlist fresh unseen rotation shuffle variety"),
-        .init("hero-provider-labels", page: .heroDiscovery, title: "Show provider labels",
+        SettingsSearchEntry("hero-provider-labels", page: .heroDiscovery, title: "Show provider labels",
               keywords: "discovery recommendations provider name badges", requiresAdultProfile: true),
-        .init("hero-all-libraries", page: .heroLibraries, title: "All libraries on Home",
+        SettingsSearchEntry("hero-all-libraries", page: .heroLibraries, title: "All libraries on Home",
               keywords: "hero random libraries select include movies shows"),
-        .init("hero-choose-libraries", page: .heroContent, title: "Choose libraries",
+        SettingsSearchEntry("hero-choose-libraries", page: .heroContent, title: "Choose libraries",
               keywords: "hero random library sources choose include exclude"),
-        .init("hero-choose-collections", page: .heroContent, title: "Choose collections",
+        SettingsSearchEntry("hero-choose-collections", page: .heroContent, title: "Choose collections",
               keywords: "hero collections playlists selected titles"),
-        .init("showcase-logo-size", page: .homeRowStyle, title: "Logo size",
+        SettingsSearchEntry("showcase-logo-size", page: .homeRowStyle, title: "Logo size",
               keywords: "showcase spotlight title logo bigger smaller", platform: .television),
-        .init("showcase-text-size", page: .homeRowStyle, title: "Text size",
+        SettingsSearchEntry("showcase-text-size", page: .homeRowStyle, title: "Text size",
               keywords: "showcase spotlight synopsis description font bigger smaller", platform: .television),
-        .init("showcase-ratings", page: .homeRowStyle, title: "Show ratings",
+        SettingsSearchEntry("showcase-ratings", page: .homeRowStyle, title: "Show ratings",
               keywords: "showcase row review scores stars ratings", platform: .television),
-        .init("showcase-age", page: .homeRowStyle, title: "Show Common Sense age",
+        SettingsSearchEntry("showcase-age", page: .homeRowStyle, title: "Show Common Sense age",
               keywords: "showcase row family guidance children recommended age", platform: .television),
-        .init("showcase-rating-count", page: .homeRowStyle, title: "Maximum ratings shown",
+        SettingsSearchEntry("showcase-rating-count", page: .homeRowStyle, title: "Maximum ratings shown",
               keywords: "showcase row review scores number limit", platform: .television),
-        .init("showcase-discovery-row", page: .homeRowStyle, title: "Discovery row",
+        SettingsSearchEntry("showcase-discovery-row", page: .homeRowStyle, title: "Discovery row",
               keywords: "showcase discover recommendations suggestions", platform: .television,
               requiresAdultProfile: true),
-        .init("home-rows", page: .home, title: "Rows",
+        SettingsSearchEntry("home-rows", page: .home, title: "Rows",
               keywords: "home shelves hubs sections rearrange order hide show customization"),
-        .init("home-labels", page: .home, title: "Card labels",
+        SettingsSearchEntry("home-labels", page: .home, title: "Card labels",
               keywords: "home cards captions titles names posters thumbnails"),
-        .init("home-filtering", page: .home, title: "Filtering",
+        SettingsSearchEntry("home-filtering", page: .home, title: "Filtering",
               keywords: "home hide watched completed finished"),
-        .init("home-hide-watched-recently-added", page: .homeFiltering, title: "Recently Added",
+        SettingsSearchEntry("home-hide-watched-recently-added", page: .homeFiltering, title: "Recently Added",
               keywords: "hide watched recently added home rows"),
-        .init("hero-hide-watched", page: .homeFiltering, title: "Hero & discovery",
+        SettingsSearchEntry("hero-hide-watched", page: .homeFiltering, title: "Hero & discovery",
               keywords: "hide watched completed finished hero discovery"),
-        .init("home-row-preset", page: .homeRows, title: "Preset",
+        SettingsSearchEntry("home-row-preset", page: .homeRows, title: "Preset",
               keywords: "home rows shelves hubs sections reset standard customize"),
-        .init("home-row-arrangement", page: .homeRows, title: "Home rows",
+        SettingsSearchEntry("home-row-arrangement", page: .homeRows, title: "Home rows",
               keywords: "add remove reorder rearrange move hide show home shelves hubs sections collections"),
-        .init("continue-artwork-layout", page: .continueWatching, title: "Artwork choices",
+        SettingsSearchEntry("continue-artwork-layout", page: .continueWatching, title: "Artwork choices",
               keywords: "continue watching thumbnail poster landscape portrait series artwork logo"),
-        .init("continue-playback-details", page: .continueWatching, title: "Playback details",
+        SettingsSearchEntry("continue-playback-details", page: .continueWatching, title: "Playback details",
               keywords: "continue watching duration remaining time progress"),
-        .init("continue-labels", page: .continueWatching, title: "Labels",
+        SettingsSearchEntry("continue-labels", page: .continueWatching, title: "Labels",
               keywords: "continue watching title captions episode name number"),
-        .init("continue-next-up", page: .continueWatching, title: "Include Next Up",
+        SettingsSearchEntry("continue-next-up", page: .continueWatching, title: "Include Next Up",
               keywords: "merge combine continue watching next up next episode"),
-        .init("continue-action", page: .continueWatching, title: "When selecting an item",
+        SettingsSearchEntry("continue-action", page: .continueWatching, title: "When selecting an item",
               keywords: "continue watching tap click center button play details resume")
-    ] + HeroSourceKind.allCases.map { source in
-        .init("hero-source-\(source.rawValue)", page: .heroContent, title: source.displayName,
-              keywords: "hero banner carousel featured content source include exclude enable disable",
-              requiresAdultProfile: source == .featured)
-    } + HeroDiscoverySource.allCases.map { source in
-        .init("hero-discovery-\(source.rawValue)", page: .heroDiscovery, title: .verbatim(source.displayName),
-              keywords: "discovery suggestions recommendations provider enable disable",
-              requiresAdultProfile: true)
+    ]
+
+    private static func makeHeroSourceEntries() -> [SettingsSearchEntry] {
+        HeroSourceKind.allCases.map { source in
+            SettingsSearchEntry(
+                "hero-source-\(source.rawValue)", page: .heroContent, title: source.displayName,
+                keywords: "hero banner carousel featured content source include exclude enable disable",
+                requiresAdultProfile: source == .featured
+            )
+        }
+    }
+
+    private static func makeHeroDiscoveryEntries() -> [SettingsSearchEntry] {
+        HeroDiscoverySource.allCases.map { source in
+            SettingsSearchEntry(
+                "hero-discovery-\(source.rawValue)", page: .heroDiscovery, title: .verbatim(source.displayName),
+                keywords: "discovery suggestions recommendations provider enable disable",
+                requiresAdultProfile: true
+            )
+        }
     }
 
     public static func entry(id: String) -> SettingsSearchEntry? {

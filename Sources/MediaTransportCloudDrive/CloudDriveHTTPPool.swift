@@ -1,5 +1,138 @@
 import Foundation
+import CryptoKit
 import MediaTransportCore
+
+/// Deterministic SHA-256 credential fingerprint used for cache/flight keys without storing raw secrets
+/// or relying on process-randomized `String.hashValue` (fixes B020).
+enum CloudDriveCredentialFingerprint {
+    static func make(for tokens: CloudDriveTokens) -> String {
+        let cookiePart = tokens.cookieHeaderValue ?? ""
+        let payload = "\(tokens.accessToken)|\(cookiePart)"
+        let digest = SHA256.hash(data: Data(payload.utf8))
+        return digest.prefix(12).map { String(format: "%02x", $0) }.joined()
+    }
+}
+
+/// Validates server-returned direct download URLs to ensure only HTTP/HTTPS schemes are fetched (fixes B021).
+enum CloudDriveURLValidator {
+    static func validateDownloadURL(_ raw: String, provider: String) throws -> URL {
+        guard let url = URL(string: raw),
+              let scheme = url.scheme?.lowercased(),
+              (scheme == "https" || scheme == "http"),
+              let host = url.host,
+              !host.isEmpty else {
+            throw MediaTransportError.protocolViolation(reason: "invalid \(provider) download URL")
+        }
+        return url
+    }
+}
+
+/// Centralized redirect header preservation policy shared by `CloudDriveRedirectPreservingDelegate`
+/// and `BoundedRangeTaskRunner` (fixes B001, B002).
+///
+/// Preserves `User-Agent`, `Referer`, `Range`, `Accept`, `Accept-Encoding` across CDN redirects,
+/// preserves `Cookie` safely across same-host or trusted cloud CDN parent domains (HTTPS-only),
+/// and prevents HTTPS-to-HTTP downgrade leakage of `Authorization` and `Cookie`.
+public enum CloudDriveRedirectHeaderPolicy {
+    private static let preservedHeaders = [
+        "User-Agent",
+        "Referer",
+        "Range",
+        "Accept",
+        "Accept-Encoding"
+    ]
+
+    /// Trusted parent domains whose CDN redirect hops require forwarding the session `Cookie` over HTTPS.
+    private static let trustedCookieRedirectDomains = [
+        "quark.cn",
+        "uc.cn",
+        "myquark.cn",
+        "baidu.com",
+        "baidupcs.com",
+        "123pan.com",
+        "123pan.cn",
+        "guangya.cloud"
+    ]
+
+    public static func apply(original: URLRequest, redirected: URLRequest) -> URLRequest {
+        var mutated = redirected
+        for header in preservedHeaders {
+            if let value = original.value(forHTTPHeaderField: header), !value.isEmpty {
+                if mutated.value(forHTTPHeaderField: header) == nil || header == "User-Agent" || header == "Referer" {
+                    mutated.setValue(value, forHTTPHeaderField: header)
+                }
+            }
+        }
+
+        let origScheme = original.url?.scheme?.lowercased()
+        let newScheme = mutated.url?.scheme?.lowercased()
+        let origHost = original.url?.host?.lowercased()
+        let newHost = mutated.url?.host?.lowercased()
+        let origPort = effectivePort(for: original.url)
+        let newPort = effectivePort(for: mutated.url)
+
+        let sameOrigin = (origScheme != nil && origScheme == newScheme)
+            && (origHost != nil && origHost == newHost)
+            && (origPort == newPort)
+
+        // Forward Authorization ONLY on exact same (scheme, host, port); strip otherwise (fixes Codex credential audit).
+        if sameOrigin {
+            if let auth = original.value(forHTTPHeaderField: "Authorization"),
+               mutated.value(forHTTPHeaderField: "Authorization") == nil {
+                mutated.setValue(auth, forHTTPHeaderField: "Authorization")
+            }
+        } else {
+            mutated.setValue(nil, forHTTPHeaderField: "Authorization")
+        }
+
+        // Forward Cookie ONLY over HTTPS->HTTPS to exact same origin or trusted cloud CDN parent domains; strip otherwise.
+        if origScheme == "https",
+           newScheme == "https",
+           let origHost,
+           let newHost,
+           (sameOrigin || shouldPreserveCookie(fromHost: origHost, toHost: newHost)) {
+            if let cookie = original.value(forHTTPHeaderField: "Cookie"), !cookie.isEmpty,
+               mutated.value(forHTTPHeaderField: "Cookie")?.isEmpty != false {
+                mutated.setValue(cookie, forHTTPHeaderField: "Cookie")
+            }
+        } else {
+            mutated.setValue(nil, forHTTPHeaderField: "Cookie")
+        }
+
+        return mutated
+    }
+
+    private static func effectivePort(for url: URL?) -> Int? {
+        guard let url else { return nil }
+        if let port = url.port { return port }
+        switch url.scheme?.lowercased() {
+        case "https": return 443
+        case "http": return 80
+        default: return nil
+        }
+    }
+
+    public static func shouldPreserveCookie(fromHost: String, toHost: String) -> Bool {
+        let a = fromHost.lowercased()
+        let b = toHost.lowercased()
+        if a == b { return true }
+        for domain in trustedCookieRedirectDomains {
+            let suffix = "." + domain
+            let aMatches = a == domain || a.hasSuffix(suffix)
+            let bMatches = b == domain || b.hasSuffix(suffix)
+            if aMatches && bMatches {
+                return true
+            }
+        }
+        // Quark Pan API (`drive-pc.quark.cn`) frequently 302-redirects to Alibaba/UC CDN (`*.uc.cn`, `*.quark.cn`).
+        let isQuarkOrigin = a == "quark.cn" || a.hasSuffix(".quark.cn") || a == "uc.cn" || a.hasSuffix(".uc.cn")
+        let isQuarkCDN = b == "quark.cn" || b.hasSuffix(".quark.cn") || b == "uc.cn" || b.hasSuffix(".uc.cn")
+        if isQuarkOrigin && isQuarkCDN {
+            return true
+        }
+        return false
+    }
+}
 
 /// Shared HTTP/2 connection-pooled `URLSession` instances tuned for cloud API metadata and range streaming.
 public final class CloudDriveHTTPPool: Sendable {
@@ -9,7 +142,7 @@ public final class CloudDriveHTTPPool: Sendable {
     public let apiSession: URLSession
 
     /// Connection-pooled HTTP/2 session for high-throughput Range media streaming & downloads.
-    /// Preserves custom `User-Agent`, `Referer`, and `Range` headers across CDN 301/302/307/308 redirects.
+    /// Preserves custom `User-Agent`, `Referer`, `Range`, and trusted `Cookie` headers across CDN 301/302/307/308 redirects.
     public let streamingSession: URLSession
 
     private let redirectDelegate: CloudDriveRedirectPreservingDelegate
@@ -42,19 +175,17 @@ public final class CloudDriveHTTPPool: Sendable {
         streamConfig.httpShouldSetCookies = false
         self.streamingSession = URLSession(configuration: streamConfig, delegate: redirectDelegate, delegateQueue: nil)
     }
+
+    deinit {
+        // Release strong URLSession -> delegate retain cycles on non-singleton pool instances (fixes B006).
+        apiSession.finishTasksAndInvalidate()
+        streamingSession.finishTasksAndInvalidate()
+    }
 }
 
-/// Preserves critical cloud CDN headers (`User-Agent`, `Referer`, `Range`, `Cookie`) across HTTP redirects
-/// (essential for Baidu Pan PCS CDN 302 redirects where Foundation may drop custom headers).
+/// Preserves critical cloud CDN headers (`User-Agent`, `Referer`, `Range`, trusted `Cookie`) across HTTP redirects
+/// (essential for Quark Pan & Baidu Pan CDN 302 redirects where Foundation drops custom headers).
 public final class CloudDriveRedirectPreservingDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
-    private static let preservedHeaders = [
-        "User-Agent",
-        "Referer",
-        "Range",
-        "Accept",
-        "Accept-Encoding"
-    ]
-
     public override init() {
         super.init()
     }
@@ -70,23 +201,7 @@ public final class CloudDriveRedirectPreservingDelegate: NSObject, URLSessionTas
             completionHandler(request)
             return
         }
-        var mutated = request
-        for header in Self.preservedHeaders {
-            if let value = original.value(forHTTPHeaderField: header), !value.isEmpty {
-                if mutated.value(forHTTPHeaderField: header) == nil || header == "User-Agent" || header == "Referer" {
-                    mutated.setValue(value, forHTTPHeaderField: header)
-                }
-            }
-        }
-        // Only forward Authorization across redirects on the exact same host to prevent credential leakage.
-        if let origHost = original.url?.host?.lowercased(),
-           let newHost = mutated.url?.host?.lowercased(),
-           origHost == newHost,
-           let auth = original.value(forHTTPHeaderField: "Authorization"),
-           mutated.value(forHTTPHeaderField: "Authorization") == nil {
-            mutated.setValue(auth, forHTTPHeaderField: "Authorization")
-        }
-        completionHandler(mutated)
+        completionHandler(CloudDriveRedirectHeaderPolicy.apply(original: original, redirected: request))
     }
 }
 
@@ -135,7 +250,7 @@ public struct CloudDriveRetryPolicy: Hashable, Sendable {
     }
 
     public func delayNanoseconds(forAttempt attempt: Int, retryAfterHeader: String? = nil) -> UInt64 {
-        if let retryAfterHeader, let seconds = Double(retryAfterHeader.trimmingCharacters(in: .whitespaces)), seconds > 0 {
+        if let retryAfterHeader, let seconds = Self.parseRetryAfterSeconds(retryAfterHeader), seconds > 0 {
             let clamped = min(maxDelaySeconds * 2, seconds)
             return UInt64(clamped * 1_000_000_000)
         }
@@ -145,9 +260,26 @@ public struct CloudDriveRetryPolicy: Hashable, Sendable {
         let finalSeconds = max(0.01, capped + jitter)
         return UInt64(finalSeconds * 1_000_000_000)
     }
+
+    /// Parses both delta-seconds and RFC 7231 IMF-fixdate `Retry-After` header values (fixes B003).
+    static func parseRetryAfterSeconds(_ header: String, now: Date = Date()) -> TimeInterval? {
+        let trimmed = header.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let numeric = Double(trimmed), numeric.isFinite {
+            return max(0, numeric)
+        }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
+        if let date = formatter.date(from: trimmed) {
+            return max(0, date.timeIntervalSince(now))
+        }
+        return nil
+    }
 }
 
-/// Unified HTTP execution, error mapping, and retry helper shared by all 6 cloud storage clients.
+/// Unified HTTP execution, error mapping, and retry helper shared by all 7 cloud storage clients.
 public enum CloudDriveHTTPExecutor {
     public static func mapTransportError(_ error: Error) -> MediaTransportError {
         if let transportError = error as? MediaTransportError {
@@ -201,6 +333,13 @@ public enum CloudDriveHTTPExecutor {
                     throw MediaTransportError.authentication(reason: "\(providerName) access forbidden")
                 case 404:
                     throw MediaTransportError.transport(code: 404)
+                case 408:
+                    if attempt < retryPolicy.maxAttempts {
+                        attempt += 1
+                        try await sleepRespectingCancellation(retryPolicy.delayNanoseconds(forAttempt: attempt))
+                        continue
+                    }
+                    throw MediaTransportError.timeout
                 case 429:
                     let retryAfter = http.value(forHTTPHeaderField: "Retry-After")
                     if attempt < retryPolicy.maxAttempts {
@@ -220,13 +359,17 @@ public enum CloudDriveHTTPExecutor {
                     throw MediaTransportError.transport(code: http.statusCode)
                 }
             } catch let error as MediaTransportError {
-                // Only retry network-level errors thrown before receiving an HTTP status (429/5xx already retried above).
+                // Retry transient network errors matching CloudDriveRetryPolicy (fixes B003, B004).
                 let isNetworkRetryable: Bool
                 switch error {
                 case .timeout:
                     isNetworkRetryable = true
                 case .transport(let code):
-                    isNetworkRetryable = code == NSURLErrorNetworkConnectionLost || code == NSURLErrorNotConnectedToInternet || code == NSURLErrorTimedOut
+                    isNetworkRetryable = code == NSURLErrorNetworkConnectionLost
+                        || code == NSURLErrorNotConnectedToInternet
+                        || code == NSURLErrorTimedOut
+                        || code == NSURLErrorCannotConnectToHost
+                        || code == NSURLErrorDNSLookupFailed
                 default:
                     isNetworkRetryable = false
                 }
@@ -271,8 +414,10 @@ public enum CloudDriveHTTPExecutor {
 /// Single-flight request coalescer that deduplicates concurrent identical async calls.
 /// Cancelling one waiter does not cancel other waiters sharing the same in-flight request;
 /// the underlying task is cancelled only when every waiter cancels.
+/// Flights are removed deterministically upon completion so subsequent callers never join stale tasks (fixes B005).
 public actor CloudDriveRequestCoalescer<Key: Hashable & Sendable, Value: Sendable> {
     private struct Flight {
+        let id: UUID
         let task: Task<Value, Error>
         var waiterCount: Int
     }
@@ -285,36 +430,61 @@ public actor CloudDriveRequestCoalescer<Key: Hashable & Sendable, Value: Sendabl
         key: Key,
         operation: @escaping @Sendable () async throws -> Value
     ) async throws -> Value {
+        let flightID: UUID
         let task: Task<Value, Error>
         if var existing = flights[key] {
             existing.waiterCount += 1
             flights[key] = existing
+            flightID = existing.id
             task = existing.task
         } else {
+            let newID = UUID()
             let newTask = Task<Value, Error> {
-                try await operation()
+                defer {
+                    Task { await self.completeFlight(for: key, id: newID) }
+                }
+                return try await operation()
             }
-            flights[key] = Flight(task: newTask, waiterCount: 1)
+            flights[key] = Flight(id: newID, task: newTask, waiterCount: 1)
+            flightID = newID
             task = newTask
         }
 
         let releaseGate = CoalescerReleaseGate()
-        return try await withTaskCancellationHandler {
-            defer {
+        do {
+            let value = try await withTaskCancellationHandler {
+                try await task.value
+            } onCancel: {
                 if releaseGate.tryMarkReleased() {
-                    Task { await self.releaseWaiter(for: key, task: task, cancelled: false) }
+                    Task { await self.releaseWaiter(for: key, id: flightID, cancelled: true) }
                 }
             }
-            return try await task.value
-        } onCancel: {
             if releaseGate.tryMarkReleased() {
-                Task { await self.releaseWaiter(for: key, task: task, cancelled: true) }
+                releaseWaiter(for: key, id: flightID, cancelled: false)
             }
+            if Task.isCancelled {
+                throw MediaTransportError.cancelled
+            }
+            return value
+        } catch {
+            if releaseGate.tryMarkReleased() {
+                releaseWaiter(for: key, id: flightID, cancelled: error is CancellationError)
+            }
+            if error is CancellationError {
+                throw MediaTransportError.cancelled
+            }
+            throw error
         }
     }
 
-    private func releaseWaiter(for key: Key, task: Task<Value, Error>, cancelled: Bool) {
-        guard var flight = flights[key], flight.task == task else { return }
+    private func completeFlight(for key: Key, id: UUID) {
+        if flights[key]?.id == id {
+            flights.removeValue(forKey: key)
+        }
+    }
+
+    private func releaseWaiter(for key: Key, id: UUID, cancelled: Bool) {
+        guard var flight = flights[key], flight.id == id else { return }
         flight.waiterCount -= 1
         if flight.waiterCount <= 0 {
             flights.removeValue(forKey: key)
@@ -369,7 +539,7 @@ public struct CloudDriveDirectoryStats: Hashable, Sendable {
     }
 }
 
-/// Bounded-concurrency recursive directory counter for all 6 cloud storage providers.
+/// Bounded-concurrency recursive directory counter for all 7 cloud storage providers.
 public enum CloudDriveDirectoryCounter {
     public static func count(
         client: any CloudDriveBackendClient,

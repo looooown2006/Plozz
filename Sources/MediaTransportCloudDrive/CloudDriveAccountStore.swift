@@ -9,7 +9,7 @@ private final class SendableUserDefaultsBox: @unchecked Sendable {
     }
 }
 
-/// Persists connected cloud drive account metadata and stores OAuth tokens in Keychain.
+/// Persists connected cloud drive account metadata and stores OAuth/Cookie tokens in Keychain.
 ///
 /// Keychain writes are atomic (`SecItemUpdate` with `SecItemAdd` fallback) and ordered BEFORE
 /// metadata persistence so a Keychain error never leaves orphaned accounts or destroys existing tokens.
@@ -18,6 +18,7 @@ public actor CloudDriveAccountStore {
 
     private let defaultsBox: SendableUserDefaultsBox
     private let accountsKey = "plozz.clouddrive.accounts.v1"
+    private let activeAccountsKey = "plozz.clouddrive.active_accounts.v1"
     private let keychainService = "com.thatcube.plozz.clouddrive.tokens"
 
     public init(defaults: UserDefaults = .standard) {
@@ -32,11 +33,26 @@ public actor CloudDriveAccountStore {
         return decoded
     }
 
+    /// Returns all connected accounts filtered for a specific cloud provider.
+    public func accounts(for provider: CloudDriveProvider) -> [CloudDriveAccount] {
+        accounts().filter { $0.provider == provider }
+    }
+
+    /// Groups all connected accounts by provider for multi-account UI switchers.
+    public func accountsGroupedByProvider() -> [CloudDriveProvider: [CloudDriveAccount]] {
+        Dictionary(grouping: accounts(), by: \.provider)
+    }
+
     public func account(id: String) -> CloudDriveAccount? {
         accounts().first { $0.id == id }
     }
 
     public func save(account: CloudDriveAccount, tokens: CloudDriveTokens) throws {
+        guard !account.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw NSError(domain: "CloudDriveAccountStore", code: -1, userInfo: [
+                NSLocalizedDescriptionKey: "account ID must not be empty"
+            ])
+        }
         var all = accounts()
         if let idx = all.firstIndex(where: { $0.id == account.id }) {
             all[idx] = account
@@ -48,6 +64,13 @@ public actor CloudDriveAccountStore {
         // Persist tokens atomically FIRST so Keychain failures never leave an orphaned account in UserDefaults.
         try saveTokens(tokens, for: account.id)
         defaultsBox.defaults.set(encoded, forKey: accountsKey)
+
+        // Auto-select as active account for its provider if none is selected yet.
+        var activeMap = loadActiveAccountMap()
+        if activeMap[account.provider.rawValue] == nil {
+            activeMap[account.provider.rawValue] = account.id
+            saveActiveAccountMap(activeMap)
+        }
     }
 
     public func updateAccount(_ account: CloudDriveAccount) throws {
@@ -62,11 +85,20 @@ public actor CloudDriveAccountStore {
 
     public func removeAccount(id: String) {
         var all = accounts()
+        let removedProvider = all.first(where: { $0.id == id })?.provider
         all.removeAll { $0.id == id }
         if let encoded = try? JSONEncoder().encode(all) {
             defaultsBox.defaults.set(encoded, forKey: accountsKey)
         }
         deleteTokens(for: id)
+
+        if let provider = removedProvider {
+            var activeMap = loadActiveAccountMap()
+            if activeMap[provider.rawValue] == id {
+                activeMap[provider.rawValue] = all.first(where: { $0.provider == provider })?.id
+                saveActiveAccountMap(activeMap)
+            }
+        }
     }
 
     public func tokens(for accountID: String) -> CloudDriveTokens? {
@@ -99,6 +131,56 @@ public actor CloudDriveAccountStore {
         }
         try saveTokens(tokens, for: accountID)
         return true
+    }
+
+    // MARK: - Multi-Account Active Selection (N005)
+
+    /// Returns the currently active account ID for `provider`, falling back to the first connected account.
+    public func activeAccount(for provider: CloudDriveProvider) -> CloudDriveAccount? {
+        let providerAccounts = accounts(for: provider)
+        guard !providerAccounts.isEmpty else { return nil }
+        let activeMap = loadActiveAccountMap()
+        if let preferredID = activeMap[provider.rawValue],
+           let found = providerAccounts.first(where: { $0.id == preferredID }) {
+            return found
+        }
+        return providerAccounts.first
+    }
+
+    /// Switches the active account for `provider` to `accountID`.
+    @discardableResult
+    public func setActiveAccount(id accountID: String, for provider: CloudDriveProvider) -> CloudDriveAccount? {
+        guard let target = accounts(for: provider).first(where: { $0.id == accountID }) else {
+            return nil
+        }
+        var activeMap = loadActiveAccountMap()
+        activeMap[provider.rawValue] = accountID
+        saveActiveAccountMap(activeMap)
+        return target
+    }
+
+    /// Cycles to the next connected account for `provider` (useful for quick toolbar switching).
+    @discardableResult
+    public func cycleActiveAccount(for provider: CloudDriveProvider) -> CloudDriveAccount? {
+        let list = accounts(for: provider)
+        guard !list.isEmpty else { return nil }
+        let current = activeAccount(for: provider)
+        guard let current, let idx = list.firstIndex(where: { $0.id == current.id }) else {
+            let first = list[0]
+            _ = setActiveAccount(id: first.id, for: provider)
+            return first
+        }
+        let next = list[(idx + 1) % list.count]
+        _ = setActiveAccount(id: next.id, for: provider)
+        return next
+    }
+
+    private func loadActiveAccountMap() -> [String: String] {
+        (defaultsBox.defaults.dictionary(forKey: activeAccountsKey) as? [String: String]) ?? [:]
+    }
+
+    private func saveActiveAccountMap(_ map: [String: String]) {
+        defaultsBox.defaults.set(map, forKey: activeAccountsKey)
     }
 
     private func writeKeychainTokenData(_ data: Data, for accountID: String) throws {
@@ -137,5 +219,54 @@ public actor CloudDriveAccountStore {
             kSecAttrAccount as String: accountID
         ]
         SecItemDelete(query as CFDictionary)
+    }
+}
+
+/// High-level multi-account switcher & health-aware account selector across all 7 cloud providers (N005).
+public actor CloudDriveMultiAccountSwitcher {
+    public static let shared = CloudDriveMultiAccountSwitcher()
+
+    private let accountStore: CloudDriveAccountStore
+
+    public init(accountStore: CloudDriveAccountStore = .shared) {
+        self.accountStore = accountStore
+    }
+
+    /// Returns the active account for `provider`, automatically failing over to a healthy account with valid tokens if needed.
+    public func activeHealthyAccount(for provider: CloudDriveProvider) async -> CloudDriveAccount? {
+        let candidates = await accountStore.accounts(for: provider)
+        guard !candidates.isEmpty else { return nil }
+
+        if let preferred = await accountStore.activeAccount(for: provider) {
+            let tokens = await accountStore.tokens(for: preferred.id)
+            let health = StorageDiagnosticsService.evaluateTokenHealth(tokens).status
+            if health == .valid || health == .expiringSoon || health == .expiredRefreshable {
+                return preferred
+            }
+        }
+
+        for candidate in candidates {
+            let tokens = await accountStore.tokens(for: candidate.id)
+            let health = StorageDiagnosticsService.evaluateTokenHealth(tokens).status
+            if health == .valid || health == .expiringSoon || health == .expiredRefreshable {
+                _ = await accountStore.setActiveAccount(id: candidate.id, for: provider)
+                return candidate
+            }
+        }
+        return await accountStore.activeAccount(for: provider)
+    }
+
+    @discardableResult
+    public func switchAccount(to accountID: String, for provider: CloudDriveProvider) async -> CloudDriveAccount? {
+        await accountStore.setActiveAccount(id: accountID, for: provider)
+    }
+
+    @discardableResult
+    public func switchToNextAccount(for provider: CloudDriveProvider) async -> CloudDriveAccount? {
+        await accountStore.cycleActiveAccount(for: provider)
+    }
+
+    public func allAccountsByProvider() async -> [CloudDriveProvider: [CloudDriveAccount]] {
+        await accountStore.accountsGroupedByProvider()
     }
 }

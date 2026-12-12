@@ -100,6 +100,77 @@ struct PlozziOSPlayerView: View {
     }
 
     var body: some View {
+        playerStageContent
+            // The portrait pre-play list fades to black before the player rotates.
+            .animation(orientation.isPlaybackActive ? nil : .easeInOut(duration: 0.2), value: versionChoice.prompt?.id)
+            .overlay { loadingOverlay }
+            .statusBarHidden()
+            .playerTouchLevelSession(isActive: viewModel?.externalPlaybackRouteName == nil)
+            .overlay(alignment: .top) {
+                TransientStatusView(presenter: playbackStatus)
+                    .padding(.top, 60)
+            }
+            .onAppear {
+                suspendHeroPlayback()
+                isPresented = true
+            }
+            .userActivity(
+                MediaHandoffActivityBridge.playbackActivityType,
+                isActive: FeatureFlagRegistry.shared.isEnabled(.handoffContinuity) && viewModel?.phase == .ready
+            ) { activity in
+                configurePlaybackHandoffActivity(activity)
+            }
+            .onDisappear {
+                handlePlayerDisappear()
+            }
+            .task {
+                await startPlaybackTask()
+            }
+            .onChange(of: versionChoice.prompt?.id) { _, id in
+                if id != nil { viewModel?.setPaused(true) }
+                if id != nil, !orientation.isPlaybackActive { showedPrePlayChooser = true }
+            }
+            .alert("Couldn't load versions", isPresented: $versionChoiceFailed) {
+                Button("Close player") { dismiss() }
+            } message: {
+                Text(versionChoiceFailureMessage)
+            }
+            .plozzSheet(isPresented: $presentsStreamingQuality) {
+                if let viewModel { PlozziOSStreamingQualitySheet(viewModel: viewModel) }
+            }
+            .plozzSheet(isPresented: $presentsVersions) {
+                PlozziOSPlayerVersionSheet(
+                    item: versionItem, mediaSourceID: viewModel?.currentMediaSourceID,
+                    onlySDR: false,
+                    onSelect: switchVersion
+                )
+            }
+            .plozzSheet(isPresented: $presentsEnhancementTools) {
+                enhancementToolsSheetContent
+            }
+            .onChange(of: viewModel?.showBringUpSpinner) { _, _ in presentSDRNoticeIfReady() }
+            .onChange(of: viewModel?.streamingUsesSDRConversion) { _, _ in presentSDRNoticeIfReady() }
+            .onChange(of: viewModel?.phase) { _, phase in
+                guard phase == .ready, usesStreamingQuality else { return }
+                let actual = resolvedStreamingConnection()
+                if actual != streamingConnection {
+                    streamingConnection = actual
+                    viewModel?.changeStreamingOptions(appModel.settings.playback.settings.streaming.options(for: actual))
+                }
+            }
+            .onChange(of: viewModel?.pendingNextEpisode?.id) { _, nextID in
+                handlePendingNextEpisodeChange(nextID)
+            }
+            .onChange(of: viewModel?.pendingContinueWatching?.stablePresentationID) { _, nextID in
+                handlePendingContinueWatchingChange(nextID)
+            }
+            .onChange(of: viewModel?.pendingPlaylistSelection?.index) { _, index in
+                handlePendingPlaylistSelectionChange(index)
+            }
+    }
+
+    @ViewBuilder
+    private var playerStageContent: some View {
         ZStack {
             Color.black.ignoresSafeArea()
 
@@ -124,61 +195,7 @@ struct PlozziOSPlayerView: View {
                 if versionChoice.prompt == nil, viewModel.phase == .ready, !viewModel.showBringUpSpinner,
                    (!viewModel.isDiscMenuPlayback ||
                     viewModel.videoEngine.discMenu.map({ !$0.presentsMenu }) ?? true) {
-                    let currentItem = activeItem ?? request.item
-                    PlayerEnhancementOverlay(
-                        mediaID: currentItem.id,
-                        mediaTitle: currentItem.title,
-                        currentTime: viewModel.controls.currentSeconds,
-                        isPaused: viewModel.controls.intendsPause,
-                        onSetPlaybackSpeed: { speed in
-                            viewModel.setPlaybackSpeed(speed)
-                        },
-                        duration: viewModel.controls.duration,
-                        seriesID: currentItem.seriesID,
-                        onSeekBy: { delta in
-                            let target = max(0, viewModel.controls.currentSeconds + delta)
-                            Task { @MainActor in await viewModel.seek(to: target) }
-                        },
-                        onSeekTo: { target in
-                            Task { @MainActor in await viewModel.seek(to: max(0, target)) }
-                        },
-                        onTogglePlayPause: {
-                            viewModel.togglePlayPause()
-                        }
-                    )
-                    .id(playerIdentity)
-                    PlozziOSPlayerControlsOverlay(
-                        viewModel: viewModel,
-                        keyboardActions: keyboardActions,
-                        hasVersions: PlayerVersionSelection.versions(for: versionItem).count > 1,
-                        versionsPresented: presentsVersions,
-                        onShowVersions: { presentsVersions = true },
-                        onClose: { dismiss() }
-                    )
-                    .id(playerIdentity)
-                    VStack {
-                        HStack {
-                            if appModel.settings.diagnostics.settings.isEnabled {
-                                DiagnosticsConsoleView(mode: .hud)
-                                    .allowsHitTesting(false)
-                            }
-                            Spacer()
-                            Button {
-                                presentsEnhancementTools = true
-                            } label: {
-                                Label("增强", systemImage: "slider.horizontal.3")
-                                    .font(.caption.weight(.semibold))
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 6)
-                                    .background(.ultraThinMaterial, in: Capsule())
-                            }
-                            .foregroundStyle(.white)
-                            .accessibilityLabel("播放增强工具")
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.top, 56)
-                        Spacer()
-                    }
+                    playerReadyOverlays(viewModel: viewModel)
                 } else if versionChoice.prompt == nil {
                     closeButton
                 }
@@ -190,296 +207,333 @@ struct PlozziOSPlayerView: View {
                     .transition(.opacity)
             }
         }
-        // The portrait pre-play list fades to black before the player rotates.
-        .animation(orientation.isPlaybackActive ? nil : .easeInOut(duration: 0.2), value: versionChoice.prompt?.id)
-        .overlay { loadingOverlay }
-        .statusBarHidden()
-        .playerTouchLevelSession(isActive: viewModel?.externalPlaybackRouteName == nil)
-        .overlay(alignment: .top) {
-            TransientStatusView(presenter: playbackStatus)
-                .padding(.top, 60)
-        }
-        .onAppear {
-            suspendHeroPlayback()
-            isPresented = true
-        }
-        .onDisappear {
-            if let viewModel {
-                recordHistorySnapshot(for: activeItem ?? request.item, viewModel: viewModel)
-            }
-            isPresented = false
-            keyboardActions.clear()
-            versionChoice.cancel()
-            playbackStatus.dismiss()
-            handoffTask?.cancel()
-            handoffTask = nil
-            // Explicitly drop the player once the cover is gone. A
-            // `PlayerViewModel` owns an engine, decoders and buffers, so leaving
-            // it to whenever SwiftUI decides to release the view's `@State` is
-            // not good enough: device logs showed eight presentations produce
-            // eight inits and zero deinits, so every player ever opened was
-            // still resident. Releasing our reference here makes the lifetime
-            // match the presentation.
-            let outgoing = viewModel
-            viewModel = nil
-            let heroOwner = heroPlaybackOwner
-            let heroController = trailerController
-            heroPlaybackOwner = nil
-            Task { @MainActor in
-                if let outgoing { await outgoing.stop() }
-                if let heroOwner { heroController.resumeAfterPlayback(owner: heroOwner) }
-            }
+    }
 
-        }
-        .task {
-            ExternalPlaybackRuntime.shared.beginPlaybackIntent(context: appModel.externalPlaybackContext())
-            suspendHeroPlayback()
-            let session = playbackSession ?? appModel.makePlaybackSession()
-            playbackSession = session
-            let item: MediaItem
-            do {
-                if let activeItem {
-                    item = activeItem
-                } else if request.hasResolvedLinkSource {
-                    item = request.item
-                } else {
-                    item = try await prepareVersion(request.item, session: session)
+    @ViewBuilder
+    private func playerReadyOverlays(viewModel: PlayerViewModel) -> some View {
+        let currentItem = activeItem ?? request.item
+        PlayerEnhancementOverlay(
+            mediaID: currentItem.id,
+            mediaTitle: currentItem.title,
+            currentTime: viewModel.controls.currentSeconds,
+            isPaused: viewModel.controls.intendsPause,
+            onSetPlaybackSpeed: { speed in
+                viewModel.setPlaybackSpeed(speed)
+            },
+            duration: viewModel.controls.duration,
+            seriesID: currentItem.seriesID,
+            onSeekBy: { delta in
+                guard delta.isFinite else { return }
+                let dur = viewModel.controls.duration
+                let raw = viewModel.controls.currentSeconds + delta
+                let clamped = (dur.isFinite && dur > 0) ? min(dur, max(0, raw)) : max(0, raw)
+                Task { @MainActor in await viewModel.seek(to: clamped) }
+            },
+            onSeekTo: { target in
+                guard target.isFinite else { return }
+                let dur = viewModel.controls.duration
+                let clamped = (dur.isFinite && dur > 0) ? min(dur, max(0, target)) : max(0, target)
+                Task { @MainActor in await viewModel.seek(to: clamped) }
+            },
+            onTogglePlayPause: {
+                viewModel.togglePlayPause()
+            }
+        )
+        .id(playerIdentity)
+        PlozziOSPlayerControlsOverlay(
+            viewModel: viewModel,
+            keyboardActions: keyboardActions,
+            hasVersions: PlayerVersionSelection.versions(for: versionItem).count > 1,
+            versionsPresented: presentsVersions,
+            onShowVersions: { presentsVersions = true },
+            onClose: { dismiss() }
+        )
+        .id(playerIdentity)
+        VStack {
+            HStack {
+                if appModel.settings.diagnostics.settings.isEnabled {
+                    DiagnosticsConsoleView(mode: .hud)
+                        .allowsHitTesting(false)
                 }
-                activeItem = item
+                Spacer()
+                Button {
+                    presentsEnhancementTools = true
+                } label: {
+                    Label("增强", systemImage: "slider.horizontal.3")
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(.ultraThinMaterial, in: Capsule())
+                }
+                .foregroundStyle(.white)
+                .accessibilityLabel("播放增强工具")
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 56)
+            Spacer()
+        }
+    }
+
+    @ViewBuilder
+    private var enhancementToolsSheetContent: some View {
+        let item = activeItem ?? request.item
+        PlozziOSPlayerToolsSheet(
+            mediaID: item.id,
+            mediaTitle: item.title,
+            currentTime: viewModel?.controls.currentSeconds ?? 0,
+            duration: viewModel?.controls.duration ?? 0,
+            onSeekTo: { seconds in
+                guard let vm = viewModel else { return }
+                Task { @MainActor in await vm.seek(to: max(0, seconds)) }
+            },
+            onDismiss: { presentsEnhancementTools = false }
+        )
+        .presentationDetents([.medium, .large])
+    }
+
+    private func configurePlaybackHandoffActivity(_ activity: NSUserActivity) {
+        let item = activeItem ?? request.item
+        let payload = MediaHandoffPayload(
+            mediaID: item.id,
+            title: item.title,
+            mediaURL: nil,
+            positionSeconds: viewModel?.controls.currentSeconds ?? 0,
+            durationSeconds: viewModel?.controls.duration ?? 0,
+            sourceName: item.sourceAccountID ?? "媒体库",
+            sourceKind: "plozz"
+        )
+        let built = MediaHandoffActivityBridge.makePlaybackActivity(for: payload)
+        activity.title = built.title
+        activity.isEligibleForHandoff = true
+        activity.userInfo = built.userInfo
+        activity.requiredUserInfoKeys = built.requiredUserInfoKeys
+    }
+
+    private func handlePlayerDisappear() {
+        if let viewModel {
+            recordHistorySnapshot(for: activeItem ?? request.item, viewModel: viewModel)
+        }
+        isPresented = false
+        keyboardActions.clear()
+        versionChoice.cancel()
+        playbackStatus.dismiss()
+        handoffTask?.cancel()
+        handoffTask = nil
+        let outgoing = viewModel
+        viewModel = nil
+        let heroOwner = heroPlaybackOwner
+        let heroController = trailerController
+        heroPlaybackOwner = nil
+        Task { @MainActor in
+            if let outgoing { await outgoing.stop() }
+            if let heroOwner { heroController.resumeAfterPlayback(owner: heroOwner) }
+        }
+    }
+
+    @MainActor
+    private func startPlaybackTask() async {
+        ExternalPlaybackRuntime.shared.beginPlaybackIntent(context: appModel.externalPlaybackContext())
+        suspendHeroPlayback()
+        let session = playbackSession ?? appModel.makePlaybackSession()
+        playbackSession = session
+        let item: MediaItem
+        do {
+            if let activeItem {
+                item = activeItem
+            } else if request.hasResolvedLinkSource {
+                item = request.item
+            } else {
+                item = try await prepareVersion(request.item, session: session)
+            }
+            activeItem = item
+        } catch is CancellationError {
+            if isPresented { dismiss() }
+            return
+        } catch {
+            showVersionChoiceFailure(error)
+            return
+        }
+        if showedPrePlayChooser {
+            showedPrePlayChooser = false
+            try? await Task.sleep(for: .milliseconds(220))
+            guard !Task.isCancelled, isPresented, isCurrentPlaybackSession else { return }
+        }
+        guard usesStreamingQuality else {
+            if viewModel == nil {
+                if await openExternalPlayer(item: item) { return }
+                guard !Task.isCancelled, isPresented, isCurrentPlaybackSession else { return }
+                orientation.beginPlayback()
+                viewModel = makeViewModel(item: item, startPosition: request.startPosition)
+                PlozziOSScreenshotSeed.freezeIfRequested(viewModel)
+            }
+            return
+        }
+        for await network in PlozziOSStreamingNetwork.updates() {
+            guard !Task.isCancelled, appModel.isCurrentPlaybackSession(session) else { return }
+            streamingNetwork = network
+            let connection = resolvedStreamingConnection()
+            if viewModel == nil {
+                streamingConnection = connection
+                if await openExternalPlayer(
+                    item: item,
+                    streamingOptions: appModel.settings.playback.settings.streaming.options(for: connection)
+                ) { return }
+                guard !Task.isCancelled, isPresented, isCurrentPlaybackSession else { return }
+                orientation.beginPlayback()
+                viewModel = makeViewModel(item: item, startPosition: request.startPosition)
+                PlozziOSScreenshotSeed.freezeIfRequested(viewModel)
+            } else if streamingConnection != connection {
+                streamingConnection = connection
+                viewModel?.changeStreamingOptions(appModel.settings.playback.settings.streaming.options(for: connection))
+            }
+        }
+    }
+
+    private func handlePendingNextEpisodeChange(_ nextID: String?) {
+        guard nextID != nil,
+              let outgoing = viewModel,
+              let candidate = outgoing.pendingNextEpisode,
+              handoffTask == nil else {
+            return
+        }
+        let previousCancellation = versionChoice.lastPromptCancelledByViewer
+        handoffTask = Task { @MainActor in
+            let next: MediaItem
+            do {
+                guard let session = playbackSession else { throw CancellationError() }
+                next = try await prepareVersion(candidate, session: session)
             } catch is CancellationError {
+                handoffTask = nil
+                if versionChoice.lastPromptCancelledByViewer != previousCancellation, !Task.isCancelled,
+                   isPresented, isCurrentPlaybackSession, viewModel === outgoing,
+                   outgoing.restoreUpNextAfterCancelledChoice() { return }
                 if isPresented { dismiss() }
                 return
             } catch {
+                handoffTask = nil
                 showVersionChoiceFailure(error)
                 return
             }
-            if showedPrePlayChooser {
-                showedPrePlayChooser = false
-                // Let the portrait chooser finish fading before the player rotates.
-                try? await Task.sleep(for: .milliseconds(220))
-                guard !Task.isCancelled, isPresented, isCurrentPlaybackSession else { return }
-            }
-            guard usesStreamingQuality else {
-                if viewModel == nil {
-                    if await openExternalPlayer(item: item) { return }
-                    guard !Task.isCancelled, isPresented, isCurrentPlaybackSession else { return }
-                    orientation.beginPlayback()
-                    viewModel = makeViewModel(item: item, startPosition: request.startPosition)
-                    PlozziOSScreenshotSeed.freezeIfRequested(viewModel)
-                }
+            let prefetched = await outgoing.prepareEpisodeHandoff(to: next)
+            guard !Task.isCancelled, isPresented, isCurrentPlaybackSession else {
+                await outgoing.discardEpisodeHandoff(prefetched)
+                handoffTask = nil
                 return
             }
-            for await network in PlozziOSStreamingNetwork.updates() {
-                guard !Task.isCancelled, appModel.isCurrentPlaybackSession(session) else { return }
-                streamingNetwork = network
-                let connection = resolvedStreamingConnection()
-                if viewModel == nil {
-                    streamingConnection = connection
-                    if await openExternalPlayer(
-                        item: item,
-                        streamingOptions: appModel.settings.playback.settings.streaming.options(for: connection)
-                    ) { return }
-                    guard !Task.isCancelled, isPresented, isCurrentPlaybackSession else { return }
-                    orientation.beginPlayback()
-                    viewModel = makeViewModel(item: item, startPosition: request.startPosition)
-                    PlozziOSScreenshotSeed.freezeIfRequested(viewModel)
-                } else if streamingConnection != connection {
-                    streamingConnection = connection
-                    viewModel?.changeStreamingOptions(appModel.settings.playback.settings.streaming.options(for: connection))
-                }
-            }
-        }
-        .onChange(of: versionChoice.prompt?.id) { _, id in
-            if id != nil { viewModel?.setPaused(true) }
-            if id != nil, !orientation.isPlaybackActive { showedPrePlayChooser = true }
-        }
-        .alert("Couldn't load versions", isPresented: $versionChoiceFailed) {
-            Button("Close player") { dismiss() }
-        } message: {
-            Text(versionChoiceFailureMessage)
-        }
-        .plozzSheet(isPresented: $presentsStreamingQuality) {
-            if let viewModel { PlozziOSStreamingQualitySheet(viewModel: viewModel) }
-        }
-        .plozzSheet(isPresented: $presentsVersions) {
-            PlozziOSPlayerVersionSheet(
-                item: versionItem, mediaSourceID: viewModel?.currentMediaSourceID,
-                onlySDR: false,
-                onSelect: switchVersion
-            )
-        }
-        .plozzSheet(isPresented: $presentsEnhancementTools) {
-            let item = activeItem ?? request.item
-            PlozziOSPlayerToolsSheet(
-                mediaID: item.id,
-                mediaTitle: item.title,
-                currentTime: viewModel?.controls.currentSeconds ?? 0,
-                duration: viewModel?.controls.duration ?? 0,
-                onSeekTo: { seconds in
-                    guard let vm = viewModel else { return }
-                    Task { @MainActor in await vm.seek(to: max(0, seconds)) }
-                },
-                onDismiss: { presentsEnhancementTools = false }
-            )
-            .presentationDetents([.medium, .large])
-        }
-        .onChange(of: viewModel?.showBringUpSpinner) { _, _ in presentSDRNoticeIfReady() }
-        .onChange(of: viewModel?.streamingUsesSDRConversion) { _, _ in presentSDRNoticeIfReady() }
-        .onChange(of: viewModel?.phase) { _, phase in
-            guard phase == .ready, usesStreamingQuality else { return }
-            let actual = resolvedStreamingConnection()
-            if actual != streamingConnection {
-                streamingConnection = actual
-                viewModel?.changeStreamingOptions(appModel.settings.playback.settings.streaming.options(for: actual))
-            }
-        }
-        .onChange(of: viewModel?.pendingNextEpisode?.id) { _, nextID in
-            guard nextID != nil,
-                  let outgoing = viewModel,
-                  let candidate = outgoing.pendingNextEpisode,
-                  handoffTask == nil else {
+            recordHistorySnapshot(for: activeItem ?? request.item, viewModel: outgoing)
+            await outgoing.stop(advancingTo: candidate)
+            guard !Task.isCancelled, isPresented, viewModel === outgoing,
+                  isCurrentPlaybackSession else {
+                handoffTask = nil
+                await outgoing.discardEpisodeHandoff(prefetched)
                 return
             }
-            let previousCancellation = versionChoice.lastPromptCancelledByViewer
-            handoffTask = Task { @MainActor in
-                let next: MediaItem
-                do {
-                    guard let session = playbackSession else { throw CancellationError() }
-                    next = try await prepareVersion(candidate, session: session)
-                } catch is CancellationError {
-                    handoffTask = nil
-                    if versionChoice.lastPromptCancelledByViewer != previousCancellation, !Task.isCancelled,
-                       isPresented, isCurrentPlaybackSession, viewModel === outgoing,
-                       outgoing.restoreUpNextAfterCancelledChoice() { return }
-                    if isPresented { dismiss() }
-                    return
-                } catch {
-                    handoffTask = nil
-                    showVersionChoiceFailure(error)
-                    return
-                }
-                let prefetched = await outgoing.prepareEpisodeHandoff(to: next)
-                guard !Task.isCancelled, isPresented, isCurrentPlaybackSession else {
-                    await outgoing.discardEpisodeHandoff(prefetched)
-                    handoffTask = nil
-                    return
-                }
-                recordHistorySnapshot(for: activeItem ?? request.item, viewModel: outgoing)
-                await outgoing.stop(advancingTo: candidate)
-                guard !Task.isCancelled, isPresented, viewModel === outgoing,
-                      isCurrentPlaybackSession else {
-                    handoffTask = nil
-                    await outgoing.discardEpisodeHandoff(prefetched)
-                    return
-                }
-                activePlaylist = nil
-                let incoming = makeViewModel(
-                    item: next,
-                    startPosition: 0,
-                    adoptedResolved: prefetched
-                )
-                guard !Task.isCancelled, isPresented else {
-                    await incoming.stop()
-                    return
-                }
-                viewModel = incoming
-                activeItem = next
-                playerIdentity = UUID()
-                handoffTask = nil
+            activePlaylist = nil
+            let incoming = makeViewModel(
+                item: next,
+                startPosition: 0,
+                adoptedResolved: prefetched
+            )
+            guard !Task.isCancelled, isPresented else {
+                await incoming.stop()
+                return
             }
+            viewModel = incoming
+            activeItem = next
+            playerIdentity = UUID()
+            handoffTask = nil
         }
-        // A title picked in the player's Continue Watching tab.
-        // Stopping the current title saves its position; the picked one starts
-        // at its own resume point, on its own server.
-        .onChange(of: viewModel?.pendingContinueWatching?.stablePresentationID) { _, nextID in
-            guard nextID != nil,
-                  let outgoing = viewModel,
-                  let candidate = outgoing.pendingContinueWatching,
-                  handoffTask == nil else { return }
-            handoffTask = Task { @MainActor in
-                let next: MediaItem
-                let nextProvider: any MediaProvider
-                do {
-                    guard let session = playbackSession else { throw CancellationError() }
-                    guard let candidateProvider = appModel.provider(for: candidate) else {
-                        throw AppError.invalidResponse
-                    }
-                    next = try await prepareVersion(candidate, session: session, using: candidateProvider)
-                    guard let resolvedProvider = appModel.provider(for: next) else {
-                        throw AppError.invalidResponse
-                    }
-                    nextProvider = resolvedProvider
-                } catch is CancellationError {
-                    handoffTask = nil
-                    if isPresented { dismiss() }
-                    return
-                } catch {
-                    outgoing.cancelContinueWatchingSelection()
-                    handoffTask = nil
-                    showVersionChoiceFailure(error)
-                    return
+    }
+
+    private func handlePendingContinueWatchingChange(_ nextID: String?) {
+        guard nextID != nil,
+              let outgoing = viewModel,
+              let candidate = outgoing.pendingContinueWatching,
+              handoffTask == nil else { return }
+        handoffTask = Task { @MainActor in
+            let next: MediaItem
+            let nextProvider: any MediaProvider
+            do {
+                guard let session = playbackSession else { throw CancellationError() }
+                guard let candidateProvider = appModel.provider(for: candidate) else {
+                    throw AppError.invalidResponse
                 }
-                recordHistorySnapshot(for: activeItem ?? request.item, viewModel: outgoing)
-                await outgoing.stop()
-                guard !Task.isCancelled, isPresented, viewModel === outgoing,
-                      isCurrentPlaybackSession else {
-                    handoffTask = nil
-                    return
+                next = try await prepareVersion(candidate, session: session, using: candidateProvider)
+                guard let resolvedProvider = appModel.provider(for: next) else {
+                    throw AppError.invalidResponse
                 }
-                activePlaylist = nil
-                switchedProvider = nextProvider
-                let incoming = makeViewModel(item: next, startPosition: next.resumePosition ?? 0)
-                guard !Task.isCancelled, isPresented else {
-                    await incoming.stop()
-                    return
-                }
-                viewModel = incoming
-                activeItem = next
-                playerIdentity = UUID()
+                nextProvider = resolvedProvider
+            } catch is CancellationError {
                 handoffTask = nil
+                if isPresented { dismiss() }
+                return
+            } catch {
+                outgoing.cancelContinueWatchingSelection()
+                handoffTask = nil
+                showVersionChoiceFailure(error)
+                return
             }
+            recordHistorySnapshot(for: activeItem ?? request.item, viewModel: outgoing)
+            await outgoing.stop()
+            guard !Task.isCancelled, isPresented, viewModel === outgoing,
+                  isCurrentPlaybackSession else {
+                handoffTask = nil
+                return
+            }
+            activePlaylist = nil
+            switchedProvider = nextProvider
+            let incoming = makeViewModel(item: next, startPosition: next.resumePosition ?? 0)
+            guard !Task.isCancelled, isPresented else {
+                await incoming.stop()
+                return
+            }
+            viewModel = incoming
+            activeItem = next
+            playerIdentity = UUID()
+            handoffTask = nil
         }
-        .onChange(of: viewModel?.pendingPlaylistSelection?.index) { _, index in
-            guard let index, let playlist = activePlaylist,
-                  let outgoing = viewModel,
-                  let next = outgoing.pendingPlaylistSelection?.item,
-                  handoffTask == nil else { return }
-            let previousCancellation = versionChoice.lastPromptCancelledByViewer
-            handoffTask = Task { @MainActor in
-                let selected: MediaItem
-                do {
-                    guard let session = playbackSession else { throw CancellationError() }
-                    selected = try await prepareVersion(next, session: session)
-                } catch is CancellationError {
-                    handoffTask = nil
-                    if versionChoice.lastPromptCancelledByViewer != previousCancellation, !Task.isCancelled,
-                       isPresented, isCurrentPlaybackSession, viewModel === outgoing,
-                       outgoing.restoreUpNextAfterCancelledChoice() { return }
-                    if isPresented { dismiss() }
-                    return
-                } catch {
-                    handoffTask = nil
-                    showVersionChoiceFailure(error)
-                    return
-                }
-                guard !Task.isCancelled, isPresented, isCurrentPlaybackSession, viewModel === outgoing else {
-                    handoffTask = nil
-                    return
-                }
-                recordHistorySnapshot(for: activeItem ?? request.item, viewModel: outgoing)
-                await outgoing.stop()
-                guard !Task.isCancelled, isPresented, viewModel === outgoing,
-                      isCurrentPlaybackSession else {
-                    handoffTask = nil
-                    return
-                }
-                playlist.advance(to: index)
-                let incoming = makeViewModel(item: selected, startPosition: 0)
-                viewModel = incoming
-                activeItem = selected
-                playerIdentity = UUID()
+    }
+
+    private func handlePendingPlaylistSelectionChange(_ index: Int?) {
+        guard let index, let playlist = activePlaylist,
+              let outgoing = viewModel,
+              let next = outgoing.pendingPlaylistSelection?.item,
+              handoffTask == nil else { return }
+        let previousCancellation = versionChoice.lastPromptCancelledByViewer
+        handoffTask = Task { @MainActor in
+            let selected: MediaItem
+            do {
+                guard let session = playbackSession else { throw CancellationError() }
+                selected = try await prepareVersion(next, session: session)
+            } catch is CancellationError {
                 handoffTask = nil
+                if versionChoice.lastPromptCancelledByViewer != previousCancellation, !Task.isCancelled,
+                   isPresented, isCurrentPlaybackSession, viewModel === outgoing,
+                   outgoing.restoreUpNextAfterCancelledChoice() { return }
+                if isPresented { dismiss() }
+                return
+            } catch {
+                handoffTask = nil
+                showVersionChoiceFailure(error)
+                return
             }
+            guard !Task.isCancelled, isPresented, isCurrentPlaybackSession, viewModel === outgoing else {
+                handoffTask = nil
+                return
+            }
+            recordHistorySnapshot(for: activeItem ?? request.item, viewModel: outgoing)
+            await outgoing.stop()
+            guard !Task.isCancelled, isPresented, viewModel === outgoing,
+                  isCurrentPlaybackSession else {
+                handoffTask = nil
+                return
+            }
+            playlist.advance(to: index)
+            let incoming = makeViewModel(item: selected, startPosition: 0)
+            viewModel = incoming
+            activeItem = selected
+            playerIdentity = UUID()
+            handoffTask = nil
         }
     }
 
@@ -519,18 +573,34 @@ struct PlozziOSPlayerView: View {
     private func recordHistorySnapshot(for item: MediaItem, viewModel: PlayerViewModel) {
         let position = viewModel.controls.currentSeconds
         let duration = viewModel.controls.duration
-        PersonalMediaRecordsStore.shared.upsertHistory(
-            WatchHistoryEntry(
-                id: item.id,
-                title: item.title,
-                fileName: item.title,
-                sourceName: item.sourceAccountID ?? "媒体库",
-                sourceKind: "plozz",
-                category: .video,
-                positionSeconds: position.isFinite ? max(0, position) : 0,
-                durationSeconds: duration.isFinite ? max(0, duration) : 0
-            )
+        let safePos = position.isFinite ? max(0, position) : 0
+        let safeDur = duration.isFinite ? max(0, duration) : 0
+        guard safeDur > 0 || safePos > 0 else { return }
+        let entry = WatchHistoryEntry(
+            id: item.id,
+            title: item.title,
+            fileName: item.title,
+            sourceName: item.sourceAccountID ?? "媒体库",
+            sourceKind: "plozz",
+            category: .video,
+            positionSeconds: safePos,
+            durationSeconds: safeDur
         )
+        PersonalMediaRecordsStore.shared.upsertHistory(entry)
+        AppQuickActionsManager.shared.registerDefaultShortcuts(continueWatchingTitle: entry.title)
+        let widgetItems: [WidgetContinueWatchingItem] = PersonalMediaRecordsStore.shared.history.prefix(8).map { rec in
+            WidgetContinueWatchingItem(
+                id: rec.id,
+                title: rec.title,
+                subtitle: rec.fileName,
+                sourceName: rec.sourceName,
+                progress: rec.progressRatio,
+                remainingLabel: rec.remainingLabel,
+                deepLinkURL: URL(string: "plozz://tab/records"),
+                updatedAt: rec.lastWatchedAt
+            )
+        }
+        _ = try? ContinueWatchingWidgetSnapshotStore.shared.save(items: widgetItems)
     }
 
     private func openExternalPlayer(

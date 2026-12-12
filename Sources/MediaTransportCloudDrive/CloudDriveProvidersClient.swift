@@ -1,47 +1,13 @@
 import Foundation
 import MediaTransportCore
 
-/// Bounded thread-safe folder path -> remote ID cache used by ID-based cloud providers (123 Pan, Google Drive).
-private actor CloudDriveFolderIDCache {
-    private struct Entry {
-        let folderID: String
-        let cachedAt: Date
-    }
-
-    private var entries: [String: Entry] = [:]
-    private let ttl: TimeInterval
-    private let maxEntries: Int
-
-    init(ttl: TimeInterval = 180, maxEntries: Int = 512) {
-        self.ttl = ttl
-        self.maxEntries = maxEntries
-    }
-
-    func get(_ key: String) -> String? {
-        guard let entry = entries[key] else { return nil }
-        if Date().timeIntervalSince(entry.cachedAt) > ttl {
-            entries.removeValue(forKey: key)
-            return nil
-        }
-        return entry.folderID
-    }
-
-    func set(_ folderID: String, for key: String) {
-        if entries.count >= maxEntries, let oldest = entries.min(by: { $0.value.cachedAt < $1.value.cachedAt })?.key {
-            entries.removeValue(forKey: oldest)
-        }
-        entries[key] = Entry(folderID: folderID, cachedAt: Date())
-    }
-}
-
+/// Lock-free `ISO8601FormatStyle` parser avoiding per-entry `ISO8601DateFormatter` allocation (fixes B023).
 private func parseProviderISO8601Date(_ raw: String?) -> Date? {
     guard let raw, !raw.isEmpty else { return nil }
-    let fractional = ISO8601DateFormatter()
-    fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-    if let d = fractional.date(from: raw) { return d }
-    let standard = ISO8601DateFormatter()
-    standard.formatOptions = [.withInternetDateTime]
-    return standard.date(from: raw)
+    if let d = try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(raw) {
+        return d
+    }
+    return try? Date.ISO8601FormatStyle(includingFractionalSeconds: false).parse(raw)
 }
 
 private func encodePathSegmentsRFC3986(_ path: String) -> String {
@@ -62,21 +28,23 @@ private func applyExtraHeaders(_ tokens: CloudDriveTokens, to request: inout URL
 // MARK: - 123 Cloud Drive
 
 /// 123 Cloud Drive (123 云盘) Open API client with cursor pagination, business error checks,
-/// shared HTTP/2 pooling, retry/backoff, folder-ID caching, and request coalescing.
+/// O(depth) `CloudDriveFolderTrieCache` auto-populated on `list`, SHA-256 flight keys, and download URL validation.
 public struct Cloud123Client: CloudDriveBackendClient, Sendable {
     public let provider: CloudDriveProvider = .cloud123
     private let session: URLSession
     private let retryPolicy: CloudDriveRetryPolicy
-    private let folderIDCache = CloudDriveFolderIDCache()
+    private let folderTrie: CloudDriveFolderTrieCache
     private let listCoalescer = CloudDriveRequestCoalescer<String, [RemoteFileEntry]>()
     private let resolveCoalescer = CloudDriveRequestCoalescer<String, CloudDriveDownloadDescriptor>()
 
     public init(
         session: URLSession = CloudDriveHTTPPool.shared.apiSession,
-        retryPolicy: CloudDriveRetryPolicy = .default
+        retryPolicy: CloudDriveRetryPolicy = .default,
+        folderTrie: CloudDriveFolderTrieCache = CloudDriveFolderTrieCache()
     ) {
         self.session = session
         self.retryPolicy = retryPolicy
+        self.folderTrie = folderTrie
     }
 
     public func fetchUserDisplayName(tokens: CloudDriveTokens) async throws -> String? {
@@ -88,10 +56,22 @@ public struct Cloud123Client: CloudDriveBackendClient, Sendable {
 
     public func list(relativePath: String, rootPath: String, tokens: CloudDriveTokens) async throws -> [RemoteFileEntry] {
         let full = normalizedAbsolutePath(rootPath: rootPath, relativePath: relativePath)
-        let flightKey = "\(tokens.accessToken.hashValue)|\(full)"
+        let ns = CloudDriveCredentialFingerprint.make(for: tokens)
+        let flightKey = "\(ns)|\(full)"
         return try await listCoalescer.run(key: flightKey) {
-            let parentID = try await self.resolveDirectoryID(relativePath: relativePath, rootPath: rootPath, tokens: tokens)
-            return try await self.listByParentID(parentID, baseRelativePath: relativePath, tokens: tokens)
+            let parentID = try await self.resolveDirectoryID(
+                relativePath: relativePath,
+                rootPath: rootPath,
+                namespace: ns,
+                tokens: tokens
+            )
+            return try await self.listByParentID(
+                parentID,
+                baseRelativePath: relativePath,
+                parentAbsolutePath: full,
+                namespace: ns,
+                tokens: tokens
+            )
         }
     }
 
@@ -114,7 +94,8 @@ public struct Cloud123Client: CloudDriveBackendClient, Sendable {
         tokens: CloudDriveTokens
     ) async throws -> CloudDriveDownloadDescriptor {
         let full = normalizedAbsolutePath(rootPath: rootPath, relativePath: relativePath)
-        let flightKey = "\(tokens.accessToken.hashValue)|\(full)"
+        let ns = CloudDriveCredentialFingerprint.make(for: tokens)
+        let flightKey = "\(ns)|\(full)"
         return try await resolveCoalescer.run(key: flightKey) {
             let entry = try await self.stat(relativePath: relativePath, rootPath: rootPath, tokens: tokens)
             guard entry.kind == .file, let fileID = entry.stableFileID else {
@@ -124,10 +105,10 @@ public struct Cloud123Client: CloudDriveBackendClient, Sendable {
             comps.queryItems = [URLQueryItem(name: "fileId", value: fileID)]
             let json = try await self.getJSON(url: comps.url!, tokens: tokens)
             guard let data = json["data"] as? [String: Any],
-                  let downloadURLString = data["downloadUrl"] as? String,
-                  let downloadURL = URL(string: downloadURLString) else {
+                  let downloadURLString = data["downloadUrl"] as? String else {
                 throw MediaTransportError.protocolViolation(reason: "123 Pan downloadUrl missing")
             }
+            let downloadURL = try CloudDriveURLValidator.validateDownloadURL(downloadURLString, provider: "123 Pan")
             return CloudDriveDownloadDescriptor(
                 url: downloadURL,
                 byteSize: entry.size ?? 0,
@@ -138,33 +119,60 @@ public struct Cloud123Client: CloudDriveBackendClient, Sendable {
         }
     }
 
-    private func resolveDirectoryID(relativePath: String, rootPath: String, tokens: CloudDriveTokens) async throws -> String {
+    public func invalidateFolderCache(absolutePath: String? = nil, tokens: CloudDriveTokens? = nil) async {
+        if let tokens {
+            let ns = CloudDriveCredentialFingerprint.make(for: tokens)
+            if let absolutePath {
+                await folderTrie.invalidatePrefix(namespace: ns, absolutePath: absolutePath)
+            } else {
+                await folderTrie.invalidateNamespace(ns)
+            }
+        } else {
+            await folderTrie.removeAll()
+        }
+    }
+
+    private func resolveDirectoryID(
+        relativePath: String,
+        rootPath: String,
+        namespace: String,
+        tokens: CloudDriveTokens
+    ) async throws -> String {
         let full = normalizedAbsolutePath(rootPath: rootPath, relativePath: relativePath)
         if full == "/" { return "0" }
-        let cacheKeyPrefix = "\(tokens.accessToken.hashValue)|"
-        if let cached = await folderIDCache.get(cacheKeyPrefix + full) {
+        if let cached = await folderTrie.folderID(namespace: namespace, absolutePath: full) {
             return cached
         }
+
         let components = full.split(separator: "/").map(String.init)
         var currentID = "0"
-        var prefix = ""
+        var startIndex = 0
         var absPrefix = ""
-        for component in components {
+
+        if let deepest = await folderTrie.deepestCachedPrefix(namespace: namespace, absolutePath: full) {
+            startIndex = deepest.matchedCount
+            currentID = deepest.folderID
+            absPrefix = "/" + components.prefix(startIndex).joined(separator: "/")
+        }
+
+        for idx in startIndex..<components.count {
             try Task.checkCancellation()
-            absPrefix += "/\(component)"
-            if let hit = await folderIDCache.get(cacheKeyPrefix + absPrefix) {
-                currentID = hit
-                prefix = prefix.isEmpty ? component : "\(prefix)/\(component)"
-                continue
-            }
-            let children = try await listByParentID(currentID, baseRelativePath: prefix, tokens: tokens)
+            let component = components[idx]
+            let parentRel = components.prefix(idx).joined(separator: "/")
+            let children = try await listByParentID(
+                currentID,
+                baseRelativePath: parentRel,
+                parentAbsolutePath: absPrefix.isEmpty ? "/" : absPrefix,
+                namespace: namespace,
+                tokens: tokens
+            )
             guard let dir = children.first(where: { $0.kind == .directory && $0.name == component }),
                   let nextID = dir.stableFileID else {
                 throw MediaTransportError.transport(code: 404)
             }
-            await folderIDCache.set(nextID, for: cacheKeyPrefix + absPrefix)
+            absPrefix = absPrefix.isEmpty ? "/\(component)" : "\(absPrefix)/\(component)"
+            await folderTrie.set(folderID: nextID, namespace: namespace, absolutePath: absPrefix)
             currentID = nextID
-            prefix = prefix.isEmpty ? component : "\(prefix)/\(component)"
         }
         return currentID
     }
@@ -172,9 +180,12 @@ public struct Cloud123Client: CloudDriveBackendClient, Sendable {
     private func listByParentID(
         _ parentID: String,
         baseRelativePath: String,
+        parentAbsolutePath: String,
+        namespace: String,
         tokens: CloudDriveTokens
     ) async throws -> [RemoteFileEntry] {
         var collected: [RemoteFileEntry] = []
+        var discoveredFolders: [(name: String, folderID: String)] = []
         var lastFileId: Int64?
         var seenCursors: Set<Int64> = []
         let cleanBase = baseRelativePath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
@@ -206,6 +217,9 @@ public struct Cloud123Client: CloudDriveBackendClient, Sendable {
                 let rawETag = (item["etag"] as? String)?.trimmingCharacters(in: CharacterSet(charactersIn: "\" "))
                 let etag = rawETag.flatMap { $0.isEmpty ? nil : "\"\($0)\"" }
                 let mtime = parseProviderISO8601Date(item["updateAt"] as? String)
+                if isDir, let fileID, !fileID.isEmpty {
+                    discoveredFolders.append((name: name, folderID: fileID))
+                }
                 if let entry = try? RemoteFileEntry(
                     relativePath: rel,
                     kind: isDir ? .directory : .file,
@@ -223,6 +237,13 @@ public struct Cloud123Client: CloudDriveBackendClient, Sendable {
                 break
             }
             lastFileId = nextCursor
+        }
+        if !discoveredFolders.isEmpty {
+            await folderTrie.populateChildren(
+                namespace: namespace,
+                parentAbsolutePath: parentAbsolutePath,
+                children: discoveredFolders
+            )
         }
         return collected
     }
@@ -257,8 +278,8 @@ public struct Cloud123Client: CloudDriveBackendClient, Sendable {
 
 // MARK: - Guangya Cloud Drive
 
-/// Guangya Cloud Drive (光鸭云盘) Open API client with pagination, business error checking,
-/// HTTP/2 pooling, retry/backoff, and request coalescing.
+/// Guangya Cloud Drive (光鸭云盘) Open API client with cursor-loop protection (B024),
+/// business error checking, HTTP/2 pooling, retry/backoff, and request coalescing.
 public struct GuangyaCloudClient: CloudDriveBackendClient, Sendable {
     public let provider: CloudDriveProvider = .guangya
     private let session: URLSession
@@ -286,7 +307,7 @@ public struct GuangyaCloudClient: CloudDriveBackendClient, Sendable {
 
     public func list(relativePath: String, rootPath: String, tokens: CloudDriveTokens) async throws -> [RemoteFileEntry] {
         let full = normalizedAbsolutePath(rootPath: rootPath, relativePath: relativePath)
-        let flightKey = "\(tokens.accessToken.hashValue)|\(full)"
+        let flightKey = "\(CloudDriveCredentialFingerprint.make(for: tokens))|\(full)"
         return try await listCoalescer.run(key: flightKey) {
             try await self.performList(full: full, relativePath: relativePath, tokens: tokens)
         }
@@ -296,6 +317,7 @@ public struct GuangyaCloudClient: CloudDriveBackendClient, Sendable {
         let cleanBase = relativePath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         var collected: [RemoteFileEntry] = []
         var nextCursor: String?
+        var seenCursors: Set<String> = []
         var page = 1
 
         for _ in 0..<100 {
@@ -339,10 +361,11 @@ public struct GuangyaCloudClient: CloudDriveBackendClient, Sendable {
 
             let cursor = (data["next_cursor"] as? String) ?? (data["cursor"] as? String)
             let hasMore = (data["has_more"] as? Bool) ?? false
-            if let cursor, !cursor.isEmpty {
+            // Guard against repeating cursors causing infinite pagination loops (fixes B024).
+            if let cursor, !cursor.isEmpty, seenCursors.insert(cursor).inserted {
                 nextCursor = cursor
                 page += 1
-            } else if hasMore && !items.isEmpty {
+            } else if cursor == nil && hasMore && !items.isEmpty {
                 nextCursor = nil
                 page += 1
             } else {
@@ -371,7 +394,7 @@ public struct GuangyaCloudClient: CloudDriveBackendClient, Sendable {
         tokens: CloudDriveTokens
     ) async throws -> CloudDriveDownloadDescriptor {
         let full = normalizedAbsolutePath(rootPath: rootPath, relativePath: relativePath)
-        let flightKey = "\(tokens.accessToken.hashValue)|\(full)"
+        let flightKey = "\(CloudDriveCredentialFingerprint.make(for: tokens))|\(full)"
         return try await resolveCoalescer.run(key: flightKey) {
             let entry = try await self.stat(relativePath: relativePath, rootPath: rootPath, tokens: tokens)
             guard entry.kind == .file else {
@@ -390,10 +413,10 @@ public struct GuangyaCloudClient: CloudDriveBackendClient, Sendable {
             }
             let json = try await self.requestJSON(url: requestURL, tokens: tokens)
             let data = (json["data"] as? [String: Any]) ?? json
-            guard let urlStr = (data["url"] as? String) ?? (data["download_url"] as? String),
-                  let url = URL(string: urlStr) else {
+            guard let urlStr = (data["url"] as? String) ?? (data["download_url"] as? String) else {
                 throw MediaTransportError.protocolViolation(reason: "Guangya download URL missing")
             }
+            let url = try CloudDriveURLValidator.validateDownloadURL(urlStr, provider: "Guangya")
             return CloudDriveDownloadDescriptor(
                 url: url,
                 byteSize: entry.size ?? 0,
@@ -458,7 +481,7 @@ public struct OneDriveClient: CloudDriveBackendClient, Sendable {
 
     public func list(relativePath: String, rootPath: String, tokens: CloudDriveTokens) async throws -> [RemoteFileEntry] {
         let full = normalizedAbsolutePath(rootPath: rootPath, relativePath: relativePath)
-        let flightKey = "\(tokens.accessToken.hashValue)|\(full)"
+        let flightKey = "\(CloudDriveCredentialFingerprint.make(for: tokens))|\(full)"
         return try await listCoalescer.run(key: flightKey) {
             try await self.performList(full: full, relativePath: relativePath, tokens: tokens)
         }
@@ -507,13 +530,27 @@ public struct OneDriveClient: CloudDriveBackendClient, Sendable {
             }
             if let nextStr = json["@odata.nextLink"] as? String,
                seenLinks.insert(nextStr).inserted,
-               let parsed = URL(string: nextStr) {
+               let parsed = URL(string: nextStr),
+               Self.isTrustedGraphNextLink(parsed) {
                 nextURL = parsed
             } else {
                 nextURL = nil
             }
         }
         return collected
+    }
+
+    /// Validates OneDrive `@odata.nextLink` targets HTTPS on Microsoft Graph / SharePoint before sending Bearer token.
+    private static func isTrustedGraphNextLink(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "https",
+              let host = url.host?.lowercased() else {
+            return false
+        }
+        return host == "graph.microsoft.com"
+            || host.hasSuffix(".graph.microsoft.com")
+            || host.hasSuffix(".sharepoint.com")
+            || host == "graph.microsoft.us"
+            || host == "microsoftgraph.chinacloudapi.cn"
     }
 
     public func stat(relativePath: String, rootPath: String, tokens: CloudDriveTokens) async throws -> RemoteFileEntry {
@@ -533,12 +570,15 @@ public struct OneDriveClient: CloudDriveBackendClient, Sendable {
         let size = isDir ? nil : (item["size"] as? NSNumber)?.int64Value
         let rel = relativePath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         let mtime = parseProviderISO8601Date(item["lastModifiedDateTime"] as? String)
+        let rawETag = (item["eTag"] as? String)?.trimmingCharacters(in: CharacterSet(charactersIn: "\" "))
+        let etag = rawETag.flatMap { $0.isEmpty ? nil : "\"\($0)\"" }
         return try RemoteFileEntry(
             relativePath: rel.isEmpty ? "root" : rel,
             kind: isDir ? .directory : .file,
             size: size,
             modifiedAt: mtime,
-            stableFileID: item["id"] as? String
+            stableFileID: item["id"] as? String,
+            strongETag: etag
         )
     }
 
@@ -548,7 +588,7 @@ public struct OneDriveClient: CloudDriveBackendClient, Sendable {
         tokens: CloudDriveTokens
     ) async throws -> CloudDriveDownloadDescriptor {
         let full = normalizedAbsolutePath(rootPath: rootPath, relativePath: relativePath)
-        let flightKey = "\(tokens.accessToken.hashValue)|\(full)"
+        let flightKey = "\(CloudDriveCredentialFingerprint.make(for: tokens))|\(full)"
         return try await resolveCoalescer.run(key: flightKey) {
             guard full != "/" else {
                 throw MediaTransportError.invalidInput(reason: "cannot download OneDrive root directory")
@@ -558,16 +598,19 @@ public struct OneDriveClient: CloudDriveBackendClient, Sendable {
                 throw MediaTransportError.invalidInput(reason: "invalid OneDrive item URL")
             }
             let item = try await self.getJSON(url: url, tokens: tokens)
-            guard let downloadStr = item["@microsoft.graph.downloadUrl"] as? String,
-                  let downloadURL = URL(string: downloadStr) else {
+            guard let downloadStr = item["@microsoft.graph.downloadUrl"] as? String else {
                 throw MediaTransportError.protocolViolation(reason: "OneDrive downloadUrl missing")
             }
+            let downloadURL = try CloudDriveURLValidator.validateDownloadURL(downloadStr, provider: "OneDrive")
             let size = (item["size"] as? NSNumber)?.int64Value ?? 0
+            let rawETag = (item["eTag"] as? String)?.trimmingCharacters(in: CharacterSet(charactersIn: "\" "))
+            let etag = rawETag.flatMap { $0.isEmpty ? nil : "\"\($0)\"" }
             return CloudDriveDownloadDescriptor(
                 url: downloadURL,
                 byteSize: size,
                 headers: tokens.extraHeaders,
-                expiresAt: Date().addingTimeInterval(3000)
+                expiresAt: Date().addingTimeInterval(3000),
+                etag: etag
             )
         }
     }
@@ -589,22 +632,24 @@ public struct OneDriveClient: CloudDriveBackendClient, Sendable {
 
 // MARK: - Google Drive
 
-/// Google Drive API v3 client with targeted folder resolution, `nextPageToken` pagination,
-/// HTTP/2 pooling, retry/backoff, and request coalescing.
+/// Google Drive API v3 client with O(depth) `CloudDriveFolderTrieCache` (auto-populated from `list`),
+/// targeted single-item `stat()` query (B026), `nextPageToken` pagination, and request coalescing.
 public struct GoogleDriveClient: CloudDriveBackendClient, Sendable {
     public let provider: CloudDriveProvider = .googleDrive
     private let session: URLSession
     private let retryPolicy: CloudDriveRetryPolicy
-    private let folderIDCache = CloudDriveFolderIDCache()
+    private let folderTrie: CloudDriveFolderTrieCache
     private let listCoalescer = CloudDriveRequestCoalescer<String, [RemoteFileEntry]>()
     private let resolveCoalescer = CloudDriveRequestCoalescer<String, CloudDriveDownloadDescriptor>()
 
     public init(
         session: URLSession = CloudDriveHTTPPool.shared.apiSession,
-        retryPolicy: CloudDriveRetryPolicy = .default
+        retryPolicy: CloudDriveRetryPolicy = .default,
+        folderTrie: CloudDriveFolderTrieCache = CloudDriveFolderTrieCache()
     ) {
         self.session = session
         self.retryPolicy = retryPolicy
+        self.folderTrie = folderTrie
     }
 
     public func fetchUserDisplayName(tokens: CloudDriveTokens) async throws -> String? {
@@ -616,24 +661,71 @@ public struct GoogleDriveClient: CloudDriveBackendClient, Sendable {
 
     public func list(relativePath: String, rootPath: String, tokens: CloudDriveTokens) async throws -> [RemoteFileEntry] {
         let full = normalizedAbsolutePath(rootPath: rootPath, relativePath: relativePath)
-        let flightKey = "\(tokens.accessToken.hashValue)|\(full)"
+        let ns = CloudDriveCredentialFingerprint.make(for: tokens)
+        let flightKey = "\(ns)|\(full)"
         return try await listCoalescer.run(key: flightKey) {
-            let folderID = try await self.resolveFolderID(relativePath: relativePath, rootPath: rootPath, tokens: tokens)
-            return try await self.listChildren(folderID: folderID, baseRelativePath: relativePath, tokens: tokens)
+            let folderID = try await self.resolveFolderID(
+                relativePath: relativePath,
+                rootPath: rootPath,
+                namespace: ns,
+                tokens: tokens
+            )
+            return try await self.listChildren(
+                folderID: folderID,
+                baseRelativePath: relativePath,
+                parentAbsolutePath: full,
+                namespace: ns,
+                tokens: tokens
+            )
         }
     }
 
+    /// Targeted single-item Drive query avoiding full-parent pagination on huge folders (fixes B026).
     public func stat(relativePath: String, rootPath: String, tokens: CloudDriveTokens) async throws -> RemoteFileEntry {
         let trimmed = relativePath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         if trimmed.isEmpty {
-            return try RemoteFileEntry(relativePath: "root", kind: .directory)
+            return try RemoteFileEntry(relativePath: "root", kind: .directory, stableFileID: "root")
         }
+        let ns = CloudDriveCredentialFingerprint.make(for: tokens)
         let parent = parentRelativePath(of: trimmed)
-        let items = try await list(relativePath: parent, rootPath: rootPath, tokens: tokens)
-        guard let found = items.first(where: { $0.relativePath == trimmed }) else {
+        let parentID = try await resolveFolderID(relativePath: parent, rootPath: rootPath, namespace: ns, tokens: tokens)
+        let itemName = String(trimmed.split(separator: "/").last ?? "")
+        let escapedParent = Self.escapeDriveQueryLiteral(parentID)
+        let escapedName = Self.escapeDriveQueryLiteral(itemName)
+
+        var comps = URLComponents(string: "https://www.googleapis.com/drive/v3/files")!
+        comps.queryItems = [
+            URLQueryItem(
+                name: "q",
+                value: "'\(escapedParent)' in parents and name = '\(escapedName)' and trashed = false"
+            ),
+            URLQueryItem(name: "fields", value: "files(id,name,mimeType,size,modifiedTime,md5Checksum)"),
+            URLQueryItem(name: "pageSize", value: "1")
+        ]
+        let json = try await getJSON(url: comps.url!, tokens: tokens)
+        guard let files = json["files"] as? [[String: Any]], let item = files.first else {
             throw MediaTransportError.transport(code: 404)
         }
-        return found
+        let mime = item["mimeType"] as? String
+        let isDir = mime == "application/vnd.google-apps.folder"
+        let size: Int64? = isDir ? nil : ((item["size"] as? String).flatMap(Int64.init) ?? (item["size"] as? NSNumber)?.int64Value)
+        let mtime = parseProviderISO8601Date(item["modifiedTime"] as? String)
+        let rawMD5 = (item["md5Checksum"] as? String)?.trimmingCharacters(in: CharacterSet(charactersIn: "\" "))
+        let etag = rawMD5.flatMap { $0.isEmpty ? nil : "\"\($0)\"" }
+        let id = item["id"] as? String
+        if isDir, let id, !id.isEmpty {
+            let abs = normalizedAbsolutePath(rootPath: rootPath, relativePath: trimmed)
+            await folderTrie.set(folderID: id, namespace: ns, absolutePath: abs)
+        }
+        return try RemoteFileEntry(
+            relativePath: trimmed,
+            kind: isDir ? .directory : .file,
+            size: size,
+            modifiedAt: mtime,
+            stableFileID: id,
+            strongETag: etag,
+            mimeType: mime
+        )
     }
 
     public func resolveDownload(
@@ -642,7 +734,8 @@ public struct GoogleDriveClient: CloudDriveBackendClient, Sendable {
         tokens: CloudDriveTokens
     ) async throws -> CloudDriveDownloadDescriptor {
         let full = normalizedAbsolutePath(rootPath: rootPath, relativePath: relativePath)
-        let flightKey = "\(tokens.accessToken.hashValue)|\(full)"
+        let ns = CloudDriveCredentialFingerprint.make(for: tokens)
+        let flightKey = "\(ns)|\(full)"
         return try await resolveCoalescer.run(key: flightKey) {
             let entry = try await self.stat(relativePath: relativePath, rootPath: rootPath, tokens: tokens)
             guard entry.kind == .file, let fileID = entry.stableFileID else {
@@ -659,31 +752,53 @@ public struct GoogleDriveClient: CloudDriveBackendClient, Sendable {
                 url: url,
                 byteSize: entry.size ?? 0,
                 headers: headers,
-                expiresAt: tokens.expiresAt
+                expiresAt: tokens.expiresAt,
+                etag: entry.strongETag
             )
         }
     }
 
-    /// Resolves folder path segments using targeted single-item Drive queries (`pageSize=1`) with caching
-    /// instead of listing all files in every ancestor directory.
-    private func resolveFolderID(relativePath: String, rootPath: String, tokens: CloudDriveTokens) async throws -> String {
+    public func invalidateFolderCache(absolutePath: String? = nil, tokens: CloudDriveTokens? = nil) async {
+        if let tokens {
+            let ns = CloudDriveCredentialFingerprint.make(for: tokens)
+            if let absolutePath {
+                await folderTrie.invalidatePrefix(namespace: ns, absolutePath: absolutePath)
+            } else {
+                await folderTrie.invalidateNamespace(ns)
+            }
+        } else {
+            await folderTrie.removeAll()
+        }
+    }
+
+    /// Resolves folder path segments in O(depth) using the trie cache + targeted `pageSize=1` Drive queries.
+    private func resolveFolderID(
+        relativePath: String,
+        rootPath: String,
+        namespace: String,
+        tokens: CloudDriveTokens
+    ) async throws -> String {
         let full = normalizedAbsolutePath(rootPath: rootPath, relativePath: relativePath)
         if full == "/" { return "root" }
-        let cachePrefix = "\(tokens.accessToken.hashValue)|"
-        if let cached = await folderIDCache.get(cachePrefix + full) {
+        if let cached = await folderTrie.folderID(namespace: namespace, absolutePath: full) {
             return cached
         }
 
         let parts = full.split(separator: "/").map(String.init)
         var currentID = "root"
+        var startIndex = 0
         var absPrefix = ""
-        for part in parts {
+
+        if let deepest = await folderTrie.deepestCachedPrefix(namespace: namespace, absolutePath: full) {
+            startIndex = deepest.matchedCount
+            currentID = deepest.folderID
+            absPrefix = "/" + parts.prefix(startIndex).joined(separator: "/")
+        }
+
+        for idx in startIndex..<parts.count {
             try Task.checkCancellation()
+            let part = parts[idx]
             absPrefix += "/\(part)"
-            if let hit = await folderIDCache.get(cachePrefix + absPrefix) {
-                currentID = hit
-                continue
-            }
             let escapedParent = Self.escapeDriveQueryLiteral(currentID)
             let escapedName = Self.escapeDriveQueryLiteral(part)
             var comps = URLComponents(string: "https://www.googleapis.com/drive/v3/files")!
@@ -700,7 +815,7 @@ public struct GoogleDriveClient: CloudDriveBackendClient, Sendable {
             guard let nextID = files.first?["id"] as? String, !nextID.isEmpty else {
                 throw MediaTransportError.transport(code: 404)
             }
-            await folderIDCache.set(nextID, for: cachePrefix + absPrefix)
+            await folderTrie.set(folderID: nextID, namespace: namespace, absolutePath: absPrefix)
             currentID = nextID
         }
         return currentID
@@ -709,9 +824,12 @@ public struct GoogleDriveClient: CloudDriveBackendClient, Sendable {
     private func listChildren(
         folderID: String,
         baseRelativePath: String,
+        parentAbsolutePath: String,
+        namespace: String,
         tokens: CloudDriveTokens
     ) async throws -> [RemoteFileEntry] {
         var collected: [RemoteFileEntry] = []
+        var discoveredFolders: [(name: String, folderID: String)] = []
         var pageToken: String?
         var seenTokens: Set<String> = []
         let cleanBase = baseRelativePath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
@@ -737,16 +855,20 @@ public struct GoogleDriveClient: CloudDriveBackendClient, Sendable {
                 let mime = item["mimeType"] as? String
                 let isDir = mime == "application/vnd.google-apps.folder"
                 let rel = cleanBase.isEmpty ? name : "\(cleanBase)/\(name)"
-                let size = isDir ? nil : (item["size"] as? String).flatMap(Int64.init)
+                let size: Int64? = isDir ? nil : ((item["size"] as? String).flatMap(Int64.init) ?? (item["size"] as? NSNumber)?.int64Value)
                 let mtime = parseProviderISO8601Date(item["modifiedTime"] as? String)
                 let rawMD5 = (item["md5Checksum"] as? String)?.trimmingCharacters(in: CharacterSet(charactersIn: "\" "))
                 let etag = rawMD5.flatMap { $0.isEmpty ? nil : "\"\($0)\"" }
+                let id = item["id"] as? String
+                if isDir, let id, !id.isEmpty {
+                    discoveredFolders.append((name: name, folderID: id))
+                }
                 if let entry = try? RemoteFileEntry(
                     relativePath: rel,
                     kind: isDir ? .directory : .file,
                     size: size,
                     modifiedAt: mtime,
-                    stableFileID: item["id"] as? String,
+                    stableFileID: id,
                     strongETag: etag,
                     mimeType: mime
                 ) {
@@ -758,6 +880,13 @@ public struct GoogleDriveClient: CloudDriveBackendClient, Sendable {
             } else {
                 break
             }
+        }
+        if !discoveredFolders.isEmpty {
+            await folderTrie.populateChildren(
+                namespace: namespace,
+                parentAbsolutePath: parentAbsolutePath,
+                children: discoveredFolders
+            )
         }
         return collected
     }
@@ -811,7 +940,7 @@ public struct DropboxClient: CloudDriveBackendClient, Sendable {
 
     public func list(relativePath: String, rootPath: String, tokens: CloudDriveTokens) async throws -> [RemoteFileEntry] {
         let full = normalizedAbsolutePath(rootPath: rootPath, relativePath: relativePath)
-        let flightKey = "\(tokens.accessToken.hashValue)|\(full)"
+        let flightKey = "\(CloudDriveCredentialFingerprint.make(for: tokens))|\(full)"
         return try await listCoalescer.run(key: flightKey) {
             try await self.performList(full: full, relativePath: relativePath, tokens: tokens)
         }
@@ -841,12 +970,15 @@ public struct DropboxClient: CloudDriveBackendClient, Sendable {
                 let rel = cleanBase.isEmpty ? name : "\(cleanBase)/\(name)"
                 let size = isDir ? nil : (item["size"] as? NSNumber)?.int64Value
                 let mtime = parseProviderISO8601Date(item["server_modified"] as? String)
+                let rev = (item["content_hash"] as? String) ?? (item["rev"] as? String)
+                let etag = rev.flatMap { $0.isEmpty ? nil : "\"\($0)\"" }
                 if let entry = try? RemoteFileEntry(
                     relativePath: rel,
                     kind: isDir ? .directory : .file,
                     size: size,
                     modifiedAt: mtime,
-                    stableFileID: item["id"] as? String
+                    stableFileID: item["id"] as? String,
+                    strongETag: etag
                 ) {
                     collected.append(entry)
                 }
@@ -876,12 +1008,15 @@ public struct DropboxClient: CloudDriveBackendClient, Sendable {
         let size = isDir ? nil : (item["size"] as? NSNumber)?.int64Value
         let rel = relativePath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         let mtime = parseProviderISO8601Date(item["server_modified"] as? String)
+        let rev = (item["content_hash"] as? String) ?? (item["rev"] as? String)
+        let etag = rev.flatMap { $0.isEmpty ? nil : "\"\($0)\"" }
         return try RemoteFileEntry(
             relativePath: rel.isEmpty ? "root" : rel,
             kind: isDir ? .directory : .file,
             size: size,
             modifiedAt: mtime,
-            stableFileID: item["id"] as? String
+            stableFileID: item["id"] as? String,
+            strongETag: etag
         )
     }
 
@@ -891,23 +1026,27 @@ public struct DropboxClient: CloudDriveBackendClient, Sendable {
         tokens: CloudDriveTokens
     ) async throws -> CloudDriveDownloadDescriptor {
         let full = normalizedAbsolutePath(rootPath: rootPath, relativePath: relativePath)
-        let flightKey = "\(tokens.accessToken.hashValue)|\(full)"
+        let flightKey = "\(CloudDriveCredentialFingerprint.make(for: tokens))|\(full)"
         return try await resolveCoalescer.run(key: flightKey) {
             guard full != "/" else {
                 throw MediaTransportError.invalidInput(reason: "cannot download Dropbox root directory")
             }
             let url = URL(string: "https://api.dropboxapi.com/2/files/get_temporary_link")!
             let json = try await self.postJSON(url: url, body: ["path": full], tokens: tokens)
-            guard let linkStr = json["link"] as? String, let linkURL = URL(string: linkStr) else {
+            guard let linkStr = json["link"] as? String else {
                 throw MediaTransportError.protocolViolation(reason: "Dropbox temporary link missing")
             }
+            let linkURL = try CloudDriveURLValidator.validateDownloadURL(linkStr, provider: "Dropbox")
             let metadata = json["metadata"] as? [String: Any]
             let size = (metadata?["size"] as? NSNumber)?.int64Value ?? 0
+            let rev = (metadata?["content_hash"] as? String) ?? (metadata?["rev"] as? String)
+            let etag = rev.flatMap { $0.isEmpty ? nil : "\"\($0)\"" }
             return CloudDriveDownloadDescriptor(
                 url: linkURL,
                 byteSize: size,
                 headers: tokens.extraHeaders,
-                expiresAt: Date().addingTimeInterval(3 * 3600)
+                expiresAt: Date().addingTimeInterval(3 * 3600),
+                etag: etag
             )
         }
     }

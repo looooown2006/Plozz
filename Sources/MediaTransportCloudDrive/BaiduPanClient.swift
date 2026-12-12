@@ -32,11 +32,12 @@ public extension CloudDriveBackendClient {
 
 /// Baidu Netdisk (百度网盘) Open API v2 client (`pan.baidu.com/rest/2.0/xpan/*`).
 ///
-/// Features (P01):
+/// Features (P01, P011):
 /// - Preserves required `User-Agent: pan.baidu.com` & `Referer: https://pan.baidu.com/disk/home` across redirects.
 /// - Parses `dlink` expiry from PCS signed URL parameters for proactive auto-refresh.
 /// - Exposes quota and VIP speed-tier metadata (`fetchQuotaAndVIPInfo`).
-/// - Shared HTTP/2 connection pooling, unified retry/backoff, and single-flight request coalescing.
+/// - Cryptographic SHA-256 credential fingerprinting for flight keys (B020), download URL validation (B021),
+///   and URL-fragment-safe token appending (B025).
 public struct BaiduPanClient: CloudDriveBackendClient, Sendable {
     public let provider: CloudDriveProvider = .baiduPan
     private let session: URLSession
@@ -63,9 +64,16 @@ public struct BaiduPanClient: CloudDriveBackendClient, Sendable {
 
     /// Fetches storage quota (total/used/free) and VIP speed tier (`free` / `vip` / `svip`) in parallel (P01).
     public func fetchQuotaAndVIPInfo(tokens: CloudDriveTokens) async throws -> BaiduPanQuotaInfo {
-        async let uinfoTask = fetchUserInfoJSON(tokens: tokens)
-        async let quotaTask = fetchQuotaJSON(tokens: tokens)
-        let (uinfo, quota) = try await (uinfoTask, quotaTask)
+        async let uinfoDataTask = fetchUserInfoData(tokens: tokens)
+        async let quotaDataTask = fetchQuotaData(tokens: tokens)
+        let (uinfoData, quotaData) = try await (uinfoDataTask, quotaDataTask)
+
+        guard let uinfo = try? JSONSerialization.jsonObject(with: uinfoData) as? [String: Any],
+              let quota = try? JSONSerialization.jsonObject(with: quotaData) as? [String: Any] else {
+            throw MediaTransportError.protocolViolation(reason: "invalid JSON from Baidu Pan")
+        }
+        try checkBaiduErrno(uinfo)
+        try checkBaiduErrno(quota)
 
         let vipRaw = (uinfo["vip_type"] as? NSNumber)?.intValue ?? 0
         let vipTier = BaiduPanVIPTier(rawValue: vipRaw) ?? (vipRaw >= 2 ? .svip : (vipRaw == 1 ? .vip : .free))
@@ -87,7 +95,7 @@ public struct BaiduPanClient: CloudDriveBackendClient, Sendable {
 
     public func list(relativePath: String, rootPath: String, tokens: CloudDriveTokens) async throws -> [RemoteFileEntry] {
         let fullDir = normalizedAbsolutePath(rootPath: rootPath, relativePath: relativePath)
-        let flightKey = "\(tokens.accessToken.hashValue)|\(fullDir)"
+        let flightKey = "\(CloudDriveCredentialFingerprint.make(for: tokens))|\(fullDir)"
         return try await listCoalescer.run(key: flightKey) {
             try await self.performList(fullDir: fullDir, rootPath: rootPath, tokens: tokens)
         }
@@ -167,7 +175,7 @@ public struct BaiduPanClient: CloudDriveBackendClient, Sendable {
         tokens: CloudDriveTokens
     ) async throws -> CloudDriveDownloadDescriptor {
         let full = normalizedAbsolutePath(rootPath: rootPath, relativePath: relativePath)
-        let flightKey = "\(tokens.accessToken.hashValue)|\(full)"
+        let flightKey = "\(CloudDriveCredentialFingerprint.make(for: tokens))|\(full)"
         return try await resolveCoalescer.run(key: flightKey) {
             try await self.performResolveDownload(relativePath: relativePath, rootPath: rootPath, tokens: tokens)
         }
@@ -201,11 +209,10 @@ public struct BaiduPanClient: CloudDriveBackendClient, Sendable {
             throw MediaTransportError.protocolViolation(reason: "Baidu Pan dlink missing")
         }
 
-        // Preserve existing signed query parameters verbatim without re-encoding Baidu's HMAC `sign`.
+        // Validate dlink scheme/host BEFORE appending access_token to avoid leaking credentials into malformed URLs.
+        _ = try CloudDriveURLValidator.validateDownloadURL(dlink, provider: "Baidu Pan")
         let finalURLString = Self.appendAccessTokenPreservingSignature(dlink: dlink, accessToken: tokens.accessToken)
-        guard let finalURL = URL(string: finalURLString) else {
-            throw MediaTransportError.protocolViolation(reason: "invalid Baidu Pan dlink URL")
-        }
+        let finalURL = try CloudDriveURLValidator.validateDownloadURL(finalURLString, provider: "Baidu Pan")
 
         let size = (meta["size"] as? NSNumber)?.int64Value ?? entry.size ?? 0
         var headers = tokens.extraHeaders
@@ -227,49 +234,61 @@ public struct BaiduPanClient: CloudDriveBackendClient, Sendable {
         )
     }
 
-    private func fetchUserInfoJSON(tokens: CloudDriveTokens) async throws -> [String: Any] {
+    private func fetchUserInfoData(tokens: CloudDriveTokens) async throws -> Data {
         var comps = URLComponents(string: "https://pan.baidu.com/rest/2.0/xpan/nas")!
         comps.queryItems = [
             URLQueryItem(name: "method", value: "uinfo"),
             URLQueryItem(name: "access_token", value: tokens.accessToken)
         ]
-        let json = try await performGETJSON(url: comps.url!, tokens: tokens)
-        try checkBaiduErrno(json)
-        return json
+        return try await performGETData(url: comps.url!, tokens: tokens)
     }
 
-    private func fetchQuotaJSON(tokens: CloudDriveTokens) async throws -> [String: Any] {
+    private func fetchQuotaData(tokens: CloudDriveTokens) async throws -> Data {
         var comps = URLComponents(string: "https://pan.baidu.com/api/quota")!
         comps.queryItems = [
             URLQueryItem(name: "checkfree", value: "1"),
             URLQueryItem(name: "checkexpire", value: "1"),
             URLQueryItem(name: "access_token", value: tokens.accessToken)
         ]
-        let json = try await performGETJSON(url: comps.url!, tokens: tokens)
+        return try await performGETData(url: comps.url!, tokens: tokens)
+    }
+
+    private func fetchUserInfoJSON(tokens: CloudDriveTokens) async throws -> [String: Any] {
+        let data = try await fetchUserInfoData(tokens: tokens)
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw MediaTransportError.protocolViolation(reason: "invalid JSON from Baidu Pan")
+        }
         try checkBaiduErrno(json)
         return json
     }
 
-    private func performGETJSON(url: URL, tokens: CloudDriveTokens) async throws -> [String: Any] {
+    private func performGETData(url: URL, tokens: CloudDriveTokens) async throws -> Data {
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
         request.timeoutInterval = 15
         for (key, value) in tokens.extraHeaders {
             request.setValue(value, forHTTPHeaderField: key)
         }
-        // Always enforce Baidu Pan UA & default Referer unless caller explicitly supplied non-empty values.
         if request.value(forHTTPHeaderField: "User-Agent")?.isEmpty != false {
             request.setValue(Self.requiredUserAgent, forHTTPHeaderField: "User-Agent")
         }
         if request.value(forHTTPHeaderField: "Referer")?.isEmpty != false {
             request.setValue(Self.defaultReferer, forHTTPHeaderField: "Referer")
         }
-        let (json, _) = try await CloudDriveHTTPExecutor.performJSON(
+        let (data, _) = try await CloudDriveHTTPExecutor.performData(
             request: request,
             session: session,
             providerName: "Baidu Pan",
             retryPolicy: retryPolicy
         )
+        return data
+    }
+
+    private func performGETJSON(url: URL, tokens: CloudDriveTokens) async throws -> [String: Any] {
+        let data = try await performGETData(url: url, tokens: tokens)
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw MediaTransportError.protocolViolation(reason: "invalid JSON from Baidu Pan")
+        }
         return json
     }
 
@@ -287,15 +306,18 @@ public struct BaiduPanClient: CloudDriveBackendClient, Sendable {
         }
     }
 
-    /// Appends `access_token` only if absent, preserving original query encoding so PCS `sign` remains valid.
+    /// Appends `access_token` only if absent, preserving original query encoding AND URL fragment (fixes B025).
     static func appendAccessTokenPreservingSignature(dlink: String, accessToken: String) -> String {
-        if dlink.contains("access_token=") {
+        let baseAndFragment = dlink.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false)
+        let base = String(baseAndFragment[0])
+        let fragment = baseAndFragment.count > 1 ? "#\(baseAndFragment[1])" : ""
+        if base.contains("?access_token=") || base.contains("&access_token=") {
             return dlink
         }
         let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
         let encodedToken = accessToken.addingPercentEncoding(withAllowedCharacters: allowed) ?? accessToken
-        let separator = dlink.contains("?") ? "&" : "?"
-        return "\(dlink)\(separator)access_token=\(encodedToken)"
+        let separator = base.contains("?") ? "&" : "?"
+        return "\(base)\(separator)access_token=\(encodedToken)\(fragment)"
     }
 
     /// Infers exact PCS `dlink` expiration time from `expires` or `time` query parameters (standard TTL is 8h).
@@ -303,15 +325,12 @@ public struct BaiduPanClient: CloudDriveBackendClient, Sendable {
         if let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems {
             let map = Dictionary(items.compactMap { item in item.value.map { (item.name.lowercased(), $0) } }, uniquingKeysWith: { first, _ in first })
             if let expiresStr = map["expires"] ?? map["expire"], let ts = TimeInterval(expiresStr), ts > 1_000_000_000 {
-                // Subtract 5 minutes safety buffer to auto-refresh proactively before hard expiry.
                 return Date(timeIntervalSince1970: ts - 300)
             }
             if let timeStr = map["time"], let issuedAt = TimeInterval(timeStr), issuedAt > 1_000_000_000 {
-                // Baidu PCS dlink expires 8 hours after `time`; refresh at 7.5 hours.
                 return Date(timeIntervalSince1970: issuedAt + (7.5 * 3600))
             }
         }
-        // Conservative fallback when URL carries no timestamp.
         return now.addingTimeInterval(6 * 3600)
     }
 }

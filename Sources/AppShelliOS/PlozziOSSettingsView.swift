@@ -1116,6 +1116,9 @@ private struct PlozziOSSettingsCompactMenu: View {
     @Environment(\.dismiss) private var dismiss
     @State private var confirmSignOutAll = false
     @State private var showMetadata = false
+    @State private var showHubDownloads = false
+    @State private var showHubSync = false
+    @State private var showHubPrivacy = false
     @State private var searchSelection: SettingsSearchEntry?
     @State private var isHeaderCollapsed = false
     @State private var expandedTitleHeight: CGFloat = 0
@@ -1265,6 +1268,9 @@ private struct PlozziOSSettingsCompactMenu: View {
                     SettingsSectionGroup(verbatim: "个人媒体与存储") {
                         SettingsPageLink {
                             PersonalMediaSettingsHubView(
+                                onOpenDownloads: { showHubDownloads = true },
+                                onOpenSync: { showHubSync = true },
+                                onOpenPrivacy: { showHubPrivacy = true },
                                 onOpenAddStorage: onAddServer
                             )
                         } label: {
@@ -1484,6 +1490,15 @@ private struct PlozziOSSettingsCompactMenu: View {
         .onChange(of: appModel.profiles.parentalPIN) { _, _ in isParentalUnlocked = false }
         .navigationDestination(isPresented: $showMetadata) {
             PlozziOSMetadataSettingsView(appModel: appModel, deps: appModel.makeMetadataSettingsDependencies())
+        }
+        .navigationDestination(isPresented: $showHubDownloads) {
+            PlozziOSDownloadSettingsView(model: appModel.downloads, appModel: appModel)
+        }
+        .navigationDestination(isPresented: $showHubSync) {
+            PlozziOSSyncSetupSettingsView(appModel: appModel)
+        }
+        .navigationDestination(isPresented: $showHubPrivacy) {
+            PrivacyLockSettingsView()
         }
         .alert("Sign out of all accounts?", isPresented: $confirmSignOutAll) {
             Button("Cancel", role: .cancel) {}
@@ -2263,6 +2278,14 @@ private struct PlozziOSScreensNavigationSettingsView: View {
         }
     }
 
+    private var visibleScreenPages: [Page] {
+        var pages: [Page] = [.home, .libraries, .detail]
+        if appModel.settings.navigation.allowsDiscover {
+            pages.append(.search)
+        }
+        return pages
+    }
+
     var body: some View {
         List {
             SettingsSectionGroup {
@@ -2278,7 +2301,7 @@ private struct PlozziOSScreensNavigationSettingsView: View {
                 .accessibilityIdentifier("screens-all-screens")
             }
             SettingsSectionGroup {
-                ForEach([Page.home, .libraries, .detail] + (appModel.settings.navigation.allowsDiscover ? [.search] : [])) { page in
+                ForEach(visibleScreenPages) { page in
                     Button { destination = page } label: {
                         SettingsDisclosureLabel { Text(page.title) }
                     }
@@ -2638,9 +2661,7 @@ private struct PlozziOSDetailRatingPriorityView: View {
                                 top: MobileSettingsMetrics.controlVerticalInset, leading: MobileSettingsMetrics.rowInset,
                                 bottom: MobileSettingsMetrics.controlVerticalInset, trailing: MobileSettingsMetrics.rowInset
                             ))
-                            .settingsSearchGroup(
-                                ["rating-source-\(source.rawValue)"] + (source == sources.first ? ["rating-source-enabled"] : [])
-                            )
+                            .settingsSearchGroup(ratingSearchGroupIDs(for: source, isFirst: source == sources.first))
                     }
                     .onMove { offsets, destination in
                         var order = sources
@@ -2668,6 +2689,14 @@ private struct PlozziOSDetailRatingPriorityView: View {
         }
         .navigationTitle("Rating sources & order")
         .toolbar { EditButton().settingsSearchAnchor("rating-source-order") }
+    }
+
+    private func ratingSearchGroupIDs(for source: RatingSource, isFirst: Bool) -> [String] {
+        var ids = ["rating-source-\(source.rawValue)"]
+        if isFirst {
+            ids.append("rating-source-enabled")
+        }
+        return ids
     }
 
     private func ratingToggle(_ source: RatingSource, first: Bool) -> some View {

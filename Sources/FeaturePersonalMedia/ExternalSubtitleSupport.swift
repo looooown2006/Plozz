@@ -15,11 +15,14 @@ public struct ExternalSubtitleCue: Equatable, Hashable, Identifiable, Sendable {
     }
 }
 
-/// Fast `.srt` and `.vtt` external subtitle parser with O(log N) binary-search lookup (P15).
+/// Fast `.srt` and `.vtt` external subtitle parser with UTF-8 BOM handling, VTT STYLE/REGION skipping,
+/// inline HTML & ASS override tag stripping, and O(log N) binary-search lookup (B086).
 public enum ExternalSubtitleParser {
     /// Parses `.srt` or `.vtt` subtitle text into time-sorted cues.
     public static func parse(content: String) -> [ExternalSubtitleCue] {
-        let normalized = content
+        // Strip leading UTF-8 BOM if present (B086).
+        let withoutBOM = content.hasPrefix("\u{FEFF}") ? String(content.dropFirst()) : content
+        let normalized = withoutBOM
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
         let blocks = normalized.components(separatedBy: "\n\n")
@@ -33,7 +36,11 @@ public enum ExternalSubtitleParser {
                 .split(separator: "\n", omittingEmptySubsequences: true)
                 .map { String($0).trimmingCharacters(in: .whitespaces) }
             guard !lines.isEmpty else { continue }
-            if lines[0].uppercased().hasPrefix("WEBVTT") || lines[0].uppercased().hasPrefix("NOTE") {
+            let upperFirst = lines[0].uppercased()
+            if upperFirst.hasPrefix("WEBVTT")
+                || upperFirst.hasPrefix("NOTE")
+                || upperFirst.hasPrefix("STYLE")
+                || upperFirst.hasPrefix("REGION") {
                 continue
             }
 
@@ -77,6 +84,7 @@ public enum ExternalSubtitleParser {
     }
 
     /// O(log N) binary search for the active subtitle cue at `time`.
+    /// Supports long overlapping cues without a 30s truncation cutoff (B086).
     public static func activeCue(in sortedCues: [ExternalSubtitleCue], at time: TimeInterval) -> ExternalSubtitleCue? {
         guard !sortedCues.isEmpty, time.isFinite, time >= 0 else { return nil }
         var low = 0
@@ -95,17 +103,16 @@ public enum ExternalSubtitleParser {
         }
 
         guard let startIdx = candidateIndex else { return nil }
-        // Scan backwards slightly in case of overlapping cues.
+        // Check exact match first, then scan backwards up to 64 cues for overlapping long cues.
         var idx = startIdx
-        while idx >= 0 {
+        var scanned = 0
+        while idx >= 0 && scanned < 64 {
             let cue = sortedCues[idx]
             if time >= cue.startSeconds && time <= cue.endSeconds {
                 return cue
             }
-            if time - cue.startSeconds > 30 {
-                break
-            }
             idx -= 1
+            scanned += 1
         }
         return nil
     }
@@ -145,16 +152,22 @@ public enum ExternalSubtitleParser {
         }
     }
 
+    /// Strips inline HTML (`<i>`, `<font>`, `<c.color>`) and ASS/SSA override blocks (`{\an8}`).
     private static func stripInlineTags(_ input: String) -> String {
         var output = ""
         output.reserveCapacity(input.count)
-        var insideTag = false
+        var insideAngle = false
+        var insideBrace = false
         for char in input {
             if char == "<" {
-                insideTag = true
-            } else if char == ">" {
-                insideTag = false
-            } else if !insideTag {
+                insideAngle = true
+            } else if char == ">" && insideAngle {
+                insideAngle = false
+            } else if char == "{" {
+                insideBrace = true
+            } else if char == "}" && insideBrace {
+                insideBrace = false
+            } else if !insideAngle && !insideBrace {
                 output.append(char)
             }
         }

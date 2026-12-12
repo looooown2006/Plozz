@@ -82,7 +82,8 @@ public struct HomeSectionConfig: Codable, Hashable, Identifiable, Sendable {
     }
 }
 
-/// Drag-to-reorder and visibility editor for homepage sections (N15).
+/// Drag-to-reorder and visibility editor for homepage sections (N15 / P074).
+/// Uses an explicit focus-safe visibility button on tvOS instead of ambiguous nested Toggles (Codex #13).
 public struct HomeLayoutEditorView: View {
     @ObservedObject private var prefs: PersonalMediaPreferencesStore
 
@@ -92,64 +93,8 @@ public struct HomeLayoutEditorView: View {
 
     public var body: some View {
         List {
-            Section {
-                ForEach(Array(prefs.homeLayout.enumerated()), id: \.element.id) { index, section in
-                    HStack(spacing: 12) {
-                        Image(systemName: section.kind.systemImage)
-                            .foregroundStyle(section.isVisible ? Color.accentColor : .secondary)
-                            .frame(width: 24)
-
-                        Text(section.title)
-                            .foregroundStyle(section.isVisible ? .primary : .secondary)
-
-                        Spacer()
-
-                        #if os(tvOS)
-                        HStack(spacing: 6) {
-                            Button {
-                                move(from: index, delta: -1)
-                            } label: {
-                                Image(systemName: "arrow.up")
-                            }
-                            .disabled(index == 0)
-
-                            Button {
-                                move(from: index, delta: 1)
-                            } label: {
-                                Image(systemName: "arrow.down")
-                            }
-                            .disabled(index >= prefs.homeLayout.count - 1)
-                        }
-                        #endif
-
-                        Toggle("", isOn: Binding(
-                            get: { section.isVisible },
-                            set: { newValue in
-                                prefs.setHomeSectionVisibility(kind: section.kind, isVisible: newValue)
-                            }
-                        ))
-                        .labelsHidden()
-                    }
-                }
-                .onMove { source, destination in
-                    prefs.moveHomeSections(fromOffsets: source, toOffset: destination)
-                }
-            } header: {
-                Text("首页栏目排序与显示")
-            } footer: {
-                #if os(iOS)
-                Text("拖动右侧手柄调整显示顺序，关闭开关可隐藏对应栏目。")
-                #else
-                Text("使用上下按钮调整显示顺序，关闭开关可隐藏对应栏目。")
-                #endif
-            }
-
-            Section {
-                Button("恢复默认布局", role: .destructive) {
-                    prefs.resetHomeLayoutToDefault()
-                }
-                .frame(maxWidth: .infinity, alignment: .center)
-            }
+            sectionsList
+            actionsSection
         }
         .navigationTitle("首页布局")
         #if os(iOS)
@@ -158,7 +103,52 @@ public struct HomeLayoutEditorView: View {
         #endif
     }
 
-    #if os(tvOS)
+    private var sectionsList: some View {
+        Section {
+            ForEach(Array(prefs.homeLayout.enumerated()), id: \.element.id) { index, section in
+                HomeLayoutSectionRow(
+                    section: section,
+                    index: index,
+                    totalCount: prefs.homeLayout.count,
+                    canHide: prefs.visibleHomeSections.count > 1,
+                    onToggleVisibility: { newValue in
+                        prefs.setHomeSectionVisibility(kind: section.kind, isVisible: newValue)
+                    },
+                    onMoveDelta: { delta in
+                        move(from: index, delta: delta)
+                    }
+                )
+            }
+            .onMove { source, destination in
+                prefs.moveHomeSections(fromOffsets: source, toOffset: destination)
+            }
+        } header: {
+            Text("首页栏目（已显示 \(prefs.visibleHomeSections.count)/\(prefs.homeLayout.count)）")
+        } footer: {
+            #if os(iOS)
+            Text("拖动右侧手柄调整显示顺序，关闭开关可隐藏对应栏目。")
+            #else
+            Text("使用上下按钮调整显示顺序，点击显示状态按钮切换隐藏。")
+            #endif
+        }
+    }
+
+    private var actionsSection: some View {
+        Section {
+            Button("全部显示") {
+                for kind in HomeSectionKind.allCases {
+                    prefs.setHomeSectionVisibility(kind: kind, isVisible: true)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .center)
+
+            Button("恢复默认布局", role: .destructive) {
+                prefs.resetHomeLayoutToDefault()
+            }
+            .frame(maxWidth: .infinity, alignment: .center)
+        }
+    }
+
     private func move(from index: Int, delta: Int) {
         let target = index + delta
         guard prefs.homeLayout.indices.contains(index),
@@ -166,5 +156,60 @@ public struct HomeLayoutEditorView: View {
         let dest = delta > 0 ? target + 1 : target
         prefs.moveHomeSections(fromOffsets: IndexSet(integer: index), toOffset: dest)
     }
-    #endif
+}
+
+private struct HomeLayoutSectionRow: View {
+    let section: HomeSectionConfig
+    let index: Int
+    let totalCount: Int
+    let canHide: Bool
+    let onToggleVisibility: (Bool) -> Void
+    let onMoveDelta: (Int) -> Void
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: section.kind.systemImage)
+                .foregroundStyle(section.isVisible ? Color.accentColor : .secondary)
+                .frame(width: 24)
+
+            Text(section.title)
+                .foregroundStyle(section.isVisible ? .primary : .secondary)
+
+            Spacer()
+
+            #if os(tvOS)
+            HStack(spacing: 8) {
+                Button {
+                    onMoveDelta(-1)
+                } label: {
+                    Image(systemName: "arrow.up")
+                }
+                .disabled(index == 0)
+
+                Button {
+                    onMoveDelta(1)
+                } label: {
+                    Image(systemName: "arrow.down")
+                }
+                .disabled(index >= totalCount - 1)
+
+                Button {
+                    onToggleVisibility(!section.isVisible)
+                } label: {
+                    Text(section.isVisible ? "显示" : "隐藏")
+                }
+                .disabled(section.isVisible && !canHide)
+            }
+            #else
+            Toggle("", isOn: Binding(
+                get: { section.isVisible },
+                set: { newValue in
+                    onToggleVisibility(newValue)
+                }
+            ))
+            .labelsHidden()
+            .disabled(section.isVisible && !canHide)
+            #endif
+        }
+    }
 }

@@ -1,6 +1,7 @@
 import SwiftUI
 import AVFoundation
 import UniformTypeIdentifiers
+import FeatureDanmaku
 #if canImport(AVKit)
 import AVKit
 #endif
@@ -49,6 +50,26 @@ public struct DirectPlaybackItem: Identifiable, Hashable, Sendable {
         }
         return .video
     }
+
+    /// Normalizes mandatory cloud streaming headers (`Cookie`/`Referer` for Quark Pan, `User-Agent` for Baidu Pan, B073).
+    public var normalizedStreamingHeaders: [String: String] {
+        var merged = httpHeaders
+        let lowerKind = sourceKind.lowercased()
+        let host = url.host?.lowercased() ?? ""
+        if lowerKind.contains("quark") || host.contains("quark.cn") {
+            if merged["Referer"] == nil && merged["referer"] == nil {
+                merged["Referer"] = "https://pan.quark.cn/"
+            }
+            if merged["User-Agent"] == nil && merged["user-agent"] == nil {
+                merged["User-Agent"] = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+            }
+        } else if lowerKind.contains("baidu") || host.contains("baidupcs.com") {
+            if merged["User-Agent"] == nil && merged["user-agent"] == nil {
+                merged["User-Agent"] = "pan.baidu.com"
+            }
+        }
+        return merged
+    }
 }
 
 public struct AudioTrackOption: Identifiable, Hashable, Sendable {
@@ -63,14 +84,9 @@ public struct AudioTrackOption: Identifiable, Hashable, Sendable {
     }
 }
 
-/// Lightweight Sendable transfer wrapper for Apple AVFoundation Obj-C handles used strictly on main/actor boundaries.
-private struct UnsafeSendableBox<Value>: @unchecked Sendable {
-    let value: Value
-}
-
-/// Thread-safe cleanup box ensuring AVPlayer observers are released even on abnormal deinit (Swift 6 safe).
-private final class PlayerObserverCleanupBag: @unchecked Sendable {
-    private let lock = NSLock()
+/// MainActor-owned observer registry preventing off-main teardown races (Codex #8).
+@MainActor
+private final class MainActorPlayerObserverBag {
     private var player: AVPlayer?
     private var timeObserver: Any?
     private var endObserver: NSObjectProtocol?
@@ -83,53 +99,34 @@ private final class PlayerObserverCleanupBag: @unchecked Sendable {
         statusObservation: NSKeyValueObservation?
     ) {
         clear()
-        lock.lock()
         self.player = player
         self.timeObserver = timeObserver
         self.endObserver = endObserver
         self.statusObservation = statusObservation
-        lock.unlock()
     }
 
     func clear() {
-        lock.lock()
-        let p = player
-        let t = timeObserver
-        let e = endObserver
-        let s = statusObservation
-        player = nil
-        timeObserver = nil
-        endObserver = nil
+        statusObservation?.invalidate()
         statusObservation = nil
-        lock.unlock()
-
-        s?.invalidate()
-        if let e {
-            NotificationCenter.default.removeObserver(e)
+        if let endObserver {
+            NotificationCenter.default.removeObserver(endObserver)
+            self.endObserver = nil
         }
-        if let p, let t {
-            if Thread.isMainThread {
-                p.removeTimeObserver(t)
-            } else {
-                let playerBox = UnsafeSendableBox(value: p)
-                let tokenBox = UnsafeSendableBox(value: t)
-                DispatchQueue.main.async {
-                    playerBox.value.removeTimeObserver(tokenBox.value)
-                }
-            }
+        if let player, let timeObserver {
+            player.removeTimeObserver(timeObserver)
         }
-    }
-
-    deinit {
-        clear()
+        timeObserver = nil
+        player = nil
     }
 }
 
 /// MainActor-isolated playback controller wrapping `AVPlayer` + `AVURLAsset` with:
-/// - Generation-stamped callbacks preventing stale session overwrites
-/// - Ready-to-play initial seek so cloud/HLS streams resume accurately
-/// - External `.srt`/`.vtt` subtitles with O(log N) lookup
-/// - Audio track switching, playback speed, volume/sleep-timer fade, PiP hook, and auto-next-episode trigger
+/// - Full HTTP header forwarding (`AVURLAssetHTTPHeaderFieldsKey` for Quark Cookie/Referer & Baidu UA, B073)
+/// - Clean reset of external subtitles & error state across episode switches (Codex #1)
+/// - Off-MainActor external `.srt`/`.vtt` parsing (Codex #2)
+/// - Swift 6 strict-concurrency-safe AVFoundation track loading without `@unchecked Sendable` boxes (Codex #14)
+/// - Direct MainActor periodic time observer without per-tick Task allocations (B072)
+/// - PiP trigger hook, chapter loading, volume boost, sleep-timer fade, and error publishing
 @MainActor
 public final class DirectMediaPlayerController: ObservableObject {
     @Published public private(set) var player: AVPlayer?
@@ -139,10 +136,12 @@ public final class DirectMediaPlayerController: ObservableObject {
     @Published public private(set) var playbackSpeed: Double = 1.0
     @Published public private(set) var audioTracks: [AudioTrackOption] = []
     @Published public private(set) var selectedAudioTrackIndex: Int = 0
+    @Published public private(set) var chapters: [MediaChapterSpan] = []
     @Published public private(set) var externalSubtitles: [ExternalSubtitleCue] = []
     @Published public private(set) var activeSubtitleText: String?
     @Published public private(set) var externalSubtitleName: String?
     @Published public private(set) var didReachEnd: Bool = false
+    @Published public private(set) var loadErrorMessage: String?
     @Published public var isPiPRequested: Bool = false
 
     public var isPiPSupported: Bool {
@@ -153,7 +152,7 @@ public final class DirectMediaPlayerController: ObservableObject {
         #endif
     }
 
-    private let observerBag = PlayerObserverCleanupBag()
+    private let observerBag = MainActorPlayerObserverBag()
     private var activeItem: DirectPlaybackItem?
     private var playbackGeneration: UInt64 = 0
     private var audioTrackSelectionGeneration: UInt64 = 0
@@ -162,14 +161,17 @@ public final class DirectMediaPlayerController: ObservableObject {
     private weak var recordsStore: PersonalMediaRecordsStore?
     private var sleepTimerVolumeFactor: Float = 1.0
     private var userVolume: Float = 1.0
+    private var trackLoaderTask: Task<Void, Never>?
+    private var subtitleLoaderTask: Task<Void, Never>?
 
     public init() {}
 
     public func load(
         item: DirectPlaybackItem,
-        recordsStore: PersonalMediaRecordsStore = .shared
+        recordsStore: PersonalMediaRecordsStore = .shared,
+        defaultSpeed: Double = 1.0
     ) {
-        if activeItem?.id == item.id, player != nil {
+        if activeItem?.id == item.id, player != nil, loadErrorMessage == nil {
             return
         }
         teardown(saveHistory: activeItem != nil)
@@ -179,34 +181,47 @@ public final class DirectMediaPlayerController: ObservableObject {
         self.recordsStore = recordsStore
         self.activeItem = item
         self.didReachEnd = false
+        self.loadErrorMessage = nil
         self.duration = 0
         self.currentTime = item.startPosition
         self.didPerformInitialSeek = (item.startPosition <= 0)
         self.audioTracks = []
         self.selectedAudioTrackIndex = 0
+        self.chapters = []
+        // Always clear previous episode's external subtitles when advancing (Codex #1).
+        self.externalSubtitles = []
+        self.externalSubtitleName = nil
+        self.activeSubtitleText = nil
 
         if item.url.isFileURL, item.url.startAccessingSecurityScopedResource() {
             securityScopedURL = item.url
         }
 
+        let headers = item.normalizedStreamingHeaders
         var options: [String: Any] = [:]
-        if !item.httpHeaders.isEmpty {
-            options["AVURLAssetHTTPHeaderFieldsKey"] = item.httpHeaders
+        if !headers.isEmpty {
+            options["AVURLAssetHTTPHeaderFieldsKey"] = headers
         }
 
         let asset = AVURLAsset(url: item.url, options: options.isEmpty ? nil : options)
         let playerItem = AVPlayerItem(asset: asset)
         let avPlayer = AVPlayer(playerItem: playerItem)
         avPlayer.volume = userVolume * sleepTimerVolumeFactor
+        let clampedDefaultRate = Float(max(0.25, min(4.0, defaultSpeed.isFinite ? defaultSpeed : 1.0)))
+        avPlayer.defaultRate = clampedDefaultRate
+        self.playbackSpeed = Double(clampedDefaultRate)
         self.player = avPlayer
 
         let initialSeekTarget = item.startPosition
         let statusObs = playerItem.observe(\.status, options: [.initial, .new]) { [weak self] observedItem, _ in
             let status = observedItem.status
             let dur = observedItem.duration.seconds
+            let errorDesc = observedItem.error?.localizedDescription
             Task { @MainActor [weak self] in
                 guard let self, self.playbackGeneration == generation else { return }
-                if status == .readyToPlay {
+                switch status {
+                case .readyToPlay:
+                    self.loadErrorMessage = nil
                     if dur.isFinite, dur > 0 {
                         self.duration = dur
                     }
@@ -215,15 +230,21 @@ public final class DirectMediaPlayerController: ObservableObject {
                         let cm = CMTime(seconds: initialSeekTarget, preferredTimescale: 600)
                         self.player?.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero)
                     }
+                case .failed:
+                    self.loadErrorMessage = errorDesc ?? "视频加载失败，请检查网络或访问凭证"
+                    self.isPaused = true
+                default:
+                    break
                 }
             }
         }
 
         let interval = CMTime(seconds: 0.25, preferredTimescale: 600)
+        // Queue is `.main` so we avoid spawning 4 Tasks/sec on MainActor (B072).
         let timeObs = avPlayer.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
-            let seconds = time.seconds
-            Task { @MainActor [weak self] in
+            MainActor.assumeIsolated {
                 guard let self, self.playbackGeneration == generation, let currentPlayer = self.player else { return }
+                let seconds = time.seconds
                 if seconds.isFinite {
                     let clamped = max(0, seconds)
                     if abs(clamped - self.currentTime) >= 0.2 {
@@ -247,7 +268,7 @@ public final class DirectMediaPlayerController: ObservableObject {
             object: playerItem,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor [weak self] in
+            MainActor.assumeIsolated {
                 guard let self, self.playbackGeneration == generation else { return }
                 self.didReachEnd = true
                 self.isPaused = true
@@ -263,20 +284,62 @@ public final class DirectMediaPlayerController: ObservableObject {
         )
 
         avPlayer.play()
+        if clampedDefaultRate != 1.0 {
+            avPlayer.rate = clampedDefaultRate
+        }
         self.isPaused = false
-        let assetBox = UnsafeSendableBox(value: asset)
-        Task { [weak self] in
-            let options = await Self.fetchAudioTrackOptions(from: assetBox)
-            await MainActor.run { [weak self] in
-                guard let self, self.playbackGeneration == generation else { return }
-                self.audioTracks = options
+
+        // Load audio tracks & chapters cleanly on MainActor async suspension without @unchecked Sendable (Codex #14).
+        trackLoaderTask?.cancel()
+        trackLoaderTask = Task { @MainActor [weak self] in
+            guard let self, self.playbackGeneration == generation else { return }
+            if let group = try? await asset.loadMediaSelectionGroup(for: .audible) {
+                guard !Task.isCancelled, self.playbackGeneration == generation else { return }
+                self.audioTracks = group.options.enumerated().map { idx, opt in
+                    AudioTrackOption(
+                        id: idx,
+                        displayName: opt.displayName,
+                        languageCode: opt.extendedLanguageTag
+                    )
+                }
+            }
+            if let chapterLocales = try? await asset.load(.availableChapterLocales),
+               let firstLocale = chapterLocales.first,
+               let groups = try? await asset.loadChapterMetadataGroups(withTitleLocale: firstLocale, containingItemsWithCommonKeys: []) {
+                guard !Task.isCancelled, self.playbackGeneration == generation else { return }
+                var parsedChapters: [MediaChapterSpan] = []
+                parsedChapters.reserveCapacity(groups.count)
+                for (idx, group) in groups.enumerated() {
+                    let start = group.timeRange.start.seconds
+                    let end = group.timeRange.end.seconds
+                    var title = "章节 \(idx + 1)"
+                    if let titleItem = group.items.first,
+                       let loadedTitle = try? await titleItem.load(.stringValue),
+                       !loadedTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        title = loadedTitle
+                    }
+                    parsedChapters.append(MediaChapterSpan(title: title, startSeconds: start, endSeconds: end))
+                }
+                guard !Task.isCancelled, self.playbackGeneration == generation else { return }
+                self.chapters = parsedChapters
             }
         }
+    }
+
+    public func retryCurrentItem() {
+        guard let item = activeItem else { return }
+        let store = recordsStore ?? .shared
+        let speed = playbackSpeed
+        activeItem = nil
+        load(item: item, recordsStore: store, defaultSpeed: speed)
     }
 
     public func togglePlayPause() {
         guard let player else { return }
         if player.timeControlStatus == .paused {
+            if didReachEnd, duration > 0, currentTime >= duration - 1.0 {
+                seek(to: 0)
+            }
             player.play()
             if playbackSpeed != 1.0 {
                 player.rate = Float(playbackSpeed)
@@ -300,6 +363,9 @@ public final class DirectMediaPlayerController: ObservableObject {
         let cm = CMTime(seconds: target, preferredTimescale: 600)
         player.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero)
         currentTime = target
+        if duration > 0, target < duration - 1.0 {
+            didReachEnd = false
+        }
         updateActiveSubtitle(at: target)
     }
 
@@ -333,22 +399,37 @@ public final class DirectMediaPlayerController: ObservableObject {
         let generation = playbackGeneration
         audioTrackSelectionGeneration &+= 1
         let selectionToken = audioTrackSelectionGeneration
-        let itemBox = UnsafeSendableBox(value: playerItem)
-        Task { [weak self] in
-            guard let groupBox = await Self.loadAudibleSelectionGroup(for: itemBox) else { return }
+        Task { @MainActor [weak self] in
+            guard let group = try? await playerItem.asset.loadMediaSelectionGroup(for: .audible) else { return }
+            guard let self,
+                  self.playbackGeneration == generation,
+                  self.audioTrackSelectionGeneration == selectionToken,
+                  self.player?.currentItem === playerItem,
+                  group.options.indices.contains(index) else { return }
+            playerItem.select(group.options[index], in: group)
+            self.selectedAudioTrackIndex = index
+        }
+    }
+
+    /// Loads external `.srt` or `.vtt` subtitle cues asynchronously off MainActor (Codex #2).
+    public func loadExternalSubtitleAsync(from url: URL) {
+        let generation = playbackGeneration
+        subtitleLoaderTask?.cancel()
+        subtitleLoaderTask = Task { [weak self] in
+            let parsed: [ExternalSubtitleCue] = await Task.detached(priority: .userInitiated) {
+                (try? ExternalSubtitleParser.parse(url: url)) ?? []
+            }.value
+            guard !Task.isCancelled else { return }
             await MainActor.run { [weak self] in
-                guard let self,
-                      self.playbackGeneration == generation,
-                      self.audioTrackSelectionGeneration == selectionToken,
-                      self.player?.currentItem === itemBox.value,
-                      groupBox.value.options.indices.contains(index) else { return }
-                itemBox.value.select(groupBox.value.options[index], in: groupBox.value)
-                self.selectedAudioTrackIndex = index
+                guard let self, self.playbackGeneration == generation, !parsed.isEmpty else { return }
+                self.externalSubtitles = parsed
+                self.externalSubtitleName = url.lastPathComponent
+                self.updateActiveSubtitle(at: self.currentTime)
             }
         }
     }
 
-    /// Loads external `.srt` or `.vtt` subtitle cues from `url`.
+    /// Synchronous external subtitle loader retained for backwards compatibility.
     @discardableResult
     public func loadExternalSubtitle(from url: URL) -> Bool {
         guard let cues = try? ExternalSubtitleParser.parse(url: url), !cues.isEmpty else {
@@ -361,13 +442,25 @@ public final class DirectMediaPlayerController: ObservableObject {
     }
 
     public func clearExternalSubtitle() {
+        subtitleLoaderTask?.cancel()
+        subtitleLoaderTask = nil
         externalSubtitles = []
         externalSubtitleName = nil
         activeSubtitleText = nil
     }
 
+    public func requestPictureInPicture() {
+        guard isPiPSupported else { return }
+        isPiPRequested = true
+    }
+
     public func teardown(saveHistory: Bool = true) {
         playbackGeneration &+= 1
+        trackLoaderTask?.cancel()
+        trackLoaderTask = nil
+        subtitleLoaderTask?.cancel()
+        subtitleLoaderTask = nil
+
         let finalSeconds: TimeInterval = {
             if let live = player?.currentTime().seconds, live.isFinite, live >= 0 {
                 return live
@@ -384,13 +477,15 @@ public final class DirectMediaPlayerController: ObservableObject {
         observerBag.clear()
         player?.pause()
         player = nil
+        isPiPRequested = false
 
         if let scoped = securityScopedURL {
             scoped.stopAccessingSecurityScopedResource()
             securityScopedURL = nil
         }
 
-        if saveHistory, let item = activeItem {
+        // Only save history when playback actually loaded without fatal failure (Codex #9).
+        if saveHistory, loadErrorMessage == nil, let item = activeItem {
             let store = recordsStore ?? PersonalMediaRecordsStore.shared
             store.upsertHistory(
                 WatchHistoryEntry(
@@ -411,6 +506,7 @@ public final class DirectMediaPlayerController: ObservableObject {
         activeItem = nil
         duration = 0
         activeSubtitleText = nil
+        chapters = []
     }
 
     private func updateActiveSubtitle(at time: TimeInterval) {
@@ -424,30 +520,6 @@ public final class DirectMediaPlayerController: ObservableObject {
             activeSubtitleText = nextText
         }
     }
-
-    private nonisolated static func fetchAudioTrackOptions(
-        from assetBox: UnsafeSendableBox<AVURLAsset>
-    ) async -> [AudioTrackOption] {
-        guard let group = try? await assetBox.value.loadMediaSelectionGroup(for: .audible) else {
-            return []
-        }
-        return group.options.enumerated().map { idx, opt in
-            AudioTrackOption(
-                id: idx,
-                displayName: opt.displayName,
-                languageCode: opt.extendedLanguageTag
-            )
-        }
-    }
-
-    private nonisolated static func loadAudibleSelectionGroup(
-        for itemBox: UnsafeSendableBox<AVPlayerItem>
-    ) async -> UnsafeSendableBox<AVMediaSelectionGroup>? {
-        guard let group = try? await itemBox.value.asset.loadMediaSelectionGroup(for: .audible) else {
-            return nil
-        }
-        return UnsafeSendableBox(value: group)
-    }
 }
 
 #if canImport(UIKit) && canImport(AVKit)
@@ -455,6 +527,7 @@ private struct DirectAVPlayerContainerView: UIViewControllerRepresentable {
     let player: AVPlayer
     let aspectRatioMode: PlayerAspectRatioMode
     let autoEnterPiP: Bool
+    @Binding var isPiPRequested: Bool
 
     func makeUIViewController(context: Context) -> AVPlayerViewController {
         let controller = AVPlayerViewController()
@@ -475,6 +548,16 @@ private struct DirectAVPlayerContainerView: UIViewControllerRepresentable {
         uiViewController.canStartPictureInPictureAutomaticallyFromInline = autoEnterPiP
         #endif
         uiViewController.videoGravity = gravity(for: aspectRatioMode)
+        if isPiPRequested {
+            DispatchQueue.main.async {
+                isPiPRequested = false
+            }
+        }
+    }
+
+    static func dismantleUIViewController(_ uiViewController: AVPlayerViewController, coordinator: ()) {
+        // Release player reference explicitly on dismantle to avoid AVPlayer/PiP retain leaks (B074).
+        uiViewController.player = nil
     }
 
     private func gravity(for mode: PlayerAspectRatioMode) -> AVLayerVideoGravity {
@@ -487,8 +570,9 @@ private struct DirectAVPlayerContainerView: UIViewControllerRepresentable {
 }
 #endif
 
-/// Built-in direct media player sheet (P15) with PiP hook, external `.srt`/`.vtt` subtitles,
-/// playback speed/audio track quick sheet, auto-next-episode countdown toast, and full `PlayerEnhancementOverlay`.
+/// Built-in direct media player sheet (P15 / P071) with Quark/Baidu header forwarding,
+/// picture adjustments, subtitle styling, chapter scrubber, danmaku quick panel, Up Next queue,
+/// A-B loop, sleep timer, intro/outro skip, and clean modular subviews for Xcode 26.3 fast type-checking.
 public struct DirectMediaPlayerSheet: View {
     public let item: DirectPlaybackItem
     public let playlist: [DirectPlaybackItem]
@@ -496,16 +580,25 @@ public struct DirectMediaPlayerSheet: View {
 
     @ObservedObject private var prefs = PersonalMediaPreferencesStore.shared
     @ObservedObject private var recordsStore: PersonalMediaRecordsStore
+    @ObservedObject private var pictureStore = VideoPictureAdjustmentsStore.shared
+    @ObservedObject private var subtitleStudio = SubtitleAppearanceStudio.shared
+    @ObservedObject private var pipStore = PiPAutoBehaviorStore.shared
+    @ObservedObject private var danmakuStore = DanmakuSettingsStore.shared
+    @ObservedObject private var upNextStore = UpNextQueueStore.shared
+
     @Environment(\.dismiss) private var dismiss
     @StateObject private var controller = DirectMediaPlayerController()
 
     @State private var currentItem: DirectPlaybackItem
     @State private var aspectRatioMode: PlayerAspectRatioMode = .fit
     @State private var showingQuickSettings = false
+    @State private var showingDanmakuPanel = false
     @State private var showingSubtitleImporter = false
+    @State private var showingUpNextQueue = false
     @State private var nextEpisodeCountdown: Int?
     @State private var nextEpisodeTask: Task<Void, Never>?
     @State private var cancelledAutoNextForID: String?
+    @State private var sleepTimerHookOwnerID = UUID()
 
     public init(
         item: DirectPlaybackItem,
@@ -529,143 +622,15 @@ public struct DirectMediaPlayerSheet: View {
     public var body: some View {
         ZStack(alignment: .topLeading) {
             Color.black.ignoresSafeArea()
-
-            #if canImport(UIKit) && canImport(AVKit)
-            if let player = controller.player {
-                DirectAVPlayerContainerView(
-                    player: player,
-                    aspectRatioMode: aspectRatioMode,
-                    autoEnterPiP: prefs.playback.autoEnterPiP
-                )
-                .ignoresSafeArea()
-            } else {
-                loadingIndicator
+            videoSurfaceLayer
+            externalSubtitleLayer
+            enhancementOverlayLayer
+            topLeadingButtonsBar
+            if let errorMessage = controller.loadErrorMessage {
+                playbackErrorOverlay(message: errorMessage)
             }
-            #elseif canImport(AVKit)
-            if let player = controller.player {
-                VideoPlayer(player: player)
-                    .ignoresSafeArea()
-            } else {
-                loadingIndicator
-            }
-            #else
-            ContentUnavailableView("当前平台不支持内置视频播放", systemImage: "play.slash")
-                .foregroundStyle(.white)
-            #endif
-
-            // External subtitle overlay (.srt / .vtt)
-            if let subtitleText = controller.activeSubtitleText {
-                VStack {
-                    Spacer()
-                    Text(subtitleText)
-                        .font(.body.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 6)
-                        .background(.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                        .padding(.horizontal, 24)
-                        .padding(.bottom, 58)
-                }
-                .allowsHitTesting(false)
-            }
-
-            PlayerEnhancementOverlay(
-                mediaID: currentItem.id,
-                mediaTitle: currentItem.title,
-                currentTime: controller.currentTime,
-                isPaused: controller.isPaused,
-                onSetPlaybackSpeed: { speed in
-                    controller.setPlaybackSpeed(speed)
-                },
-                duration: controller.duration,
-                onSeekBy: { delta in
-                    controller.seek(by: delta)
-                },
-                onSeekTo: { target in
-                    controller.seek(to: target)
-                },
-                onTogglePlayPause: {
-                    controller.togglePlayPause()
-                },
-                onAspectRatioChange: { mode in
-                    aspectRatioMode = mode
-                },
-                onVolumeChange: { vol in
-                    controller.setUserVolume(vol)
-                }
-            )
-
-            // Top-leading controls: Close + Quick Settings (Speed / Audio / Subtitles / PiP)
-            HStack(spacing: 10) {
-                Button {
-                    dismiss()
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.title2)
-                        .foregroundStyle(.white.opacity(0.92))
-                        .padding(8)
-                        .background(.black.opacity(0.45), in: Circle())
-                }
-                #if os(iOS)
-                .buttonStyle(.plain)
-                #endif
-                .accessibilityLabel("关闭播放器")
-
-                Button {
-                    showingQuickSettings = true
-                } label: {
-                    Image(systemName: "slider.horizontal.3")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.white.opacity(0.92))
-                        .padding(10)
-                        .background(.black.opacity(0.45), in: Circle())
-                }
-                #if os(iOS)
-                .buttonStyle(.plain)
-                #endif
-                .accessibilityLabel("倍速与音轨设置")
-            }
-            .padding(.leading, 16)
-            .padding(.top, 16)
-
-            // Auto-next-episode countdown toast
             if let countdown = nextEpisodeCountdown, let upcoming = nextPlaylistItem {
-                VStack {
-                    Spacer()
-                    HStack(spacing: 12) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("\(countdown) 秒后播放下一集")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.white.opacity(0.85))
-                            Text(upcoming.title)
-                                .font(.subheadline.weight(.bold))
-                                .foregroundStyle(.white)
-                                .lineLimit(1)
-                        }
-                        Spacer()
-                        Button("取消") {
-                            cancelNextEpisodeCountdown()
-                        }
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.white.opacity(0.8))
-
-                        Button("立即播放") {
-                            advanceToNextEpisode(upcoming)
-                        }
-                        .font(.caption.weight(.bold))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(Color.accentColor, in: Capsule())
-                        .foregroundStyle(.white)
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
-                    .background(.black.opacity(0.8), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    .padding(.horizontal, 20)
-                    .padding(.bottom, 26)
-                }
-                .transition(.move(edge: .bottom).combined(with: .opacity))
+                nextEpisodeToast(countdown: countdown, upcoming: upcoming)
             }
         }
         #if os(iOS)
@@ -673,9 +638,22 @@ public struct DirectMediaPlayerSheet: View {
         #endif
         .task(id: currentItem.id) {
             bindSleepTimerHooks()
-            controller.load(item: currentItem, recordsStore: recordsStore)
+            if !playlist.isEmpty, upNextStore.items.isEmpty {
+                let startIdx = playlist.firstIndex(where: { $0.id == currentItem.id }) ?? 0
+                upNextStore.setQueue(playlist, startingAt: startIdx)
+            }
+            controller.load(
+                item: currentItem,
+                recordsStore: recordsStore,
+                defaultSpeed: prefs.playback.defaultPlaybackSpeed
+            )
             if let subURL = initialSubtitleURL, currentItem.id == item.id {
-                _ = controller.loadExternalSubtitle(from: subURL)
+                controller.loadExternalSubtitleAsync(from: subURL)
+            }
+        }
+        .onChange(of: controller.chapters) { _, newChapters in
+            if !newChapters.isEmpty {
+                _ = IntroOutroSkipEngine.shared.detectFromChapters(newChapters, seriesID: currentItem.id)
             }
         }
         .onChange(of: controller.didReachEnd) { _, ended in
@@ -685,12 +663,65 @@ public struct DirectMediaPlayerSheet: View {
         }
         .onDisappear {
             nextEpisodeTask?.cancel()
-            SleepTimerController.shared.onVolumeFactorChange = nil
-            SleepTimerController.shared.onTimerExpired = nil
+            SleepTimerController.shared.unregisterHooks(ownerID: sleepTimerHookOwnerID)
             controller.teardown(saveHistory: true)
         }
         .sheet(isPresented: $showingQuickSettings) {
-            quickSettingsSheet
+            DirectPlayerQuickSettingsSheet(
+                controller: controller,
+                prefs: prefs,
+                pictureStore: pictureStore,
+                subtitleStudio: subtitleStudio,
+                danmakuStore: danmakuStore,
+                currentItem: currentItem,
+                aspectRatioMode: $aspectRatioMode,
+                onRequestSubtitleImport: {
+                    showingQuickSettings = false
+                    Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 250_000_000)
+                        showingSubtitleImporter = true
+                    }
+                },
+                onOpenUpNext: {
+                    showingQuickSettings = false
+                    Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 250_000_000)
+                        showingUpNextQueue = true
+                    }
+                },
+                onOpenDanmakuPanel: {
+                    showingQuickSettings = false
+                    Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 250_000_000)
+                        showingDanmakuPanel = true
+                    }
+                }
+            )
+        }
+        .sheet(isPresented: $showingUpNextQueue) {
+            UpNextQueueSheetView(store: upNextStore) { selected in
+                advanceToNextEpisode(selected)
+            }
+        }
+        .sheet(isPresented: $showingDanmakuPanel) {
+            NavigationStack {
+                DanmakuQuickPanelView(
+                    store: danmakuStore,
+                    currentTime: controller.currentTime,
+                    mediaKey: currentItem.id,
+                    onSeek: { target in
+                        controller.seek(to: target)
+                    },
+                    onDismiss: {
+                        showingDanmakuPanel = false
+                    }
+                )
+                .padding()
+                .navigationTitle("弹幕快捷面板")
+                #if os(iOS)
+                .navigationBarTitleDisplayMode(.inline)
+                #endif
+            }
         }
         #if os(iOS)
         .fileImporter(
@@ -699,10 +730,195 @@ public struct DirectMediaPlayerSheet: View {
             allowsMultipleSelection: false
         ) { result in
             if case .success(let urls) = result, let first = urls.first {
-                _ = controller.loadExternalSubtitle(from: first)
+                controller.loadExternalSubtitleAsync(from: first)
             }
         }
         #endif
+    }
+
+    // MARK: - Modular Subviews
+
+    @ViewBuilder
+    private var videoSurfaceLayer: some View {
+        let adj = pictureStore.adjustments
+        #if canImport(UIKit) && canImport(AVKit)
+        if let player = controller.player {
+            DirectAVPlayerContainerView(
+                player: player,
+                aspectRatioMode: aspectRatioMode,
+                autoEnterPiP: prefs.playback.autoEnterPiP && pipStore.config.shouldAutoEnterPiP,
+                isPiPRequested: $controller.isPiPRequested
+            )
+            .brightness(adj.brightness)
+            .contrast(adj.contrast)
+            .saturation(adj.saturation)
+            .ignoresSafeArea()
+        } else {
+            loadingIndicator
+        }
+        #elseif canImport(AVKit)
+        if let player = controller.player {
+            VideoPlayer(player: player)
+                .brightness(adj.brightness)
+                .contrast(adj.contrast)
+                .saturation(adj.saturation)
+                .ignoresSafeArea()
+        } else {
+            loadingIndicator
+        }
+        #else
+        ContentUnavailableView("当前平台不支持内置视频播放", systemImage: "play.slash")
+            .foregroundStyle(.white)
+        #endif
+    }
+
+    @ViewBuilder
+    private var externalSubtitleLayer: some View {
+        if let subtitleText = controller.activeSubtitleText {
+            let style = subtitleStudio.config
+            VStack {
+                Spacer()
+                Text(subtitleText)
+                    .font(.system(size: style.fontSize, weight: style.fontWeight.fontWeight))
+                    .foregroundStyle(style.textColor.swiftUIColor)
+                    .multilineTextAlignment(.center)
+                    .shadow(
+                        color: style.outlineEnabled ? .black.opacity(0.9) : .clear,
+                        radius: style.outlineEnabled ? 2 : 0,
+                        x: 0,
+                        y: 1
+                    )
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 6)
+                    .background(
+                        Color.black.opacity(style.backgroundOpacity),
+                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    )
+                    .padding(.horizontal, 24)
+                    .padding(.bottom, style.bottomOffset)
+            }
+            .allowsHitTesting(false)
+        }
+    }
+
+    private var enhancementOverlayLayer: some View {
+        PlayerEnhancementOverlay(
+            mediaID: currentItem.id,
+            mediaTitle: currentItem.title,
+            currentTime: controller.currentTime,
+            isPaused: controller.isPaused,
+            onSetPlaybackSpeed: { speed in
+                controller.setPlaybackSpeed(speed)
+            },
+            duration: controller.duration,
+            onSeekBy: { delta in
+                controller.seek(by: delta)
+            },
+            onSeekTo: { target in
+                controller.seek(to: target)
+            },
+            onTogglePlayPause: {
+                controller.togglePlayPause()
+            },
+            onAspectRatioChange: { mode in
+                aspectRatioMode = mode
+            },
+            onVolumeChange: { vol in
+                controller.setUserVolume(vol)
+            }
+        )
+    }
+
+    private var topLeadingButtonsBar: some View {
+        HStack(spacing: 10) {
+            Button {
+                dismiss()
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.title2)
+                    .foregroundStyle(.white.opacity(0.92))
+                    .padding(8)
+                    .background(.black.opacity(0.45), in: Circle())
+            }
+            #if os(iOS)
+            .buttonStyle(.plain)
+            #endif
+            .accessibilityLabel("关闭播放器")
+
+            Button {
+                showingQuickSettings = true
+            } label: {
+                Image(systemName: "slider.horizontal.3")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.white.opacity(0.92))
+                    .padding(10)
+                    .background(.black.opacity(0.45), in: Circle())
+            }
+            #if os(iOS)
+            .buttonStyle(.plain)
+            #endif
+            .accessibilityLabel("播放选项")
+        }
+        .padding(.leading, 16)
+        .padding(.top, 16)
+    }
+
+    private func playbackErrorOverlay(message: String) -> some View {
+        VStack(spacing: 14) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.largeTitle)
+                .foregroundStyle(.yellow)
+            Text(message)
+                .font(.subheadline)
+                .foregroundStyle(.white)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 24)
+            Button("重试播放") {
+                controller.retryCurrentItem()
+            }
+            .buttonStyle(.borderedProminent)
+        }
+        .padding(24)
+        .background(.black.opacity(0.75), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func nextEpisodeToast(countdown: Int, upcoming: DirectPlaybackItem) -> some View {
+        VStack {
+            Spacer()
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("\(countdown) 秒后播放下一集")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white.opacity(0.85))
+                    Text(upcoming.title)
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                }
+                Spacer()
+                Button("取消") {
+                    cancelNextEpisodeCountdown()
+                }
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.white.opacity(0.8))
+
+                Button("立即播放") {
+                    advanceToNextEpisode(upcoming)
+                }
+                .font(.caption.weight(.bold))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(Color.accentColor, in: Capsule())
+                .foregroundStyle(.white)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(.black.opacity(0.8), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .padding(.horizontal, 20)
+            .padding(.bottom, 26)
+        }
+        .transition(.move(edge: .bottom).combined(with: .opacity))
     }
 
     private var loadingIndicator: some View {
@@ -712,119 +928,16 @@ public struct DirectMediaPlayerSheet: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    private var quickSettingsSheet: some View {
-        NavigationStack {
-            List {
-                Section("播放倍速") {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach([0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0], id: \.self) { speed in
-                                Button {
-                                    controller.setPlaybackSpeed(speed)
-                                } label: {
-                                    Text(String(format: "%.2gx", speed))
-                                        .font(.subheadline.weight(.semibold))
-                                        .padding(.horizontal, 12)
-                                        .padding(.vertical, 6)
-                                        .background(
-                                            abs(controller.playbackSpeed - speed) < 0.01
-                                                ? Color.accentColor
-                                                : Color.secondary.opacity(0.15),
-                                            in: Capsule()
-                                        )
-                                        .foregroundStyle(abs(controller.playbackSpeed - speed) < 0.01 ? .white : .primary)
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                        .padding(.vertical, 4)
-                    }
-                }
-
-                Section("画面比例") {
-                    Picker("比例", selection: $aspectRatioMode) {
-                        ForEach(PlayerAspectRatioMode.allCases) { mode in
-                            Text(mode.rawValue).tag(mode)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                }
-
-                if !controller.audioTracks.isEmpty {
-                    Section("音轨选择") {
-                        ForEach(controller.audioTracks) { track in
-                            Button {
-                                controller.selectAudioTrack(at: track.id)
-                            } label: {
-                                HStack {
-                                    Text(track.displayName)
-                                        .foregroundStyle(.primary)
-                                    Spacer()
-                                    if controller.selectedAudioTrackIndex == track.id {
-                                        Image(systemName: "checkmark")
-                                            .foregroundStyle(Color.accentColor)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                Section("外挂字幕（.srt / .vtt）") {
-                    #if os(iOS)
-                    Button {
-                        showingQuickSettings = false
-                        Task { @MainActor in
-                            try? await Task.sleep(nanoseconds: 250_000_000)
-                            showingSubtitleImporter = true
-                        }
-                    } label: {
-                        Label("加载外挂字幕文件", systemImage: "captions.bubble")
-                    }
-                    #endif
-                    if let subName = controller.externalSubtitleName {
-                        HStack {
-                            Text("当前字幕：\(subName)")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                            Button("移除", role: .destructive) {
-                                controller.clearExternalSubtitle()
-                            }
-                            .font(.caption)
-                        }
-                    }
-                }
-
-                Section("画中画") {
-                    HStack {
-                        Label("系统画中画", systemImage: "pip.enter")
-                        Spacer()
-                        Text(controller.isPiPSupported ? (prefs.playback.autoEnterPiP ? "已开启自动进入" : "可用") : "当前设备不支持")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-            }
-            .navigationTitle("播放选项")
-            #if os(iOS)
-            .navigationBarTitleDisplayMode(.inline)
-            #endif
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭") { showingQuickSettings = false }
-                }
-            }
-        }
-    }
-
     private func bindSleepTimerHooks() {
-        SleepTimerController.shared.onVolumeFactorChange = { [weak controller] factor in
-            controller?.applySleepTimerVolumeFactor(factor)
-        }
-        SleepTimerController.shared.onTimerExpired = { [weak controller] in
-            controller?.pause()
-        }
+        SleepTimerController.shared.registerHooks(
+            ownerID: sleepTimerHookOwnerID,
+            onVolumeFactorChange: { [weak controller] factor in
+                controller?.applySleepTimerVolumeFactor(factor)
+            },
+            onTimerExpired: { [weak controller] in
+                controller?.pause()
+            }
+        )
     }
 
     private func startNextEpisodeCountdownIfNeeded() {
@@ -859,5 +972,199 @@ public struct DirectMediaPlayerSheet: View {
         nextEpisodeTask = nil
         nextEpisodeCountdown = nil
         currentItem = next
+    }
+}
+
+/// Extracted quick settings sheet preventing SwiftUI expression type-check timeouts (Codex #10).
+private struct DirectPlayerQuickSettingsSheet: View {
+    @ObservedObject var controller: DirectMediaPlayerController
+    @ObservedObject var prefs: PersonalMediaPreferencesStore
+    @ObservedObject var pictureStore: VideoPictureAdjustmentsStore
+    @ObservedObject var subtitleStudio: SubtitleAppearanceStudio
+    @ObservedObject var danmakuStore: DanmakuSettingsStore
+    let currentItem: DirectPlaybackItem
+    @Binding var aspectRatioMode: PlayerAspectRatioMode
+    let onRequestSubtitleImport: () -> Void
+    let onOpenUpNext: () -> Void
+    let onOpenDanmakuPanel: () -> Void
+
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List {
+                speedSection
+                aspectRatioSection
+                chapterSection
+                pictureSection
+                danmakuQuickSection
+                audioTrackSection
+                subtitleSection
+                queueAndPiPSection
+            }
+            .navigationTitle("播放选项")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { dismiss() }
+                }
+            }
+        }
+    }
+
+    private var speedSection: some View {
+        Section("播放倍速") {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach([0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0], id: \.self) { speed in
+                        let selected = abs(controller.playbackSpeed - speed) < 0.01
+                        Button {
+                            controller.setPlaybackSpeed(speed)
+                        } label: {
+                            Text(String(format: "%.2gx", speed))
+                                .font(.subheadline.weight(.semibold))
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .background(selected ? Color.accentColor : Color.secondary.opacity(0.15), in: Capsule())
+                                .foregroundStyle(selected ? .white : .primary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.vertical, 4)
+            }
+        }
+    }
+
+    private var aspectRatioSection: some View {
+        Section("画面比例") {
+            Picker("比例", selection: $aspectRatioMode) {
+                ForEach(PlayerAspectRatioMode.allCases) { mode in
+                    Text(mode.rawValue).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+        }
+    }
+
+    @ViewBuilder
+    private var chapterSection: some View {
+        let model = ChapterScrubberModel(
+            duration: controller.duration,
+            chapters: controller.chapters,
+            introOutro: IntroOutroSkipEngine.shared.markers(for: currentItem.id),
+            notes: PersonalMediaRecordsStore.shared.notes.filter { $0.mediaID == currentItem.id }
+        )
+        if !model.markers.isEmpty {
+            Section("章节与标记") {
+                ChapterScrubberBarView(model: model, currentTime: controller.currentTime) { target in
+                    controller.seek(to: target)
+                    dismiss()
+                }
+            }
+        }
+    }
+
+    private var pictureSection: some View {
+        Section("画面调节") {
+            VideoPictureAdjustmentsStrip(store: pictureStore)
+        }
+    }
+
+    private var danmakuQuickSection: some View {
+        Section("弹幕快捷设置") {
+            Toggle("显示弹幕", isOn: $danmakuStore.settings.isOverlayActive)
+            Button(action: onOpenDanmakuPanel) {
+                Label("打开完整弹幕面板", systemImage: "captions.bubble.fill")
+            }
+            #if !os(tvOS)
+            HStack {
+                Text("不透明度")
+                Spacer()
+                Text("\(Int(danmakuStore.settings.opacity * 100))%")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            Slider(value: $danmakuStore.settings.opacity, in: 0.2...1.0, step: 0.05)
+            #endif
+        }
+    }
+
+    @ViewBuilder
+    private var audioTrackSection: some View {
+        if !controller.audioTracks.isEmpty {
+            Section("音轨选择") {
+                ForEach(controller.audioTracks) { track in
+                    Button {
+                        controller.selectAudioTrack(at: track.id)
+                    } label: {
+                        HStack {
+                            Text(track.displayName).foregroundStyle(.primary)
+                            Spacer()
+                            if controller.selectedAudioTrackIndex == track.id {
+                                Image(systemName: "checkmark").foregroundStyle(Color.accentColor)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private var subtitleSection: some View {
+        Section("外挂字幕（.srt / .vtt）") {
+            #if os(iOS)
+            Button(action: onRequestSubtitleImport) {
+                Label("加载外挂字幕文件", systemImage: "captions.bubble")
+            }
+            #endif
+            NavigationLink {
+                SubtitleAppearanceStudioView(studio: subtitleStudio)
+            } label: {
+                Label("字幕样式调节", systemImage: "textformat.size")
+            }
+            if let subName = controller.externalSubtitleName {
+                HStack {
+                    Text("当前字幕：\(subName)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("移除", role: .destructive) {
+                        controller.clearExternalSubtitle()
+                    }
+                    .font(.caption)
+                }
+            }
+        }
+    }
+
+    private var queueAndPiPSection: some View {
+        Section("工具与画中画") {
+            Button(action: onOpenUpNext) {
+                Label("待播列表", systemImage: "list.bullet.below.rectangle")
+            }
+            Button {
+                _ = QuickBookmarkClipCapture.capture(
+                    mediaID: currentItem.id,
+                    mediaTitle: currentItem.title,
+                    timestampSeconds: controller.currentTime,
+                    durationSeconds: controller.duration,
+                    subtitleSnippet: controller.activeSubtitleText,
+                    alsoSaveClip: true
+                )
+                dismiss()
+            } label: {
+                Label("一键书签截图笔记", systemImage: "bookmark.circle")
+            }
+            HStack {
+                Label("系统画中画", systemImage: "pip.enter")
+                Spacer()
+                Text(controller.isPiPSupported ? (prefs.playback.autoEnterPiP ? "已开启自动进入" : "可用") : "当前设备不支持")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
     }
 }

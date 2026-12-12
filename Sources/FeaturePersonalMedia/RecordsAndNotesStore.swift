@@ -243,7 +243,8 @@ public struct ResolvedMediaOverride: Codable, Hashable, Identifiable, Sendable {
 }
 
 /// Reactive persistence store for Watch History, Folder Favorites, Video Notes, and Unmatched Files.
-/// Uses O(1) ID indexes, cached pre-grouped day sections / category counts, and debounced off-MainActor atomic writes.
+/// Uses O(1) dictionary lookups, incremental Today/Yesterday/Earlier bucket updates, pre-lowercased
+/// search haystack caches, and zero-MainActor-I/O debounced atomic persistence (B069, B070, B071).
 @MainActor
 public final class PersonalMediaRecordsStore: ObservableObject {
     public static let shared = PersonalMediaRecordsStore()
@@ -276,7 +277,19 @@ public final class PersonalMediaRecordsStore: ObservableObject {
     private var historyByID: [String: WatchHistoryEntry] = [:]
     private var favoritesIndexByID: [String: Int] = [:]
     private var notesIndexByID: [String: Int] = [:]
+    private var unmatchedIndexByID: [String: Int] = [:]
     private var unmatchedKeySet: Set<String> = []
+
+    // Pre-lowercased search caches for instant O(N) ASCII/UTF-8 substring checks without per-keystroke allocation
+    private var historySearchCache: [String: String] = [:]
+    private var favoritesSearchCache: [String: String] = [:]
+    private var notesSearchCache: [String: String] = [:]
+    private var cachedStartOfToday: Date = Calendar.current.startOfDay(for: Date())
+    private var cachedStartOfYesterday: Date = Calendar.current.date(
+        byAdding: .day,
+        value: -1,
+        to: Calendar.current.startOfDay(for: Date())
+    ) ?? Calendar.current.startOfDay(for: Date())
 
     private let defaults: UserDefaults
     private let storageDirectory: URL?
@@ -329,13 +342,25 @@ public final class PersonalMediaRecordsStore: ObservableObject {
         historyByID[id]
     }
 
+    /// O(1) lookup for a favorite entry by ID.
+    public func favoriteEntry(for id: String) -> FolderFavoriteEntry? {
+        guard let idx = favoritesIndexByID[id], favorites.indices.contains(idx) else { return nil }
+        return favorites[idx]
+    }
+
+    /// O(1) lookup for a video note by ID.
+    public func noteEntry(for id: String) -> VideoNoteEntry? {
+        guard let idx = notesIndexByID[id], notes.indices.contains(idx) else { return nil }
+        return notes[idx]
+    }
+
     /// Returns cached Today/Yesterday/Earlier sections in O(1) when unfiltered,
-    /// or computes filtered sections when category/query filters are active.
+    /// or filters against the pre-lowercased search cache when category/query filters are active.
     public func groupedHistory(
         category: MediaRecordCategory = .all,
         searchQuery: String = ""
     ) -> [HistoryDaySection] {
-        let trimmedQuery = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedQuery = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if category == .all && trimmedQuery.isEmpty {
             return cachedDaySections
         }
@@ -344,12 +369,12 @@ public final class PersonalMediaRecordsStore: ObservableObject {
         result.reserveCapacity(cachedDaySections.count)
         for section in cachedDaySections {
             let matching = section.items.filter { entry in
-                let matchesCat = (category == .all || entry.category == category)
-                guard matchesCat else { return false }
+                if category != .all && entry.category != category {
+                    return false
+                }
                 if trimmedQuery.isEmpty { return true }
-                return entry.fileName.localizedCaseInsensitiveContains(trimmedQuery)
-                    || entry.title.localizedCaseInsensitiveContains(trimmedQuery)
-                    || entry.sourceName.localizedCaseInsensitiveContains(trimmedQuery)
+                let haystack = historySearchCache[entry.id] ?? Self.historySearchKey(for: entry)
+                return haystack.contains(trimmedQuery)
             }
             if !matching.isEmpty {
                 result.append(HistoryDaySection(id: section.id, title: section.title, items: matching))
@@ -358,8 +383,42 @@ public final class PersonalMediaRecordsStore: ObservableObject {
         return result
     }
 
+    /// Fast pre-lowercased search across favorites.
+    public func filteredFavorites(searchQuery: String = "", videosFirst: Bool = true) -> [FolderFavoriteEntry] {
+        let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let filtered: [FolderFavoriteEntry]
+        if query.isEmpty {
+            filtered = favorites
+        } else {
+            filtered = favorites.filter { fav in
+                let haystack = favoritesSearchCache[fav.id] ?? Self.favoriteSearchKey(for: fav)
+                return haystack.contains(query)
+            }
+        }
+        return filtered.sorted { lhs, rhs in
+            if videosFirst && lhs.isVideo != rhs.isVideo {
+                return lhs.isVideo && !rhs.isVideo
+            }
+            return lhs.addedAt > rhs.addedAt
+        }
+    }
+
+    /// Fast pre-lowercased search across video notes with optional tag filter.
+    public func filteredNotes(searchQuery: String = "", tag: String? = nil) -> [VideoNoteEntry] {
+        let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return notes.filter { note in
+            if let tag, !note.tags.contains(tag) {
+                return false
+            }
+            if query.isEmpty { return true }
+            let haystack = notesSearchCache[note.id] ?? Self.noteSearchKey(for: note)
+            return haystack.contains(query)
+        }
+    }
+
     /// Refreshes Today/Yesterday/Earlier bucketing (e.g., when midnight passes while app stays open).
     public func refreshDateGrouping(now: Date = Date()) {
+        updateDayBoundaries(now: now)
         rebuildHistoryDerivedCaches(now: now)
     }
 
@@ -385,58 +444,80 @@ public final class PersonalMediaRecordsStore: ObservableObject {
     }
 
     public func upsertHistory(_ entry: WatchHistoryEntry) {
+        let now = Date()
+        let todayStart = Calendar.current.startOfDay(for: now)
+        if todayStart != cachedStartOfToday {
+            updateDayBoundaries(now: now)
+            rebuildDaySectionsOnly(now: now)
+        }
+
+        let searchKey = Self.historySearchKey(for: entry)
+        historySearchCache[entry.id] = searchKey
+
         if let existingIdx = historyIndexByID[entry.id] {
             let oldEntry = history[existingIdx]
-            if existingIdx == 0 {
-                // O(1) in-place update at head without array shifting.
+            let isNewestHead = history.count == 1 || entry.lastPlayedAt >= (history.first?.lastPlayedAt ?? .distantPast)
+
+            if existingIdx == 0 && isNewestHead {
+                // O(1) in-place update at head without array shifting or full day-bucket resort.
                 history[0] = entry
                 historyByID[entry.id] = entry
                 if oldEntry.category != entry.category {
                     decrementCategoryCount(oldEntry.category)
                     incrementCategoryCount(entry.category)
                 }
-                let startOfToday = Calendar.current.startOfDay(for: Date())
-                if !cachedDaySections.isEmpty,
-                   cachedDaySections[0].id == "today",
-                   cachedDaySections[0].items.first?.id == entry.id,
-                   entry.lastPlayedAt >= startOfToday {
-                    cachedDaySections[0].items[0] = entry
-                } else {
-                    rebuildDaySectionsOnly()
+                if !incrementallyUpdateHeadDayBucket(entry) {
+                    rebuildDaySectionsOnly(now: now)
                 }
-                scheduleSave(history, key: Keys.history, fileName: "records_history.json")
-                return
-            } else {
-                history.remove(at: existingIdx)
-                history.insert(entry, at: 0)
-                for idx in 0...existingIdx {
-                    historyIndexByID[history[idx].id] = idx
-                }
-                historyByID[entry.id] = entry
-                if oldEntry.category != entry.category {
-                    decrementCategoryCount(oldEntry.category)
-                    incrementCategoryCount(entry.category)
-                }
-                rebuildDaySectionsOnly()
                 scheduleSave(history, key: Keys.history, fileName: "records_history.json")
                 return
             }
+
+            // Existing entry moved to head (or chronological slot if backdated sync entry, B070).
+            history.remove(at: existingIdx)
+            let targetIdx = insertionIndex(for: entry.lastPlayedAt)
+            history.insert(entry, at: targetIdx)
+            let minChanged = min(existingIdx, targetIdx)
+            let maxChanged = max(existingIdx, targetIdx)
+            for idx in minChanged...maxChanged {
+                historyIndexByID[history[idx].id] = idx
+            }
+            historyByID[entry.id] = entry
+            if oldEntry.category != entry.category {
+                decrementCategoryCount(oldEntry.category)
+                incrementCategoryCount(entry.category)
+            }
+            if targetIdx == 0, incrementallyMoveToTodayHead(entry, previousDate: oldEntry.lastPlayedAt) {
+                scheduleSave(history, key: Keys.history, fileName: "records_history.json")
+                return
+            }
+            rebuildDaySectionsOnly(now: now)
+            scheduleSave(history, key: Keys.history, fileName: "records_history.json")
+            return
         }
 
-        // New entry inserted at head.
-        history.insert(entry, at: 0)
+        // New entry inserted in chronological order (fast O(1) check for head insertion).
+        let targetIdx = insertionIndex(for: entry.lastPlayedAt)
+        history.insert(entry, at: targetIdx)
         historyByID[entry.id] = entry
-        for idx in history.indices {
+        for idx in targetIdx..<history.count {
             historyIndexByID[history[idx].id] = idx
         }
         incrementCategoryCount(entry.category)
-        rebuildDaySectionsOnly()
+        if targetIdx == 0 && entry.lastPlayedAt >= cachedStartOfToday {
+            prependToTodayBucket(entry)
+        } else {
+            rebuildDaySectionsOnly(now: now)
+        }
         scheduleSave(history, key: Keys.history, fileName: "records_history.json")
     }
 
     public func removeHistory(ids: Set<String>) {
         guard !ids.isEmpty else { return }
         history.removeAll { ids.contains($0.id) }
+        for id in ids {
+            historySearchCache.removeValue(forKey: id)
+        }
         rebuildHistoryIndexesAndCaches()
         scheduleSave(history, key: Keys.history, fileName: "records_history.json")
     }
@@ -446,6 +527,7 @@ public final class PersonalMediaRecordsStore: ObservableObject {
         history.removeAll()
         historyIndexByID.removeAll()
         historyByID.removeAll()
+        historySearchCache.removeAll()
         cachedDaySections = []
         cachedCategoryCounts = [.all: 0, .video: 0, .image: 0, .audio: 0]
         scheduleSave(history, key: Keys.history, fileName: "records_history.json")
@@ -458,6 +540,7 @@ public final class PersonalMediaRecordsStore: ObservableObject {
             favorites.remove(at: existingIdx)
         }
         favorites.insert(favorite, at: 0)
+        favoritesSearchCache[favorite.id] = Self.favoriteSearchKey(for: favorite)
         rebuildFavoritesIndex()
         scheduleSave(favorites, key: Keys.favorites, fileName: "records_favorites.json")
     }
@@ -465,6 +548,9 @@ public final class PersonalMediaRecordsStore: ObservableObject {
     public func removeFavorites(ids: Set<String>) {
         guard !ids.isEmpty else { return }
         favorites.removeAll { ids.contains($0.id) }
+        for id in ids {
+            favoritesSearchCache.removeValue(forKey: id)
+        }
         rebuildFavoritesIndex()
         scheduleSave(favorites, key: Keys.favorites, fileName: "records_favorites.json")
     }
@@ -488,6 +574,7 @@ public final class PersonalMediaRecordsStore: ObservableObject {
             tags: tags
         )
         notes.insert(note, at: 0)
+        notesSearchCache[note.id] = Self.noteSearchKey(for: note)
         rebuildNotesIndexAndTags()
         scheduleSave(notes, key: Keys.notes, fileName: "records_notes.json")
     }
@@ -497,17 +584,28 @@ public final class PersonalMediaRecordsStore: ObservableObject {
         let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         notes[idx].content = trimmed
+        let tagsChanged: Bool
         if let tags {
-            notes[idx].tags = VideoNoteEntry.normalizeTags(tags)
+            let normalized = VideoNoteEntry.normalizeTags(tags)
+            tagsChanged = (normalized != notes[idx].tags)
+            notes[idx].tags = normalized
+        } else {
+            tagsChanged = false
         }
         notes[idx].updatedAt = Date()
-        rebuildAllNoteTags()
+        notesSearchCache[id] = Self.noteSearchKey(for: notes[idx])
+        if tagsChanged {
+            rebuildAllNoteTags()
+        }
         scheduleSave(notes, key: Keys.notes, fileName: "records_notes.json")
     }
 
     public func removeNotes(ids: Set<String>) {
         guard !ids.isEmpty else { return }
         notes.removeAll { ids.contains($0.id) }
+        for id in ids {
+            notesSearchCache.removeValue(forKey: id)
+        }
         rebuildNotesIndexAndTags()
         scheduleSave(notes, key: Keys.notes, fileName: "records_notes.json")
     }
@@ -548,6 +646,7 @@ public final class PersonalMediaRecordsStore: ObservableObject {
     public func addUnmatchedFile(_ file: UnmatchedMediaFile) {
         let compositeKey = "\(file.sourceName)::\(file.relativePath)"
         guard unmatchedKeySet.insert(compositeKey).inserted else { return }
+        unmatchedIndexByID[file.id] = unmatchedFiles.count
         unmatchedFiles.append(file)
         scheduleSave(unmatchedFiles, key: Keys.unmatched, fileName: "records_unmatched.json")
     }
@@ -557,9 +656,10 @@ public final class PersonalMediaRecordsStore: ObservableObject {
         guard !trimmedTitle.isEmpty else { return }
         let trimmedTMDB = tmdbID?.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        if let idx = unmatchedFiles.firstIndex(where: { $0.id == id }) {
+        if let idx = unmatchedIndexByID[id], unmatchedFiles.indices.contains(idx) {
             let file = unmatchedFiles.remove(at: idx)
             unmatchedKeySet.remove("\(file.sourceName)::\(file.relativePath)")
+            rebuildUnmatchedIndex()
             let override = ResolvedMediaOverride(
                 id: file.id,
                 relativePath: file.relativePath,
@@ -575,10 +675,26 @@ public final class PersonalMediaRecordsStore: ObservableObject {
 
     public func resetLocalLibraryIndex() {
         unmatchedFiles.removeAll()
+        unmatchedIndexByID.removeAll()
         unmatchedKeySet.removeAll()
         resolvedOverrides.removeAll()
         scheduleSave(unmatchedFiles, key: Keys.unmatched, fileName: "records_unmatched.json")
         scheduleSave(resolvedOverrides, key: Keys.overrides, fileName: "records_overrides.json")
+    }
+
+    /// Bulk-replaces records from an imported backup snapshot while keeping indexes consistent (N078).
+    public func restoreFromBackup(
+        history: [WatchHistoryEntry],
+        favorites: [FolderFavoriteEntry],
+        notes: [VideoNoteEntry]
+    ) {
+        self.history = history.sorted { $0.lastPlayedAt > $1.lastPlayedAt }
+        self.favorites = favorites.sorted { $0.addedAt > $1.addedAt }
+        self.notes = notes.sorted { $0.updatedAt > $1.updatedAt }
+        rebuildAllIndexesAndCaches()
+        scheduleSave(self.history, key: Keys.history, fileName: "records_history.json")
+        scheduleSave(self.favorites, key: Keys.favorites, fileName: "records_favorites.json")
+        scheduleSave(self.notes, key: Keys.notes, fileName: "records_notes.json")
     }
 
     /// Awaits all pending debounced background writes.
@@ -592,24 +708,99 @@ public final class PersonalMediaRecordsStore: ObservableObject {
 
     // MARK: - Private Indexing & Caches
 
+    private func insertionIndex(for date: Date) -> Int {
+        guard let first = history.first else { return 0 }
+        if date >= first.lastPlayedAt { return 0 }
+        var low = 0
+        var high = history.count
+        while low < high {
+            let mid = low + (high - low) / 2
+            if history[mid].lastPlayedAt > date {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
+        return low
+    }
+
+    private func updateDayBoundaries(now: Date) {
+        let cal = Calendar.current
+        cachedStartOfToday = cal.startOfDay(for: now)
+        cachedStartOfYesterday = cal.date(byAdding: .day, value: -1, to: cachedStartOfToday) ?? cachedStartOfToday
+    }
+
+    private func incrementallyUpdateHeadDayBucket(_ entry: WatchHistoryEntry) -> Bool {
+        guard entry.lastPlayedAt >= cachedStartOfToday,
+              !cachedDaySections.isEmpty,
+              cachedDaySections[0].id == "today",
+              cachedDaySections[0].items.first?.id == entry.id else {
+            return false
+        }
+        cachedDaySections[0].items[0] = entry
+        return true
+    }
+
+    private func incrementallyMoveToTodayHead(_ entry: WatchHistoryEntry, previousDate: Date) -> Bool {
+        guard entry.lastPlayedAt >= cachedStartOfToday else { return false }
+        let oldBucketID: String
+        if previousDate >= cachedStartOfToday {
+            oldBucketID = "today"
+        } else if previousDate >= cachedStartOfYesterday {
+            oldBucketID = "yesterday"
+        } else {
+            oldBucketID = "earlier"
+        }
+        var sections = cachedDaySections
+        if let sectionIdx = sections.firstIndex(where: { $0.id == oldBucketID }) {
+            sections[sectionIdx].items.removeAll { $0.id == entry.id }
+            if sections[sectionIdx].items.isEmpty {
+                sections.remove(at: sectionIdx)
+            }
+        }
+        if let todayIdx = sections.firstIndex(where: { $0.id == "today" }) {
+            sections[todayIdx].items.insert(entry, at: 0)
+        } else {
+            sections.insert(HistoryDaySection(id: "today", title: "今天", items: [entry]), at: 0)
+        }
+        cachedDaySections = sections
+        return true
+    }
+
+    private func prependToTodayBucket(_ entry: WatchHistoryEntry) {
+        var sections = cachedDaySections
+        if !sections.isEmpty, sections[0].id == "today" {
+            sections[0].items.insert(entry, at: 0)
+        } else {
+            sections.insert(HistoryDaySection(id: "today", title: "今天", items: [entry]), at: 0)
+        }
+        cachedDaySections = sections
+    }
+
     private func rebuildAllIndexesAndCaches() {
+        updateDayBoundaries(now: Date())
         rebuildHistoryIndexesAndCaches()
         rebuildFavoritesIndex()
         rebuildNotesIndexAndTags()
+        rebuildUnmatchedIndex()
         unmatchedKeySet = Set(unmatchedFiles.map { "\($0.sourceName)::\($0.relativePath)" })
     }
 
     private func rebuildHistoryIndexesAndCaches() {
         var idxMap: [String: Int] = [:]
         var entryMap: [String: WatchHistoryEntry] = [:]
+        var searchMap: [String: String] = [:]
         idxMap.reserveCapacity(history.count)
         entryMap.reserveCapacity(history.count)
+        searchMap.reserveCapacity(history.count)
         for (idx, item) in history.enumerated() {
             idxMap[item.id] = idx
             entryMap[item.id] = item
+            searchMap[item.id] = Self.historySearchKey(for: item)
         }
         historyIndexByID = idxMap
         historyByID = entryMap
+        historySearchCache = searchMap
         rebuildHistoryDerivedCaches()
     }
 
@@ -623,9 +814,9 @@ public final class PersonalMediaRecordsStore: ObservableObject {
     }
 
     private func rebuildDaySectionsOnly(now: Date = Date()) {
-        let cal = Calendar.current
-        let startOfToday = cal.startOfDay(for: now)
-        let startOfYesterday = cal.date(byAdding: .day, value: -1, to: startOfToday) ?? startOfToday
+        updateDayBoundaries(now: now)
+        let startOfToday = cachedStartOfToday
+        let startOfYesterday = cachedStartOfYesterday
 
         var today: [WatchHistoryEntry] = []
         var yesterday: [WatchHistoryEntry] = []
@@ -670,21 +861,38 @@ public final class PersonalMediaRecordsStore: ObservableObject {
 
     private func rebuildFavoritesIndex() {
         var map: [String: Int] = [:]
+        var searchMap: [String: String] = [:]
         map.reserveCapacity(favorites.count)
+        searchMap.reserveCapacity(favorites.count)
         for (idx, item) in favorites.enumerated() {
             map[item.id] = idx
+            searchMap[item.id] = Self.favoriteSearchKey(for: item)
         }
         favoritesIndexByID = map
+        favoritesSearchCache = searchMap
     }
 
     private func rebuildNotesIndexAndTags() {
         var map: [String: Int] = [:]
+        var searchMap: [String: String] = [:]
         map.reserveCapacity(notes.count)
+        searchMap.reserveCapacity(notes.count)
         for (idx, item) in notes.enumerated() {
             map[item.id] = idx
+            searchMap[item.id] = Self.noteSearchKey(for: item)
         }
         notesIndexByID = map
+        notesSearchCache = searchMap
         rebuildAllNoteTags()
+    }
+
+    private func rebuildUnmatchedIndex() {
+        var map: [String: Int] = [:]
+        map.reserveCapacity(unmatchedFiles.count)
+        for (idx, item) in unmatchedFiles.enumerated() {
+            map[item.id] = idx
+        }
+        unmatchedIndexByID = map
     }
 
     private func rebuildAllNoteTags() {
@@ -697,13 +905,34 @@ public final class PersonalMediaRecordsStore: ObservableObject {
         allNoteTags = set.sorted()
     }
 
+    private static func historySearchKey(for entry: WatchHistoryEntry) -> String {
+        "\(entry.fileName)\u{0}\(entry.title)\u{0}\(entry.sourceName)".lowercased()
+    }
+
+    private static func favoriteSearchKey(for fav: FolderFavoriteEntry) -> String {
+        "\(fav.title)\u{0}\(fav.path)\u{0}\(fav.sourceName)".lowercased()
+    }
+
+    private static func noteSearchKey(for note: VideoNoteEntry) -> String {
+        let tagsJoined = note.tags.joined(separator: " ")
+        return "\(note.mediaTitle)\u{0}\(note.content)\u{0}\(tagsJoined)".lowercased()
+    }
+
     private func scheduleSave<T: Encodable & Sendable>(_ value: T, key: String, fileName: String) {
         let targetURL = storageDirectory?.appendingPathComponent(fileName)
         let actor = persistence
-        Task { [weak self] in
-            await actor.scheduleSave(value, key: key, fileURL: targetURL) { [weak self] data in
-                await MainActor.run { [weak self] in
-                    self?.defaults.set(data, forKey: key)
+        if let targetURL {
+            // Zero-MainActor-I/O atomic file persistence on background actor (B069).
+            Task {
+                await actor.scheduleSave(value, key: key, fileURL: targetURL, onEncoded: nil)
+            }
+        } else {
+            // Fallback for custom ephemeral UserDefaults suites without a storage directory.
+            Task { [weak self] in
+                await actor.scheduleSave(value, key: key, fileURL: nil) { [weak self] data in
+                    await MainActor.run { [weak self] in
+                        self?.defaults.set(data, forKey: key)
+                    }
                 }
             }
         }

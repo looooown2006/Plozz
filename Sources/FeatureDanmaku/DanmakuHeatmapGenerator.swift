@@ -74,12 +74,26 @@ public struct DanmakuHeatmapData: Equatable, Sendable {
         totalComments: 0
     )
 
-    /// O(1) lookup for the normalized danmaku energy at a playback timestamp.
+    /// O(1) overflow-safe lookup for the normalized danmaku energy at a playback timestamp.
     public func energy(at timeSeconds: TimeInterval) -> Double {
         guard !buckets.isEmpty, duration > 0, bucketDuration > 0, timeSeconds.isFinite else { return 0.0 }
         let clamped = max(0.0, min(duration, timeSeconds))
-        let idx = min(buckets.count - 1, max(0, Int((clamped / bucketDuration).rounded(.towardZero))))
+        let ratio = clamped / bucketDuration
+        guard ratio.isFinite, ratio >= 0 else { return 0.0 }
+        let idx = ratio >= Double(buckets.count - 1) ? (buckets.count - 1) : max(0, Int(ratio.rounded(.towardZero)))
         return buckets[idx].normalizedEnergy
+    }
+
+    /// Exports detected peak markers as player-jumpable highlight chapters.
+    public func highlightChapters(
+        leadInSeconds: TimeInterval = 4.0,
+        leadOutSeconds: TimeInterval = 8.0
+    ) -> [DanmakuHighlightChapter] {
+        DanmakuPeakChapterExporter.exportChapters(
+            from: self,
+            leadInSeconds: leadInSeconds,
+            leadOutSeconds: leadOutSeconds
+        )
     }
 }
 
@@ -97,11 +111,10 @@ public enum DanmakuHeatmapGenerator: Sendable {
         let clampedBucketCount = max(4, min(600, bucketCount))
         guard !comments.isEmpty else { return .empty }
 
-        // Determine timeline duration in O(N) if not explicitly provided.
         var inferredMaxTime: TimeInterval = 0
         var validCount = 0
         for c in comments {
-            guard c.timeSeconds.isFinite, c.timeSeconds >= 0 else { continue }
+            guard c.timeSeconds.isFinite, c.timeSeconds >= 0, c.timeSeconds < 1e9 else { continue }
             validCount += 1
             if c.timeSeconds > inferredMaxTime {
                 inferredMaxTime = c.timeSeconds
@@ -109,11 +122,14 @@ public enum DanmakuHeatmapGenerator: Sendable {
         }
         guard validCount > 0 else { return .empty }
 
+        let hasExplicitDuration: Bool
         let resolvedDuration: TimeInterval
-        if let duration, duration.isFinite, duration > 0 {
+        if let duration, duration.isFinite, duration > 0, duration < 1e9 {
             resolvedDuration = duration
+            hasExplicitDuration = true
         } else {
             resolvedDuration = max(1.0, inferredMaxTime + 1.0)
+            hasExplicitDuration = false
         }
 
         let bucketDuration = resolvedDuration / Double(clampedBucketCount)
@@ -121,15 +137,31 @@ public enum DanmakuHeatmapGenerator: Sendable {
 
         var rawCounts = ContiguousArray<Int>(repeating: 0, count: clampedBucketCount)
         var sampleTexts = ContiguousArray<String?>(repeating: nil, count: clampedBucketCount)
+        var sampleWeights = ContiguousArray<Int>(repeating: 0, count: clampedBucketCount)
+        var countedTotal = 0
 
         for c in comments {
-            guard c.timeSeconds.isFinite, c.timeSeconds >= 0 else { continue }
-            let idx = min(clampedBucketCount - 1, max(0, Int((c.timeSeconds / bucketDuration).rounded(.towardZero))))
-            rawCounts[idx] += 1
-            if sampleTexts[idx] == nil && !c.text.isEmpty {
+            guard c.timeSeconds.isFinite, c.timeSeconds >= 0, c.timeSeconds < 1e9 else { continue }
+            // Ignore comments past explicit video duration so stray tail comments never create a fake end-of-video peak (fixes B069).
+            if hasExplicitDuration && c.timeSeconds > resolvedDuration + 2.0 {
+                continue
+            }
+            let ratio = c.timeSeconds / bucketDuration
+            guard ratio.isFinite, ratio >= 0 else { continue }
+            let idx = ratio >= Double(clampedBucketCount - 1)
+                ? (clampedBucketCount - 1)
+                : max(0, Int(ratio.rounded(.towardZero)))
+            let weight = max(1, c.weight)
+            rawCounts[idx] += weight
+            countedTotal += weight
+            // Prefer highest-weight (most popular / folded) sample text in each bucket.
+            if !c.text.isEmpty && (sampleTexts[idx] == nil || weight > sampleWeights[idx]) {
                 sampleTexts[idx] = c.text
+                sampleWeights[idx] = weight
             }
         }
+
+        guard countedTotal > 0 else { return .empty }
 
         // Smooth with a lightweight triangular kernel (O(B * radius)).
         let radius = max(0, min(4, smoothingRadius))
@@ -176,38 +208,57 @@ public enum DanmakuHeatmapGenerator: Sendable {
             ))
         }
 
-        // Detect separated local maxima as peak "高能" markers.
-        let peakThreshold = min(1.0, max(0.05, minPeakEnergy))
-        let minBucketSpacing = max(2, clampedBucketCount / max(4, maxPeaks * 2))
-        var candidates: [Int] = []
-        for i in 0..<clampedBucketCount {
-            let e = buckets[i].normalizedEnergy
-            guard e >= peakThreshold else { continue }
-            let left = i > 0 ? buckets[i - 1].normalizedEnergy : 0.0
-            let right = i + 1 < clampedBucketCount ? buckets[i + 1].normalizedEnergy : 0.0
-            if e >= left && e >= right {
-                candidates.append(i)
+        let safeMaxPeaks = max(0, maxPeaks)
+        var peaks: [DanmakuPeakMarker] = []
+        if safeMaxPeaks > 0 {
+            let peakThreshold = min(1.0, max(0.05, minPeakEnergy))
+            let minBucketSpacing = max(2, clampedBucketCount / max(4, safeMaxPeaks * 2))
+            var candidates: [Int] = []
+            var i = 0
+            while i < clampedBucketCount {
+                let e = buckets[i].normalizedEnergy
+                if e >= peakThreshold && buckets[i].count > 0 {
+                    // Collapse flat plateaus to their midpoint bucket so plateau ties never flood candidates.
+                    var plateauEnd = i
+                    while plateauEnd + 1 < clampedBucketCount && abs(buckets[plateauEnd + 1].normalizedEnergy - e) < 1e-6 {
+                        plateauEnd += 1
+                    }
+                    let left = i > 0 ? buckets[i - 1].normalizedEnergy : 0.0
+                    let right = plateauEnd + 1 < clampedBucketCount ? buckets[plateauEnd + 1].normalizedEnergy : 0.0
+                    if e >= left && e >= right {
+                        candidates.append((i + plateauEnd) / 2)
+                    }
+                    i = plateauEnd + 1
+                } else {
+                    i += 1
+                }
             }
-        }
-        candidates.sort { buckets[$0].normalizedEnergy > buckets[$1].normalizedEnergy }
 
-        var selectedIndices: [Int] = []
-        for idx in candidates {
-            if selectedIndices.count >= max(0, maxPeaks) { break }
-            if selectedIndices.allSatisfy({ abs($0 - idx) >= minBucketSpacing }) {
-                selectedIndices.append(idx)
+            candidates.sort { lhs, rhs in
+                let le = buckets[lhs].normalizedEnergy
+                let re = buckets[rhs].normalizedEnergy
+                if le != re { return le > re }
+                return buckets[lhs].count > buckets[rhs].count
             }
-        }
-        selectedIndices.sort()
 
-        let peaks = selectedIndices.enumerated().map { rank, idx in
-            DanmakuPeakMarker(
-                id: rank,
-                timeSeconds: buckets[idx].midpointTime,
-                energy: buckets[idx].normalizedEnergy,
-                commentCount: buckets[idx].count,
-                sampleText: sampleTexts[idx]
-            )
+            var selectedIndices: [Int] = []
+            for idx in candidates {
+                if selectedIndices.count >= safeMaxPeaks { break }
+                if selectedIndices.allSatisfy({ abs($0 - idx) >= minBucketSpacing }) {
+                    selectedIndices.append(idx)
+                }
+            }
+            selectedIndices.sort()
+
+            peaks = selectedIndices.enumerated().map { rank, idx in
+                DanmakuPeakMarker(
+                    id: rank,
+                    timeSeconds: buckets[idx].midpointTime,
+                    energy: buckets[idx].normalizedEnergy,
+                    commentCount: buckets[idx].count,
+                    sampleText: sampleTexts[idx]
+                )
+            }
         }
 
         return DanmakuHeatmapData(
@@ -216,7 +267,7 @@ public enum DanmakuHeatmapGenerator: Sendable {
             buckets: buckets,
             peaks: peaks,
             maxBucketCount: maxRawCount,
-            totalComments: validCount
+            totalComments: countedTotal
         )
     }
 }
@@ -241,49 +292,37 @@ public struct DanmakuHeatmapBarView: View {
     }
 
     public var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            heatmapCanvas
+            #if os(tvOS)
+            if onSeek != nil && !heatmap.peaks.isEmpty {
+                tvOSPeakRow
+            }
+            #endif
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("弹幕高能热力图")
+    }
+
+    private var progressRatio: Double {
+        guard heatmap.duration > 0, currentTime.isFinite else { return 0 }
+        return min(1.0, max(0.0, currentTime / heatmap.duration))
+    }
+
+    private var heatmapCanvas: some View {
         GeometryReader { proxy in
             let width = proxy.size.width
-            let height = proxy.size.height
-            let progressRatio: Double = {
-                guard heatmap.duration > 0, currentTime.isFinite else { return 0 }
-                return min(1.0, max(0.0, currentTime / heatmap.duration))
-            }()
+            let ratioValue = progressRatio
 
-            ZStack(alignment: .leading) {
-                Canvas { context, size in
-                    guard size.width > 1, size.height > 1, !heatmap.buckets.isEmpty else { return }
-                    let curvePath = Self.makeCurvePath(buckets: heatmap.buckets, size: size)
-
-                    // Unplayed translucent curve
-                    context.fill(curvePath, with: .color(.white.opacity(0.24)))
-
-                    // Played highlighted curve clipped at current playhead
-                    let playedWidth = size.width * CGFloat(progressRatio)
-                    if playedWidth > 0 {
-                        context.drawLayer { layer in
-                            layer.clip(to: Path(CGRect(x: 0, y: 0, width: playedWidth, height: size.height)))
-                            layer.fill(
-                                curvePath,
-                                with: .linearGradient(
-                                    Gradient(colors: [accentColor.opacity(0.45), accentColor.opacity(0.9)]),
-                                    startPoint: CGPoint(x: 0, y: size.height),
-                                    endPoint: CGPoint(x: 0, y: 0)
-                                )
-                            )
-                        }
-                    }
-
-                    // Peak markers
-                    if heatmap.duration > 0 {
-                        for peak in heatmap.peaks {
-                            let ratio = min(1.0, max(0.0, peak.timeSeconds / heatmap.duration))
-                            let x = CGFloat(ratio) * size.width
-                            let y = max(CGFloat(3.0), size.height * CGFloat(1.0 - peak.energy * 0.85))
-                            let dot = Path(ellipseIn: CGRect(x: x - 2.5, y: y - 2.5, width: 5.0, height: 5.0))
-                            context.fill(dot, with: .color(.yellow))
-                        }
-                    }
-                }
+            Canvas { context, size in
+                guard size.width > 1, size.height > 1, !heatmap.buckets.isEmpty else { return }
+                Self.drawHeatmap(
+                    in: &context,
+                    size: size,
+                    heatmap: heatmap,
+                    progressRatio: ratioValue,
+                    accentColor: accentColor
+                )
             }
             .contentShape(Rectangle())
             #if !os(tvOS)
@@ -298,6 +337,66 @@ public struct DanmakuHeatmapBarView: View {
             #endif
         }
         .frame(height: 28)
+    }
+
+    #if os(tvOS)
+    private var tvOSPeakRow: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(heatmap.peaks) { peak in
+                    Button {
+                        onSeek?(peak.timeSeconds)
+                    } label: {
+                        Text(Self.formatShortTime(peak.timeSeconds))
+                            .font(.caption2.monospacedDigit())
+                    }
+                }
+            }
+        }
+    }
+    #endif
+
+    private static func drawHeatmap(
+        in context: inout GraphicsContext,
+        size: CGSize,
+        heatmap: DanmakuHeatmapData,
+        progressRatio: Double,
+        accentColor: Color
+    ) {
+        let curvePath = makeCurvePath(buckets: heatmap.buckets, size: size)
+        context.fill(curvePath, with: .color(.white.opacity(0.24)))
+
+        let playedWidth = size.width * CGFloat(progressRatio)
+        if playedWidth > 0 {
+            context.drawLayer { layer in
+                layer.clip(to: Path(CGRect(x: 0, y: 0, width: playedWidth, height: size.height)))
+                layer.fill(
+                    curvePath,
+                    with: .linearGradient(
+                        Gradient(colors: [accentColor.opacity(0.45), accentColor.opacity(0.92)]),
+                        startPoint: CGPoint(x: 0, y: size.height),
+                        endPoint: CGPoint(x: 0, y: 0)
+                    )
+                )
+            }
+        }
+
+        // Playhead indicator line
+        let playheadX = max(1.0, min(size.width - 1.0, playedWidth))
+        var line = Path()
+        line.move(to: CGPoint(x: playheadX, y: 0))
+        line.addLine(to: CGPoint(x: playheadX, y: size.height))
+        context.stroke(line, with: .color(.white.opacity(0.85)), lineWidth: 1.2)
+
+        if heatmap.duration > 0 {
+            for peak in heatmap.peaks {
+                let ratio = min(1.0, max(0.0, peak.timeSeconds / heatmap.duration))
+                let x = CGFloat(ratio) * size.width
+                let y = max(CGFloat(3.0), size.height * CGFloat(1.0 - peak.energy * 0.85))
+                let dot = Path(ellipseIn: CGRect(x: x - 2.5, y: y - 2.5, width: 5.0, height: 5.0))
+                context.fill(dot, with: .color(.yellow))
+            }
+        }
     }
 
     private static func makeCurvePath(buckets: [DanmakuHeatmapBucket], size: CGSize) -> Path {
@@ -331,5 +430,11 @@ public struct DanmakuHeatmapBarView: View {
         path.addLine(to: CGPoint(x: size.width, y: size.height))
         path.closeSubpath()
         return path
+    }
+
+    private static func formatShortTime(_ seconds: TimeInterval) -> String {
+        guard seconds.isFinite, seconds >= 0 else { return "00:00" }
+        let total = Int(seconds)
+        return String(format: "%02d:%02d", total / 60, total % 60)
     }
 }

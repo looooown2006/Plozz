@@ -50,7 +50,8 @@ public struct CacheUsageSnapshot: Equatable, Sendable {
     }
 }
 
-/// Off-MainActor, cancellable cache size scanner with TTL memoization and concurrent category cleanup.
+/// Off-MainActor, cancellable cache size scanner with 30s TTL memoization, in-flight scan coalescing,
+/// incremental delta updates on clear, and parallel async category eviction (B081).
 public actor CacheManagementService {
     public static let shared = CacheManagementService()
 
@@ -60,6 +61,7 @@ public actor CacheManagementService {
     private let ttlSeconds: TimeInterval
 
     private var cachedSnapshot: CacheUsageSnapshot?
+    private var inFlightScanTask: Task<CacheUsageSnapshot, Never>?
 
     public init(
         cachesDirectory: URL? = nil,
@@ -75,7 +77,8 @@ public actor CacheManagementService {
         self.ttlSeconds = max(0, ttlSeconds)
     }
 
-    /// Scans all cache categories concurrently off MainActor, returning a memoized result when within TTL.
+    /// Scans all cache categories concurrently off MainActor, returning a memoized result when within TTL
+    /// and coalescing concurrent calls to prevent disk scan stampedes.
     public func scanSizes(forceRefresh: Bool = false) async -> CacheUsageSnapshot {
         if !forceRefresh,
            let cached = cachedSnapshot,
@@ -83,80 +86,132 @@ public actor CacheManagementService {
             return cached
         }
 
+        if !forceRefresh, let activeTask = inFlightScanTask {
+            return await activeTask.value
+        }
+
+        let cachesDir = cachesDirectory
+        let localDir = localMetadataDirectory
+        let includeURLCache = includeSharedURLCache
+        let fallbackSnapshot = cachedSnapshot
+
+        let task = Task<CacheUsageSnapshot, Never>(priority: .utility) {
+            let pairs: [(CacheCategory, Int64)] = await withTaskGroup(of: (CacheCategory, Int64).self) { group in
+                for category in CacheCategory.allCases {
+                    group.addTask {
+                        guard !Task.isCancelled else { return (category, 0) }
+                        return (category, Self.scanSingleCategory(
+                            category,
+                            cachesDir: cachesDir,
+                            localDir: localDir,
+                            includeURLCache: includeURLCache
+                        ))
+                    }
+                }
+
+                var results: [(CacheCategory, Int64)] = []
+                results.reserveCapacity(CacheCategory.allCases.count)
+                for await pair in group {
+                    results.append(pair)
+                }
+                return results
+            }
+
+            if Task.isCancelled {
+                return fallbackSnapshot ?? CacheUsageSnapshot()
+            }
+
+            var map: [CacheCategory: Int64] = [:]
+            for (cat, bytes) in pairs {
+                map[cat] = bytes
+            }
+
+            return CacheUsageSnapshot(
+                videoPrecacheBytes: map[.videoPrecache] ?? 0,
+                imageCacheBytes: map[.imageCache] ?? 0,
+                serverCacheBytes: map[.serverCache] ?? 0,
+                localMetadataBytes: map[.localMetadata] ?? 0,
+                musicArtworkBytes: map[.musicArtwork] ?? 0,
+                scannedAt: Date()
+            )
+        }
+
+        inFlightScanTask = task
+        let snapshot = await task.value
+        inFlightScanTask = nil
+        if !Task.isCancelled {
+            cachedSnapshot = snapshot
+        }
+        return snapshot
+    }
+
+    /// Concurrently clears the requested cache categories off MainActor and incrementally updates
+    /// only the affected categories in the cached snapshot instead of re-scanning untouched directories.
+    public func clear(categories: Set<CacheCategory>) async -> CacheUsageSnapshot {
+        guard !categories.isEmpty else {
+            return await scanSizes(forceRefresh: false)
+        }
+
         let cachesDir = cachesDirectory
         let localDir = localMetadataDirectory
         let includeURLCache = includeSharedURLCache
 
-        let pairs: [(CacheCategory, Int64)] = await withTaskGroup(of: (CacheCategory, Int64).self) { group in
-            for category in CacheCategory.allCases {
-                group.addTask {
-                    guard !Task.isCancelled else { return (category, 0) }
-                    switch category {
-                    case .videoPrecache:
-                        return (category, Self.scanDirectorySize(cachesDir.appendingPathComponent("VideoPrecache")))
-                    case .imageCache:
-                        let dirBytes = Self.scanDirectorySize(cachesDir.appendingPathComponent("ImageCache"))
-                        let urlBytes = includeURLCache ? Int64(URLCache.shared.currentDiskUsage) : 0
-                        return (category, dirBytes + urlBytes)
-                    case .serverCache:
-                        return (category, Self.scanDirectorySize(cachesDir.appendingPathComponent("ServerCache")))
-                    case .localMetadata:
-                        return (category, Self.scanDirectorySize(localDir))
-                    case .musicArtwork:
-                        return (category, Self.scanDirectorySize(cachesDir.appendingPathComponent("MusicArtwork")))
-                    }
-                }
-            }
-
-            var results: [(CacheCategory, Int64)] = []
-            results.reserveCapacity(CacheCategory.allCases.count)
-            for await pair in group {
-                results.append(pair)
-            }
-            return results
+        // Clear URLCache once outside child tasks to avoid shared mutable races (Codex #12).
+        if categories.contains(.imageCache) && includeURLCache {
+            URLCache.shared.removeAllCachedResponses()
         }
 
-        if Task.isCancelled {
-            return cachedSnapshot ?? CacheUsageSnapshot()
-        }
-
-        var map: [CacheCategory: Int64] = [:]
-        for (cat, bytes) in pairs {
-            map[cat] = bytes
-        }
-
-        let snapshot = CacheUsageSnapshot(
-            videoPrecacheBytes: map[.videoPrecache] ?? 0,
-            imageCacheBytes: map[.imageCache] ?? 0,
-            serverCacheBytes: map[.serverCache] ?? 0,
-            localMetadataBytes: map[.localMetadata] ?? 0,
-            musicArtworkBytes: map[.musicArtwork] ?? 0,
-            scannedAt: Date()
-        )
-        cachedSnapshot = snapshot
-        return snapshot
-    }
-
-    /// Concurrently clears the requested cache categories off MainActor and returns an updated snapshot.
-    public func clear(categories: Set<CacheCategory>) async -> CacheUsageSnapshot {
-        let cachesDir = cachesDirectory
-        let includeURLCache = includeSharedURLCache
-
-        await withTaskGroup(of: Void.self) { group in
+        let rescanned: [(CacheCategory, Int64)] = await withTaskGroup(of: (CacheCategory, Int64).self) { group in
             for category in categories {
                 group.addTask {
-                    if category == .imageCache && includeURLCache {
-                        URLCache.shared.removeAllCachedResponses()
-                    }
                     if let dirName = category.directoryName {
                         let target = cachesDir.appendingPathComponent(dirName)
                         try? FileManager.default.removeItem(at: target)
                     }
+                    let remaining = Self.scanSingleCategory(
+                        category,
+                        cachesDir: cachesDir,
+                        localDir: localDir,
+                        includeURLCache: includeURLCache
+                    )
+                    return (category, remaining)
                 }
             }
+            var pairs: [(CacheCategory, Int64)] = []
+            pairs.reserveCapacity(categories.count)
+            for await pair in group {
+                pairs.append(pair)
+            }
+            return pairs
         }
 
-        cachedSnapshot = nil
+        if let existing = cachedSnapshot {
+            var video = existing.videoPrecacheBytes
+            var image = existing.imageCacheBytes
+            var server = existing.serverCacheBytes
+            var local = existing.localMetadataBytes
+            var music = existing.musicArtworkBytes
+            for (category, bytes) in rescanned {
+                switch category {
+                case .videoPrecache: video = bytes
+                case .imageCache: image = bytes
+                case .serverCache: server = bytes
+                case .localMetadata: local = bytes
+                case .musicArtwork: music = bytes
+                }
+            }
+            let updated = CacheUsageSnapshot(
+                videoPrecacheBytes: video,
+                imageCacheBytes: image,
+                serverCacheBytes: server,
+                localMetadataBytes: local,
+                musicArtworkBytes: music,
+                scannedAt: Date()
+            )
+            cachedSnapshot = updated
+            return updated
+        }
+
         return await scanSizes(forceRefresh: true)
     }
 
@@ -168,13 +223,38 @@ public actor CacheManagementService {
     /// Invalidates the TTL-memoized usage snapshot so the next scan reads fresh sizes.
     public func invalidateCache() {
         cachedSnapshot = nil
+        inFlightScanTask?.cancel()
+        inFlightScanTask = nil
+    }
+
+    private nonisolated static func scanSingleCategory(
+        _ category: CacheCategory,
+        cachesDir: URL,
+        localDir: URL,
+        includeURLCache: Bool
+    ) -> Int64 {
+        switch category {
+        case .videoPrecache:
+            return scanDirectorySize(cachesDir.appendingPathComponent("VideoPrecache"))
+        case .imageCache:
+            let dirBytes = scanDirectorySize(cachesDir.appendingPathComponent("ImageCache"))
+            let urlBytes = includeURLCache ? Int64(URLCache.shared.currentDiskUsage) : 0
+            return dirBytes + urlBytes
+        case .serverCache:
+            return scanDirectorySize(cachesDir.appendingPathComponent("ServerCache"))
+        case .localMetadata:
+            return scanDirectorySize(localDir)
+        case .musicArtwork:
+            return scanDirectorySize(cachesDir.appendingPathComponent("MusicArtwork"))
+        }
     }
 
     /// Cancellable directory size calculation checking `Task.isCancelled` periodically.
     private nonisolated static func scanDirectorySize(_ url: URL) -> Int64 {
         let fm = FileManager.default
         guard fm.fileExists(atPath: url.path) else { return 0 }
-        let keys: [URLResourceKey] = [.isRegularFileKey, .fileSizeKey]
+        let keys: [URLResourceKey] = [.isRegularFileKey, .totalFileAllocatedSizeKey, .fileSizeKey]
+        let keySet = Set(keys)
         guard let enumerator = fm.enumerator(
             at: url,
             includingPropertiesForKeys: keys,
@@ -190,10 +270,10 @@ public actor CacheManagementService {
             if counter & 0x3F == 0, Task.isCancelled {
                 return total
             }
-            if let values = try? fileURL.resourceValues(forKeys: Set(keys)),
-               values.isRegularFile == true,
-               let fileSize = values.fileSize {
-                total += Int64(fileSize)
+            if let values = try? fileURL.resourceValues(forKeys: keySet),
+               values.isRegularFile == true {
+                let bytes = values.totalFileAllocatedSize ?? values.fileSize ?? 0
+                total += Int64(max(0, bytes))
             }
         }
         return total

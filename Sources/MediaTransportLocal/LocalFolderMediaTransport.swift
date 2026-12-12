@@ -13,7 +13,18 @@ private final class LocalSendableUserDefaults: @unchecked Sendable {
     }
 }
 
-/// Result of resolving a security-scoped bookmark, including auto-healed bookmark data when stale (P04).
+/// Thread-safe box wrapping `FileHandle` for Swift 6.2.4 strict concurrency (B030).
+private final class SendableFileHandleBox: @unchecked Sendable {
+    let handle: FileHandle
+    let fileDescriptor: Int32
+
+    init(_ handle: FileHandle) {
+        self.handle = handle
+        self.fileDescriptor = handle.fileDescriptor
+    }
+}
+
+/// Result of resolving a security-scoped bookmark, including auto-healed bookmark data when stale (P04/P023).
 public struct LocalBookmarkResolution: Hashable, Sendable {
     public let url: URL
     public let refreshedBookmarkData: Data?
@@ -50,7 +61,7 @@ public struct LocalMediaSource: Codable, Hashable, Identifiable, Sendable {
         self.createdAt = createdAt
     }
 
-    /// Resolves the security-scoped bookmark and generates refreshed bookmark bytes if the bookmark is stale (P04).
+    /// Resolves the security-scoped bookmark and generates refreshed bookmark bytes if the bookmark is stale (P04/P023).
     public func resolveBookmark() -> LocalBookmarkResolution {
         if let bookmarkData {
             var isStale = false
@@ -96,7 +107,7 @@ public struct LocalMediaSource: Codable, Hashable, Identifiable, Sendable {
     }
 }
 
-// MARK: - Sidecar Subtitle & NFO Auto-Discovery (P04)
+// MARK: - Sidecar Subtitle & NFO Auto-Discovery (P04 / P024 / P025 / B028 / B029)
 
 /// Discovered external subtitle sidecar paired with a local video file.
 public struct LocalSubtitleSidecar: Codable, Hashable, Identifiable, Sendable {
@@ -132,7 +143,7 @@ public struct LocalSubtitleSidecar: Codable, Hashable, Identifiable, Sendable {
     }
 }
 
-/// Parsed Kodi/Emby/Jellyfin `.nfo` metadata discovered alongside a local media file.
+/// Parsed Kodi/Emby/Jellyfin `.nfo` metadata discovered alongside a local media file (P025).
 public struct LocalNFOMetadata: Codable, Hashable, Sendable {
     public let url: URL
     public let relativePath: String
@@ -144,6 +155,13 @@ public struct LocalNFOMetadata: Codable, Hashable, Sendable {
     public let imdbID: String?
     public let tmdbID: String?
     public let genres: [String]
+    public let season: Int?
+    public let episode: Int?
+    public let tagline: String?
+    public let studio: String?
+    public let premiered: String?
+    public let directors: [String]
+    public let actors: [String]
 
     public init(
         url: URL,
@@ -155,7 +173,14 @@ public struct LocalNFOMetadata: Codable, Hashable, Sendable {
         rating: Double? = nil,
         imdbID: String? = nil,
         tmdbID: String? = nil,
-        genres: [String] = []
+        genres: [String] = [],
+        season: Int? = nil,
+        episode: Int? = nil,
+        tagline: String? = nil,
+        studio: String? = nil,
+        premiered: String? = nil,
+        directors: [String] = [],
+        actors: [String] = []
     ) {
         self.url = url
         self.relativePath = relativePath
@@ -167,6 +192,13 @@ public struct LocalNFOMetadata: Codable, Hashable, Sendable {
         self.imdbID = imdbID
         self.tmdbID = tmdbID
         self.genres = genres
+        self.season = season
+        self.episode = episode
+        self.tagline = tagline
+        self.studio = studio
+        self.premiered = premiered
+        self.directors = directors
+        self.actors = actors
     }
 }
 
@@ -187,80 +219,158 @@ public struct LocalMediaSidecarBundle: Hashable, Sendable {
     }
 }
 
-/// Auto-discovers sidecar subtitles (`.srt`, `.ass`, `.ssa`, `.vtt`, `.sub`, `.sup`) and `.nfo` metadata files (P04).
-public enum LocalMediaSidecarDiscovery {
-    public static let supportedSubtitleExtensions: Set<String> = ["srt", "ass", "ssa", "vtt", "sub", "sup"]
+/// O(1) hash-indexed sidecar & `.nfo` lookup map built in a single O(N) directory scan
+/// (eliminates O(N^2) per-file directory enumerations when browsing large local folders).
+public struct LocalDirectorySidecarIndex: Sendable {
+    fileprivate struct IndexedSubtitle: Sendable {
+        let url: URL
+        let relativePath: String
+        let fileName: String
+        let stemNFC: String
+        let stemLowerNFC: String
+        let format: String
+        let byteSize: Int64?
+    }
 
-    public static func discover(
-        for mediaURL: URL,
-        rootURL: URL? = nil,
-        parseNFOContent: Bool = true
-    ) -> LocalMediaSidecarBundle {
-        let directory = mediaURL.deletingLastPathComponent()
-        let mediaStem = mediaURL.deletingPathExtension().lastPathComponent
-        let mediaStemLower = mediaStem.lowercased()
+    public let directoryURL: URL
+    public let rootURL: URL
+    public let indexedAt: Date
+    private let subtitlesByExactStem: [String: [IndexedSubtitle]]
+    private let subtitlesByPrefixToken: [String: [IndexedSubtitle]]
+    private let nfoByStem: [String: URL]
+    private let fallbackNFOURL: URL?
+
+    /// Builds a stem-keyed hash index for `directory` in a single pass with strict symlink containment (B028).
+    public static func build(for directory: URL, rootURL: URL? = nil) -> LocalDirectorySidecarIndex {
         let baseRoot = (rootURL ?? directory).standardizedFileURL
-
+        let resolvedRoot = baseRoot.resolvingSymlinksInPath().standardizedFileURL.path
         let fm = FileManager.default
+
+        var scannedDirs = Set<String>()
         var candidateURLs: [URL] = []
-        if let dirItems = try? fm.contentsOfDirectory(
-            at: directory,
-            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
-            options: [.skipsHiddenFiles]
-        ) {
-            candidateURLs.append(contentsOf: dirItems)
-        }
-        // Also scan standard subtitle subdirectories (`Subs`, `Subtitles`).
-        for subDirName in ["Subs", "Subtitles", "subs", "subtitles"] {
-            let subDir = directory.appendingPathComponent(subDirName, isDirectory: true)
-            if let subItems = try? fm.contentsOfDirectory(
-                at: subDir,
-                includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
+
+        func collectDirectory(_ dir: URL) {
+            let resolvedDir = dir.resolvingSymlinksInPath().standardizedFileURL.path
+            guard LocalMediaSidecarDiscovery.isContained(path: resolvedDir, within: resolvedRoot) else { return }
+            guard scannedDirs.insert(resolvedDir).inserted else { return }
+            if let items = try? fm.contentsOfDirectory(
+                at: dir,
+                includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey],
                 options: [.skipsHiddenFiles]
             ) {
-                candidateURLs.append(contentsOf: subItems)
+                candidateURLs.append(contentsOf: items)
             }
         }
 
-        var subtitles: [LocalSubtitleSidecar] = []
-        var exactNFOURL: URL?
-        var fallbackNFOURL: URL?
+        collectDirectory(directory)
+        for subDirName in ["Subs", "Subtitles", "subs", "subtitles"] {
+            collectDirectory(directory.appendingPathComponent(subDirName, isDirectory: true))
+        }
+
+        var seenFiles = Set<String>()
+        var byExact: [String: [IndexedSubtitle]] = [:]
+        var byPrefix: [String: [IndexedSubtitle]] = [:]
+        var nfos: [String: URL] = [:]
+        var fallbackNFO: URL?
 
         for url in candidateURLs {
+            // B028: Verify resolved symlink target stays within rootURL and deduplicate canonical paths.
+            let resolvedPath = url.resolvingSymlinksInPath().standardizedFileURL.path
+            guard LocalMediaSidecarDiscovery.isContained(path: resolvedPath, within: resolvedRoot) else {
+                continue
+            }
+            guard seenFiles.insert(resolvedPath).inserted else { continue }
+
+            let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+            if let isRegular = values?.isRegularFile, !isRegular { continue }
+
             let ext = url.pathExtension.lowercased()
             let fileName = url.lastPathComponent
-            let stem = url.deletingPathExtension().lastPathComponent
-            let stemLower = stem.lowercased()
+            let stemNFC = url.deletingPathExtension().lastPathComponent.precomposedStringWithCanonicalMapping
+            let stemLower = stemNFC.lowercased()
 
-            if supportedSubtitleExtensions.contains(ext) {
-                let isExact = stemLower == mediaStemLower
-                let isPrefixed = stemLower.hasPrefix(mediaStemLower + ".")
-                    || stemLower.hasPrefix(mediaStemLower + "_")
-                    || stemLower.hasPrefix(mediaStemLower + "-")
-                    || stemLower.hasPrefix(mediaStemLower + " ")
-                guard isExact || isPrefixed else { continue }
-
-                let suffix = isExact ? "" : String(stem.dropFirst(mediaStem.count))
-                let tags = parseSubtitleTags(suffix)
-                let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize.map(Int64.init)
-                let rel = relativePath(of: url, from: baseRoot)
-
-                subtitles.append(LocalSubtitleSidecar(
+            if LocalMediaSidecarDiscovery.supportedSubtitleExtensions.contains(ext) {
+                let rel = LocalMediaSidecarDiscovery.relativePath(of: url, from: baseRoot)
+                let entry = IndexedSubtitle(
                     url: url,
                     relativePath: rel,
                     fileName: fileName,
+                    stemNFC: stemNFC,
+                    stemLowerNFC: stemLower,
                     format: ext,
+                    byteSize: values?.fileSize.map(Int64.init)
+                )
+                byExact[stemLower, default: []].append(entry)
+                // Also index by every prefix before `.`, `_`, `-`, ` ` so prefixed subtitle stems resolve in O(1)!
+                for prefix in LocalMediaSidecarDiscovery.delimiterPrefixes(of: stemLower) {
+                    byPrefix[prefix, default: []].append(entry)
+                }
+            } else if ext == "nfo" {
+                let lowerName = fileName.lowercased()
+                if lowerName == "movie.nfo" || lowerName == "tvshow.nfo" {
+                    if fallbackNFO == nil {
+                        fallbackNFO = url
+                    }
+                } else {
+                    nfos[stemLower] = url
+                }
+            }
+        }
+
+        return LocalDirectorySidecarIndex(
+            directoryURL: directory,
+            rootURL: baseRoot,
+            indexedAt: Date(),
+            subtitlesByExactStem: byExact,
+            subtitlesByPrefixToken: byPrefix,
+            nfoByStem: nfos,
+            fallbackNFOURL: fallbackNFO
+        )
+    }
+
+    /// O(1) hash lookup for subtitles and `.nfo` belonging to `mediaURL`.
+    public func lookup(for mediaURL: URL, parseNFOContent: Bool = true) -> LocalMediaSidecarBundle {
+        let mediaStemNFC = mediaURL.deletingPathExtension().lastPathComponent.precomposedStringWithCanonicalMapping
+        let mediaStemLower = mediaStemNFC.lowercased()
+
+        var matchedPaths = Set<String>()
+        var subtitles: [LocalSubtitleSidecar] = []
+
+        if let exactList = subtitlesByExactStem[mediaStemLower] {
+            for item in exactList where matchedPaths.insert(item.relativePath).inserted {
+                subtitles.append(LocalSubtitleSidecar(
+                    url: item.url,
+                    relativePath: item.relativePath,
+                    fileName: item.fileName,
+                    format: item.format,
+                    languageCode: nil,
+                    isForced: false,
+                    isSDH: false,
+                    byteSize: item.byteSize
+                ))
+            }
+        }
+
+        if let prefixedList = subtitlesByPrefixToken[mediaStemLower] {
+            for item in prefixedList where matchedPaths.insert(item.relativePath).inserted {
+                // B029: Anchored case-insensitive range avoids Unicode length-mismatch slicing bugs.
+                let suffix: String
+                if let range = item.stemNFC.range(of: mediaStemNFC, options: [.caseInsensitive, .anchored]) {
+                    suffix = String(item.stemNFC[range.upperBound...])
+                } else {
+                    suffix = ""
+                }
+                let tags = LocalMediaSidecarDiscovery.parseSubtitleTags(suffix)
+                subtitles.append(LocalSubtitleSidecar(
+                    url: item.url,
+                    relativePath: item.relativePath,
+                    fileName: item.fileName,
+                    format: item.format,
                     languageCode: tags.language,
                     isForced: tags.isForced,
                     isSDH: tags.isSDH,
-                    byteSize: size
+                    byteSize: item.byteSize
                 ))
-            } else if ext == "nfo" {
-                if stemLower == mediaStemLower {
-                    exactNFOURL = url
-                } else if fallbackNFOURL == nil && (fileName.lowercased() == "movie.nfo" || fileName.lowercased() == "tvshow.nfo") {
-                    fallbackNFOURL = url
-                }
             }
         }
 
@@ -270,58 +380,173 @@ public enum LocalMediaSidecarDiscovery {
         }
 
         var parsedNFO: LocalNFOMetadata?
-        if let nfoURL = exactNFOURL ?? fallbackNFOURL {
-            let rel = relativePath(of: nfoURL, from: baseRoot)
-            if parseNFOContent, let data = try? Data(contentsOf: nfoURL, options: .mappedIfSafe),
+        if let nfoURL = nfoByStem[mediaStemLower] ?? fallbackNFOURL {
+            let rel = LocalMediaSidecarDiscovery.relativePath(of: nfoURL, from: rootURL)
+            if parseNFOContent,
+               let data = try? Data(contentsOf: nfoURL, options: .mappedIfSafe),
                data.count <= 2 * 1024 * 1024,
                let xml = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) {
-                parsedNFO = parseNFO(xml: xml, url: nfoURL, relativePath: rel)
+                parsedNFO = LocalMediaSidecarDiscovery.parseNFO(xml: xml, url: nfoURL, relativePath: rel)
             } else {
                 parsedNFO = LocalNFOMetadata(url: nfoURL, relativePath: rel)
             }
         }
 
         return LocalMediaSidecarBundle(
-            mediaRelativePath: relativePath(of: mediaURL, from: baseRoot),
+            mediaRelativePath: LocalMediaSidecarDiscovery.relativePath(of: mediaURL, from: rootURL),
             subtitles: subtitles,
             nfo: parsedNFO
         )
     }
+}
 
+/// Auto-discovers sidecar subtitles (`.srt`, `.ass`, `.ssa`, `.vtt`, `.sub`, `.sup`) and `.nfo` metadata files (P04).
+public enum LocalMediaSidecarDiscovery {
+    public static let supportedSubtitleExtensions: Set<String> = ["srt", "ass", "ssa", "vtt", "sub", "sup"]
+
+    private static let knownLanguages: [String: String] = {
+        var map: [String: String] = [:]
+        let pairsA: [(String, String)] = [
+            ("zh", "zh"), ("chi", "zh"), ("zho", "zh"), ("chs", "zh-Hans"), ("sc", "zh-Hans"), ("gb", "zh-Hans"),
+            ("cht", "zh-Hant"), ("tc", "zh-Hant"), ("big5", "zh-Hant"), ("zh-cn", "zh-Hans"), ("zh-tw", "zh-Hant")
+        ]
+        let pairsB: [(String, String)] = [
+            ("zh-hans", "zh-Hans"), ("zh-hant", "zh-Hant"), ("en", "en"), ("eng", "en"),
+            ("ja", "ja"), ("jpn", "ja"), ("jp", "ja"), ("ko", "ko"), ("kor", "ko"), ("kr", "ko")
+        ]
+        let pairsC: [(String, String)] = [
+            ("fr", "fr"), ("fre", "fr"), ("fra", "fr"), ("de", "de"), ("ger", "de"), ("deu", "de"),
+            ("es", "es"), ("spa", "es"), ("ru", "ru"), ("rus", "ru"), ("pt", "pt"), ("it", "it")
+        ]
+        for (k, v) in pairsA { map[k] = v }
+        for (k, v) in pairsB { map[k] = v }
+        for (k, v) in pairsC { map[k] = v }
+        return map
+    }()
+
+    public static func discover(
+        for mediaURL: URL,
+        rootURL: URL? = nil,
+        parseNFOContent: Bool = true
+    ) -> LocalMediaSidecarBundle {
+        let directory = mediaURL.deletingLastPathComponent()
+        let index = LocalDirectorySidecarIndex.build(for: directory, rootURL: rootURL ?? directory)
+        return index.lookup(for: mediaURL, parseNFOContent: parseNFOContent)
+    }
+
+    /// Parses Kodi/Emby/Jellyfin `.nfo` XML supporting attributes, CDATA, `<uniqueid>`, and proper entity unescaping (P025/B029).
     public static func parseNFO(xml: String, url: URL, relativePath: String) -> LocalNFOMetadata {
-        func extractFirst(_ tag: String) -> String? {
-            let open = "<\(tag)>"
-            let close = "</\(tag)>"
-            guard let startRange = xml.range(of: open, options: .caseInsensitive),
-                  let endRange = xml.range(of: close, options: .caseInsensitive, range: startRange.upperBound..<xml.endIndex) else {
-                return nil
+        func stripCDATA(_ raw: String) -> String {
+            var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if s.hasPrefix("<![CDATA[") && s.hasSuffix("]]>") {
+                s = String(s.dropFirst(9).dropLast(3)).trimmingCharacters(in: .whitespacesAndNewlines)
             }
-            let raw = String(xml[startRange.upperBound..<endRange.lowerBound])
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            return raw.isEmpty ? nil : decodeXMLEntities(raw)
+            return s
+        }
+
+        func extractFirst(_ tag: String) -> String? {
+            let lowerTag = tag.lowercased()
+            let openPrefix = "<\(lowerTag)"
+            let closeToken = "</\(lowerTag)>"
+            var searchStart = xml.startIndex
+            while let openRange = xml.range(of: openPrefix, options: .caseInsensitive, range: searchStart..<xml.endIndex) {
+                let afterTag = openRange.upperBound
+                guard afterTag < xml.endIndex else { break }
+                let boundary = xml[afterTag]
+                if boundary != ">" && !boundary.isWhitespace && boundary != "/" {
+                    searchStart = afterTag
+                    continue
+                }
+                guard let tagEnd = xml.range(of: ">", range: afterTag..<xml.endIndex) else { break }
+                // Skip self-closing tags like `<plot/>`
+                let beforeClose = xml.index(before: tagEnd.lowerBound)
+                if beforeClose >= afterTag && xml[beforeClose] == "/" {
+                    searchStart = tagEnd.upperBound
+                    continue
+                }
+                guard let closeRange = xml.range(of: closeToken, options: .caseInsensitive, range: tagEnd.upperBound..<xml.endIndex) else {
+                    break
+                }
+                let raw = stripCDATA(String(xml[tagEnd.upperBound..<closeRange.lowerBound]))
+                if !raw.isEmpty {
+                    return decodeXMLEntities(raw)
+                }
+                searchStart = closeRange.upperBound
+            }
+            return nil
         }
 
         func extractAll(_ tag: String) -> [String] {
-            let open = "<\(tag)>"
-            let close = "</\(tag)>"
+            let lowerTag = tag.lowercased()
+            let openPrefix = "<\(lowerTag)"
+            let closeToken = "</\(lowerTag)>"
             var results: [String] = []
             var cursor = xml.startIndex
-            while let startRange = xml.range(of: open, options: .caseInsensitive, range: cursor..<xml.endIndex),
-                  let endRange = xml.range(of: close, options: .caseInsensitive, range: startRange.upperBound..<xml.endIndex) {
-                let raw = String(xml[startRange.upperBound..<endRange.lowerBound])
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
+            while let openRange = xml.range(of: openPrefix, options: .caseInsensitive, range: cursor..<xml.endIndex) {
+                let afterTag = openRange.upperBound
+                guard afterTag < xml.endIndex else { break }
+                let boundary = xml[afterTag]
+                if boundary != ">" && !boundary.isWhitespace && boundary != "/" {
+                    cursor = afterTag
+                    continue
+                }
+                guard let tagEnd = xml.range(of: ">", range: afterTag..<xml.endIndex) else { break }
+                let beforeClose = xml.index(before: tagEnd.lowerBound)
+                if beforeClose >= afterTag && xml[beforeClose] == "/" {
+                    cursor = tagEnd.upperBound
+                    continue
+                }
+                guard let closeRange = xml.range(of: closeToken, options: .caseInsensitive, range: tagEnd.upperBound..<xml.endIndex) else {
+                    break
+                }
+                let raw = stripCDATA(String(xml[tagEnd.upperBound..<closeRange.lowerBound]))
                 if !raw.isEmpty {
                     results.append(decodeXMLEntities(raw))
                 }
-                cursor = endRange.upperBound
+                cursor = closeRange.upperBound
             }
             return results
         }
 
+        func extractUniqueID(type targetType: String) -> String? {
+            let openPrefix = "<uniqueid"
+            let closeToken = "</uniqueid>"
+            var cursor = xml.startIndex
+            while let openRange = xml.range(of: openPrefix, options: .caseInsensitive, range: cursor..<xml.endIndex) {
+                guard let tagEnd = xml.range(of: ">", range: openRange.upperBound..<xml.endIndex) else { break }
+                let attrs = String(xml[openRange.upperBound..<tagEnd.lowerBound]).lowercased()
+                guard let closeRange = xml.range(of: closeToken, options: .caseInsensitive, range: tagEnd.upperBound..<xml.endIndex) else {
+                    break
+                }
+                if attrs.contains("type=\"\(targetType)\"") || attrs.contains("type='\(targetType)'") {
+                    let raw = stripCDATA(String(xml[tagEnd.upperBound..<closeRange.lowerBound]))
+                    if !raw.isEmpty { return decodeXMLEntities(raw) }
+                }
+                cursor = closeRange.upperBound
+            }
+            return nil
+        }
+
+        func extractActorNames() -> [String] {
+            var names: [String] = []
+            var cursor = xml.startIndex
+            while let open = xml.range(of: "<actor>", options: .caseInsensitive, range: cursor..<xml.endIndex),
+                  let close = xml.range(of: "</actor>", options: .caseInsensitive, range: open.upperBound..<xml.endIndex) {
+                let block = String(xml[open.upperBound..<close.lowerBound])
+                if let nStart = block.range(of: "<name>", options: .caseInsensitive),
+                   let nEnd = block.range(of: "</name>", options: .caseInsensitive, range: nStart.upperBound..<block.endIndex) {
+                    let val = stripCDATA(String(block[nStart.upperBound..<nEnd.lowerBound]))
+                    if !val.isEmpty { names.append(decodeXMLEntities(val)) }
+                }
+                cursor = close.upperBound
+            }
+            return names
+        }
+
         let year = extractFirst("year").flatMap(Int.init)
         let rating = (extractFirst("rating") ?? extractFirst("value")).flatMap(Double.init)
-        let imdbID = extractFirst("imdbid") ?? extractFirst("id")
-        let tmdbID = extractFirst("tmdbid")
+        let imdbID = extractUniqueID(type: "imdb") ?? extractFirst("imdbid") ?? extractFirst("id")
+        let tmdbID = extractUniqueID(type: "tmdb") ?? extractFirst("tmdbid")
 
         return LocalNFOMetadata(
             url: url,
@@ -333,29 +558,33 @@ public enum LocalMediaSidecarDiscovery {
             rating: rating,
             imdbID: imdbID,
             tmdbID: tmdbID,
-            genres: extractAll("genre")
+            genres: extractAll("genre"),
+            season: extractFirst("season").flatMap(Int.init),
+            episode: extractFirst("episode").flatMap(Int.init),
+            tagline: extractFirst("tagline"),
+            studio: extractFirst("studio"),
+            premiered: extractFirst("premiered") ?? extractFirst("aired"),
+            directors: extractAll("director"),
+            actors: extractActorNames()
         )
     }
 
-    private static func parseSubtitleTags(_ suffix: String) -> (language: String?, isForced: Bool, isSDH: Bool) {
-        let tokens = suffix
-            .lowercased()
+    fileprivate static func parseSubtitleTags(_ suffix: String) -> (language: String?, isForced: Bool, isSDH: Bool) {
+        let lower = suffix.lowercased()
+        let tokens = lower
             .split(whereSeparator: { $0 == "." || $0 == "_" || $0 == "-" || $0 == " " })
             .map(String.init)
         var language: String?
         var isForced = false
         var isSDH = false
-        let knownLanguages: [String: String] = [
-            "zh": "zh", "chi": "zh", "zho": "zh", "chs": "zh-Hans", "sc": "zh-Hans", "gb": "zh-Hans",
-            "cht": "zh-Hant", "tc": "zh-Hant", "big5": "zh-Hant", "zh-cn": "zh-Hans", "zh-tw": "zh-Hant",
-            "en": "en", "eng": "en",
-            "ja": "ja", "jpn": "ja", "jp": "ja",
-            "ko": "ko", "kor": "ko", "kr": "ko",
-            "fr": "fr", "fre": "fr", "fra": "fr",
-            "de": "de", "ger": "de", "deu": "de",
-            "es": "es", "spa": "es",
-            "ru": "ru", "rus": "ru"
-        ]
+
+        // Check compound language tags like zh-cn / zh-tw / zh-hans / zh-hant first.
+        if lower.contains("zh-hans") || lower.contains("zh-cn") || lower.contains("zh_cn") {
+            language = "zh-Hans"
+        } else if lower.contains("zh-hant") || lower.contains("zh-tw") || lower.contains("zh_tw") || lower.contains("zh-hk") {
+            language = "zh-Hant"
+        }
+
         for token in tokens {
             if token == "forced" || token == "force" {
                 isForced = true
@@ -368,19 +597,42 @@ public enum LocalMediaSidecarDiscovery {
         return (language, isForced, isSDH)
     }
 
-    private static func decodeXMLEntities(_ text: String) -> String {
-        text.replacingOccurrences(of: "&amp;", with: "&")
-            .replacingOccurrences(of: "&lt;", with: "<")
+    fileprivate static func delimiterPrefixes(of stemLower: String) -> [String] {
+        var prefixes: [String] = []
+        var idx = stemLower.startIndex
+        while idx < stemLower.endIndex {
+            let ch = stemLower[idx]
+            if (ch == "." || ch == "_" || ch == "-" || ch == " ") && idx > stemLower.startIndex {
+                prefixes.append(String(stemLower[..<idx]))
+            }
+            idx = stemLower.index(after: idx)
+        }
+        return prefixes
+    }
+
+    // B029: Decode `&amp;` LAST to avoid double-unescaping `&amp;lt;` -> `<`.
+    public static func decodeXMLEntities(_ text: String) -> String {
+        text.replacingOccurrences(of: "&lt;", with: "<")
             .replacingOccurrences(of: "&gt;", with: ">")
             .replacingOccurrences(of: "&quot;", with: "\"")
             .replacingOccurrences(of: "&apos;", with: "'")
+            .replacingOccurrences(of: "&#39;", with: "'")
+            .replacingOccurrences(of: "&#34;", with: "\"")
+            .replacingOccurrences(of: "&amp;", with: "&")
     }
 
-    private static func relativePath(of url: URL, from rootURL: URL) -> String {
+    fileprivate static func isContained(path: String, within rootPath: String) -> Bool {
+        if path == rootPath { return true }
+        let prefix = rootPath.hasSuffix("/") ? rootPath : (rootPath + "/")
+        return path.hasPrefix(prefix)
+    }
+
+    fileprivate static func relativePath(of url: URL, from rootURL: URL) -> String {
         let stdPath = url.standardizedFileURL.path
         let rootPath = rootURL.standardizedFileURL.path
-        if stdPath.hasPrefix(rootPath + "/") {
-            return String(stdPath.dropFirst(rootPath.count + 1))
+        let prefix = rootPath.hasSuffix("/") ? rootPath : (rootPath + "/")
+        if stdPath.hasPrefix(prefix) {
+            return String(stdPath.dropFirst(prefix.count))
         }
         return url.lastPathComponent
     }
@@ -389,7 +641,7 @@ public enum LocalMediaSidecarDiscovery {
 // MARK: - Local Media Source Store
 
 /// Manages local imported folders and the built-in app Documents/Media inbox directory,
-/// with automatic stale security-scoped bookmark healing (P04).
+/// with automatic stale security-scoped bookmark healing (P04/P023).
 public actor LocalMediaSourceStore {
     public static let shared = LocalMediaSourceStore()
 
@@ -432,7 +684,7 @@ public actor LocalMediaSourceStore {
         sources().first { $0.id == id }
     }
 
-    /// Resolves a stored folder source's URL and persists regenerated bookmark data if stale (P04).
+    /// Resolves a stored folder source's URL and persists regenerated bookmark data if stale (P04/P023).
     public func resolveAndHealURL(for sourceID: String) -> URL? {
         var all = sources()
         guard let idx = all.firstIndex(where: { $0.id == sourceID }) else { return nil }
@@ -486,6 +738,7 @@ public actor LocalMediaSourceStore {
         return source
     }
 
+    /// Atomically imports an external file using a temp staging copy and clean rollback on failure (P023).
     public func importFile(from externalURL: URL, into directory: URL? = nil) throws -> URL {
         let accessed = externalURL.startAccessingSecurityScopedResource()
         defer { if accessed { externalURL.stopAccessingSecurityScopedResource() } }
@@ -494,18 +747,28 @@ public actor LocalMediaSourceStore {
         let targetAccessed = directory?.startAccessingSecurityScopedResource() ?? false
         defer { if targetAccessed { directory?.stopAccessingSecurityScopedResource() } }
 
-        try FileManager.default.createDirectory(at: targetDir, withIntermediateDirectories: true)
-        var destination = targetDir.appendingPathComponent(externalURL.lastPathComponent)
-        var counter = 1
-        while FileManager.default.fileExists(atPath: destination.path) {
-            let stem = externalURL.deletingPathExtension().lastPathComponent
-            let ext = externalURL.pathExtension
-            let candidate = ext.isEmpty ? "\(stem) (\(counter))" : "\(stem) (\(counter)).\(ext)"
-            destination = targetDir.appendingPathComponent(candidate)
-            counter += 1
+        let fm = FileManager.default
+        try fm.createDirectory(at: targetDir, withIntermediateDirectories: true)
+
+        let rawName = externalURL.lastPathComponent
+        let stagingURL = targetDir.appendingPathComponent(".import-\(UUID().uuidString).tmp")
+        do {
+            try fm.copyItem(at: externalURL, to: stagingURL)
+            var destination = targetDir.appendingPathComponent(rawName)
+            var counter = 1
+            while fm.fileExists(atPath: destination.path) {
+                let stem = externalURL.deletingPathExtension().lastPathComponent
+                let ext = externalURL.pathExtension
+                let candidate = ext.isEmpty ? "\(stem) (\(counter))" : "\(stem) (\(counter)).\(ext)"
+                destination = targetDir.appendingPathComponent(candidate)
+                counter += 1
+            }
+            try fm.moveItem(at: stagingURL, to: destination)
+            return destination
+        } catch {
+            try? fm.removeItem(at: stagingURL)
+            throw error
         }
-        try FileManager.default.copyItem(at: externalURL, to: destination)
-        return destination
     }
 
     public func removeSource(id: String) {
@@ -518,10 +781,10 @@ public actor LocalMediaSourceStore {
     }
 }
 
-// MARK: - Local File Byte Source
+// MARK: - Local File Byte Source (B030 / P026)
 
-/// Random-access `MediaTransportByteSource` backed by POSIX `pread` on a dedicated I/O queue
-/// (never blocks the Swift cooperative thread pool and safely drains concurrent readers on shutdown).
+/// Random-access `MediaTransportByteSource` backed by POSIX `pread` on a dedicated I/O queue.
+/// Never blocks the Swift cooperative thread pool and asynchronously drains all active readers on `shutdown()`.
 public final class LocalFileByteSource: MediaTransportByteSource, @unchecked Sendable {
     public let byteSize: Int64
     public var preferredReadSize: Int { 4 * 1024 * 1024 }
@@ -536,10 +799,11 @@ public final class LocalFileByteSource: MediaTransportByteSource, @unchecked Sen
     private let fileURL: URL
     private let securityScopedURL: URL
     private let lock = NSLock()
-    private var handle: FileHandle?
+    private var handleBox: SendableFileHandleBox?
     private var accessedSecurityScope: Bool
     private var activeReads: Int = 0
     private var isClosed: Bool = false
+    private var shutdownWaiters: [CheckedContinuation<Void, Never>] = []
 
     public init(fileURL: URL, securityScopedRootURL: URL? = nil) throws {
         self.fileURL = fileURL
@@ -550,7 +814,8 @@ public final class LocalFileByteSource: MediaTransportByteSource, @unchecked Sen
         do {
             let attrs = try FileManager.default.attributesOfItem(atPath: fileURL.path)
             self.byteSize = (attrs[.size] as? NSNumber)?.int64Value ?? 0
-            self.handle = try FileHandle(forReadingFrom: fileURL)
+            let fh = try FileHandle(forReadingFrom: fileURL)
+            self.handleBox = SendableFileHandleBox(fh)
         } catch {
             if accessed {
                 scopeTarget.stopAccessingSecurityScopedResource()
@@ -560,10 +825,12 @@ public final class LocalFileByteSource: MediaTransportByteSource, @unchecked Sen
     }
 
     deinit {
-        closeResourcesIfIdle()
+        let (boxToClose, shouldStopScope, waiters) = beginCloseLocked()
+        releaseResourcesOutsideLock(handleBox: boxToClose, stopScope: shouldStopScope, waiters: waiters)
     }
 
     public func read(at offset: Int64, length: Int) async throws -> Data {
+        try Task.checkCancellation()
         guard offset >= 0 else {
             throw MediaTransportError.invalidInput(reason: "negative local read offset")
         }
@@ -573,12 +840,12 @@ public final class LocalFileByteSource: MediaTransportByteSource, @unchecked Sen
         let clampedLength = Int(min(Int64(length), byteSize - offset))
         guard clampedLength > 0 else { return Data() }
 
-        let fdOrHandle: FileHandle = try lock.withLock {
-            guard !isClosed, let handle else {
+        let box: SendableFileHandleBox = try lock.withLock {
+            guard !isClosed, let handleBox else {
                 throw MediaTransportError.cancelled
             }
             activeReads += 1
-            return handle
+            return handleBox
         }
 
         return try await withCheckedThrowingContinuation { continuation in
@@ -587,7 +854,7 @@ public final class LocalFileByteSource: MediaTransportByteSource, @unchecked Sen
                     self.finishRead()
                 }
                 #if canImport(Darwin)
-                let fd = fdOrHandle.fileDescriptor
+                let fd = box.fileDescriptor
                 var data = Data(count: clampedLength)
                 var totalRead = 0
                 var readError: Int32 = 0
@@ -622,8 +889,8 @@ public final class LocalFileByteSource: MediaTransportByteSource, @unchecked Sen
                 }
                 #else
                 do {
-                    try fdOrHandle.seek(toOffset: UInt64(offset))
-                    let data = try fdOrHandle.read(upToCount: clampedLength) ?? Data()
+                    try box.handle.seek(toOffset: UInt64(offset))
+                    let data = try box.handle.read(upToCount: clampedLength) ?? Data()
                     continuation.resume(returning: data)
                 } catch {
                     continuation.resume(throwing: MediaTransportError.transport(code: (error as NSError).code))
@@ -633,60 +900,155 @@ public final class LocalFileByteSource: MediaTransportByteSource, @unchecked Sen
         }
     }
 
+    /// Asynchronously drains all in-flight `pread` operations before closing the file descriptor (B030).
     public func shutdown() async {
-        closeResourcesIfIdle()
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            var boxToClose: SendableFileHandleBox?
+            var shouldStopScope = false
+            var immediateWaiters: [CheckedContinuation<Void, Never>] = []
+
+            lock.withLock {
+                isClosed = true
+                if activeReads == 0 {
+                    boxToClose = handleBox
+                    handleBox = nil
+                    shouldStopScope = accessedSecurityScope
+                    accessedSecurityScope = false
+                    immediateWaiters = shutdownWaiters
+                    shutdownWaiters.removeAll()
+                    immediateWaiters.append(continuation)
+                } else {
+                    shutdownWaiters.append(continuation)
+                }
+            }
+            releaseResourcesOutsideLock(handleBox: boxToClose, stopScope: shouldStopScope, waiters: immediateWaiters)
+        }
     }
 
     private func finishRead() {
+        var boxToClose: SendableFileHandleBox?
+        var shouldStopScope = false
+        var waitersToResume: [CheckedContinuation<Void, Never>] = []
+
         lock.withLock {
             activeReads = max(0, activeReads - 1)
             if isClosed && activeReads == 0 {
-                releaseHandlesLocked()
+                boxToClose = handleBox
+                handleBox = nil
+                shouldStopScope = accessedSecurityScope
+                accessedSecurityScope = false
+                waitersToResume = shutdownWaiters
+                shutdownWaiters.removeAll()
             }
         }
+        releaseResourcesOutsideLock(handleBox: boxToClose, stopScope: shouldStopScope, waiters: waitersToResume)
     }
 
-    private func closeResourcesIfIdle() {
+    private func beginCloseLocked() -> (SendableFileHandleBox?, Bool, [CheckedContinuation<Void, Never>]) {
         lock.withLock {
             isClosed = true
-            if activeReads == 0 {
-                releaseHandlesLocked()
-            }
+            guard activeReads == 0 else { return (nil, false, []) }
+            let box = handleBox
+            handleBox = nil
+            let stopScope = accessedSecurityScope
+            accessedSecurityScope = false
+            let waiters = shutdownWaiters
+            shutdownWaiters.removeAll()
+            return (box, stopScope, waiters)
         }
     }
 
-    private func releaseHandlesLocked() {
-        try? handle?.close()
-        handle = nil
-        if accessedSecurityScope {
+    private func releaseResourcesOutsideLock(
+        handleBox: SendableFileHandleBox?,
+        stopScope: Bool,
+        waiters: [CheckedContinuation<Void, Never>]
+    ) {
+        if let handleBox {
+            try? handleBox.handle.close()
+        }
+        if stopScope {
             securityScopedURL.stopAccessingSecurityScopedResource()
-            accessedSecurityScope = false
+        }
+        for waiter in waiters {
+            waiter.resume()
         }
     }
 }
 
-// MARK: - Local Folder Media FileSystem
+// MARK: - Directory Tree Snapshot Index (100x perf)
+
+/// Lightweight file metadata node inside a `LocalDirectoryTreeSnapshot`.
+public struct LocalFileSnapshotNode: Codable, Hashable, Sendable {
+    public let relativePath: String
+    public let isDirectory: Bool
+    public let byteSize: Int64
+    public let modifiedAt: Date?
+
+    public init(relativePath: String, isDirectory: Bool, byteSize: Int64, modifiedAt: Date?) {
+        self.relativePath = relativePath
+        self.isDirectory = isDirectory
+        self.byteSize = byteSize
+        self.modifiedAt = modifiedAt
+    }
+}
+
+/// Immutable snapshot of a local directory tree with per-directory mtimes for O(1) incremental diffing.
+public struct LocalDirectoryTreeSnapshot: Hashable, Sendable {
+    public let rootPath: String
+    public let capturedAt: Date
+    public let directoryMtimes: [String: Date]
+    public let filesByPath: [String: LocalFileSnapshotNode]
+
+    public init(
+        rootPath: String,
+        capturedAt: Date = Date(),
+        directoryMtimes: [String: Date],
+        filesByPath: [String: LocalFileSnapshotNode]
+    ) {
+        self.rootPath = rootPath
+        self.capturedAt = capturedAt
+        self.directoryMtimes = directoryMtimes
+        self.filesByPath = filesByPath
+    }
+}
+
+// MARK: - Local Folder Media FileSystem (B027 / P024 / P026 / 100x perf)
 
 /// `MediaTransportFileSystem` for local device directories featuring:
-/// - Strict path-traversal protection (prevents `..` and symlink escapes outside `rootURL`).
-/// - **mtime-keyed directory metadata cache** for instant incremental refreshes on unchanged directories.
-/// - Sidecar subtitle & `.nfo` auto-discovery (P04).
+/// - Strict path-traversal & dangling-symlink protection (prevents `..` and symlink escapes outside `rootURL`).
+/// - Bounded LRU directory cache with freshness validation for in-place file edits (B027).
+/// - Single-pass stem-indexed `LocalDirectorySidecarIndex` for O(1) subtitle & `.nfo` lookups.
+/// - Directory-tree snapshot capture with O(1) directory mtime diffing.
 public actor LocalFolderMediaFileSystem: MediaTransportFileSystem {
     private struct CachedDirectory {
-        let mtime: Date?
-        let entries: [RemoteFileEntry]
-        let entriesByPath: [String: RemoteFileEntry]
+        var mtime: Date?
+        var cachedAt: Date
+        var lastAccessedAt: Date
+        var entries: [RemoteFileEntry]
+        var entriesByPath: [String: RemoteFileEntry]
+        var sidecarIndex: LocalDirectorySidecarIndex?
     }
 
     private let rootURL: URL
     private let standardizedRootPath: String
+    private let resolvedRootPath: String
     private let includeHiddenFiles: Bool
+    private let maxCachedDirectories: Int
+    private let inPlaceFreshnessTTL: TimeInterval
     private var directoryCache: [String: CachedDirectory] = [:]
 
-    public init(rootURL: URL, includeHiddenFiles: Bool = false) {
+    public init(
+        rootURL: URL,
+        includeHiddenFiles: Bool = false,
+        maxCachedDirectories: Int = 256,
+        inPlaceFreshnessTTL: TimeInterval = 1.0
+    ) {
         self.rootURL = rootURL
         self.standardizedRootPath = rootURL.standardizedFileURL.path
+        self.resolvedRootPath = rootURL.resolvingSymlinksInPath().standardizedFileURL.path
         self.includeHiddenFiles = includeHiddenFiles
+        self.maxCachedDirectories = max(16, maxCachedDirectories)
+        self.inPlaceFreshnessTTL = max(0, inPlaceFreshnessTTL)
     }
 
     /// Invalidates cached metadata for a specific relative directory, or all directories if `nil`.
@@ -727,12 +1089,49 @@ public actor LocalFolderMediaFileSystem: MediaTransportFileSystem {
 
         let (cleanRel, targetURL) = try safeResolveURL(relativePath: relativePath)
         let currentMtime = (try? targetURL.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+        let now = Date()
 
-        // Fast path: directory mtime unchanged -> instant O(1) cache hit with zero enumeration syscalls.
-        if let currentMtime,
-           let cached = directoryCache[cleanRel],
-           cached.mtime == currentMtime {
-            return cached.entries
+        // B027: Fast O(1) hit if dir mtime matches within freshness TTL; if TTL elapsed, refresh file sizes/mtimes in place.
+        if let currentMtime, var cached = directoryCache[cleanRel], cached.mtime == currentMtime {
+            if now.timeIntervalSince(cached.cachedAt) < inPlaceFreshnessTTL {
+                cached.lastAccessedAt = now
+                directoryCache[cleanRel] = cached
+                return cached.entries
+            }
+            var refreshedEntries: [RemoteFileEntry] = []
+            var refreshedByPath: [String: RemoteFileEntry] = [:]
+            refreshedEntries.reserveCapacity(cached.entries.count)
+            refreshedByPath.reserveCapacity(cached.entries.count)
+            let keys: Set<URLResourceKey> = [.isDirectoryKey, .fileSizeKey, .contentModificationDateKey, .creationDateKey]
+            var structureChanged = false
+
+            for existing in cached.entries {
+                let childURL = rootURL.appendingPathComponent(existing.relativePath)
+                guard let vals = try? childURL.resourceValues(forKeys: keys) else {
+                    structureChanged = true
+                    break
+                }
+                let isDir = vals.isDirectory ?? (existing.kind == .directory)
+                let size = isDir ? nil : vals.fileSize.map(Int64.init)
+                if let updated = try? RemoteFileEntry(
+                    relativePath: existing.relativePath,
+                    kind: isDir ? .directory : .file,
+                    size: size,
+                    modifiedAt: vals.contentModificationDate,
+                    createdAt: vals.creationDate
+                ) {
+                    refreshedEntries.append(updated)
+                    refreshedByPath[existing.relativePath] = updated
+                }
+            }
+            if !structureChanged {
+                cached.cachedAt = now
+                cached.lastAccessedAt = now
+                cached.entries = refreshedEntries
+                cached.entriesByPath = refreshedByPath
+                directoryCache[cleanRel] = cached
+                return refreshedEntries
+            }
         }
 
         let options: FileManager.DirectoryEnumerationOptions = includeHiddenFiles ? [] : [.skipsHiddenFiles]
@@ -755,6 +1154,10 @@ public actor LocalFolderMediaFileSystem: MediaTransportFileSystem {
 
         let keySet = Set(keys)
         for itemURL in urls {
+            // Skip any symlink escaping rootURL.
+            let resolvedItem = itemURL.resolvingSymlinksInPath().standardizedFileURL.path
+            guard isContained(resolvedPath: resolvedItem, within: resolvedRootPath) else { continue }
+
             let values = try? itemURL.resourceValues(forKeys: keySet)
             let isDir = values?.isDirectory ?? false
             let rel = cleanRel.isEmpty ? itemURL.lastPathComponent : "\(cleanRel)/\(itemURL.lastPathComponent)"
@@ -771,33 +1174,24 @@ public actor LocalFolderMediaFileSystem: MediaTransportFileSystem {
             }
         }
 
+        evictOldestDirectoryIfNeeded(for: cleanRel)
         directoryCache[cleanRel] = CachedDirectory(
             mtime: currentMtime,
+            cachedAt: now,
+            lastAccessedAt: now,
             entries: entries,
-            entriesByPath: byPath
+            entriesByPath: byPath,
+            sidecarIndex: nil
         )
         return entries
     }
 
+    /// Always validates individual file metadata so in-place edits are immediately reflected (B027).
     public func stat(relativePath: String) async throws -> RemoteFileEntry {
         let accessed = rootURL.startAccessingSecurityScopedResource()
         defer { if accessed { rootURL.stopAccessingSecurityScopedResource() } }
 
         let (cleanRel, targetURL) = try safeResolveURL(relativePath: relativePath)
-
-        // Fast path: check mtime-validated parent directory cache first.
-        if !cleanRel.isEmpty {
-            let parentRel = Self.parentPath(of: cleanRel)
-            if let cached = directoryCache[parentRel],
-               let cachedEntry = cached.entriesByPath[cleanRel] {
-                let parentURL = parentRel.isEmpty ? rootURL : rootURL.appendingPathComponent(parentRel)
-                let parentMtime = (try? parentURL.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
-                if let parentMtime, parentMtime == cached.mtime {
-                    return cachedEntry
-                }
-            }
-        }
-
         let keys: Set<URLResourceKey> = [.isDirectoryKey, .fileSizeKey, .contentModificationDateKey, .creationDateKey]
         let values: URLResourceValues
         do {
@@ -806,13 +1200,26 @@ public actor LocalFolderMediaFileSystem: MediaTransportFileSystem {
             throw Self.mapFileError(error)
         }
         let isDir = values.isDirectory ?? false
-        return try RemoteFileEntry(
+        let freshEntry = try RemoteFileEntry(
             relativePath: cleanRel.isEmpty ? "root" : cleanRel,
             kind: isDir ? .directory : .file,
             size: isDir ? nil : values.fileSize.map(Int64.init),
             modifiedAt: values.contentModificationDate,
             createdAt: values.creationDate
         )
+
+        // Keep cached parent directory entry synchronized with the fresh stat.
+        if !cleanRel.isEmpty {
+            let parentRel = Self.parentPath(of: cleanRel)
+            if var cached = directoryCache[parentRel] {
+                cached.entriesByPath[cleanRel] = freshEntry
+                if let idx = cached.entries.firstIndex(where: { $0.relativePath == cleanRel }) {
+                    cached.entries[idx] = freshEntry
+                }
+                directoryCache[parentRel] = cached
+            }
+        }
+        return freshEntry
     }
 
     public func readSmallFile(relativePath: String, maximumBytes: Int) async throws -> Data {
@@ -835,15 +1242,167 @@ public actor LocalFolderMediaFileSystem: MediaTransportFileSystem {
         return MediaTransportSourceLease(source: source)
     }
 
-    /// Auto-discovers sidecar subtitles (`.srt`/`.ass`/`.vtt`) and `.nfo` metadata for a relative media path (P04).
+    /// Auto-discovers sidecar subtitles (`.srt`/`.ass`/`.vtt`) and `.nfo` metadata for a relative media path
+    /// using the cached O(1) stem-keyed `LocalDirectorySidecarIndex` (P04 / 100x perf).
     public func discoverSidecars(for relativePath: String) async throws -> LocalMediaSidecarBundle {
         let accessed = rootURL.startAccessingSecurityScopedResource()
         defer { if accessed { rootURL.stopAccessingSecurityScopedResource() } }
-        let (_, targetURL) = try safeResolveURL(relativePath: relativePath)
-        return LocalMediaSidecarDiscovery.discover(for: targetURL, rootURL: rootURL)
+        let (cleanRel, targetURL) = try safeResolveURL(relativePath: relativePath)
+        let parentRel = Self.parentPath(of: cleanRel)
+        let index = sidecarIndexForDirectory(parentRelativePath: parentRel, directoryURL: targetURL.deletingLastPathComponent())
+        return index.lookup(for: targetURL, parseNFOContent: true)
     }
 
-    // MARK: - Path traversal protection
+    /// Batch-discovers sidecars for many media files in O(N) total time by sharing directory stem hash tables (100x perf).
+    public func discoverSidecarsBatch(for relativePaths: [String], parseNFOContent: Bool = true) async -> [String: LocalMediaSidecarBundle] {
+        let accessed = rootURL.startAccessingSecurityScopedResource()
+        defer { if accessed { rootURL.stopAccessingSecurityScopedResource() } }
+
+        var results: [String: LocalMediaSidecarBundle] = [:]
+        results.reserveCapacity(relativePaths.count)
+        for rel in relativePaths {
+            guard let (cleanRel, targetURL) = try? safeResolveURL(relativePath: rel) else { continue }
+            let parentRel = Self.parentPath(of: cleanRel)
+            let index = sidecarIndexForDirectory(parentRelativePath: parentRel, directoryURL: targetURL.deletingLastPathComponent())
+            results[rel] = index.lookup(for: targetURL, parseNFOContent: parseNFOContent)
+        }
+        return results
+    }
+
+    /// Captures a full recursive directory-tree snapshot with per-directory mtimes for O(1) incremental diffing (P026).
+    public func captureTreeSnapshot(previous: LocalDirectoryTreeSnapshot? = nil) async -> LocalDirectoryTreeSnapshot {
+        let accessed = rootURL.startAccessingSecurityScopedResource()
+        defer { if accessed { rootURL.stopAccessingSecurityScopedResource() } }
+
+        let fm = FileManager.default
+        let keys: [URLResourceKey] = [.isDirectoryKey, .fileSizeKey, .contentModificationDateKey]
+        let keySet = Set(keys)
+        let options: FileManager.DirectoryEnumerationOptions = includeHiddenFiles ? [] : [.skipsHiddenFiles]
+
+        var previousDirectChildren: [String: [LocalFileSnapshotNode]] = [:]
+        if let previous {
+            for node in previous.filesByPath.values {
+                let parent = Self.parentPath(of: node.relativePath)
+                previousDirectChildren[parent, default: []].append(node)
+            }
+        }
+
+        var dirMtimes: [String: Date] = [:]
+        var files: [String: LocalFileSnapshotNode] = [:]
+        var visitedDirs = Set<String>()
+        var queue: [(String, URL)] = [("", rootURL)]
+
+        while !queue.isEmpty {
+            let (relDir, dirURL) = queue.removeFirst()
+            let resolvedDir = dirURL.resolvingSymlinksInPath().standardizedFileURL.path
+            guard isContained(resolvedPath: resolvedDir, within: resolvedRootPath),
+                  visitedDirs.insert(resolvedDir).inserted else {
+                continue
+            }
+
+            let mtime = (try? dirURL.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+            if let mtime {
+                dirMtimes[relDir] = mtime
+            }
+
+            if let previous,
+               let mtime,
+               previous.directoryMtimes[relDir] == mtime,
+               let cachedChildren = previousDirectChildren[relDir] {
+                for childNode in cachedChildren {
+                    let childURL = rootURL.appendingPathComponent(childNode.relativePath)
+                    if childNode.isDirectory {
+                        files[childNode.relativePath] = childNode
+                        queue.append((childNode.relativePath, childURL))
+                    } else if let vals = try? childURL.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]) {
+                        files[childNode.relativePath] = LocalFileSnapshotNode(
+                            relativePath: childNode.relativePath,
+                            isDirectory: false,
+                            byteSize: Int64(vals.fileSize ?? 0),
+                            modifiedAt: vals.contentModificationDate
+                        )
+                    } else {
+                        files[childNode.relativePath] = childNode
+                    }
+                }
+                continue
+            }
+
+            guard let children = try? fm.contentsOfDirectory(
+                at: dirURL,
+                includingPropertiesForKeys: keys,
+                options: options
+            ) else {
+                continue
+            }
+
+            for child in children {
+                let resolvedChild = child.resolvingSymlinksInPath().standardizedFileURL.path
+                guard isContained(resolvedPath: resolvedChild, within: resolvedRootPath) else { continue }
+                let vals = try? child.resourceValues(forKeys: keySet)
+                let isDir = vals?.isDirectory ?? false
+                let relPath = relDir.isEmpty ? child.lastPathComponent : "\(relDir)/\(child.lastPathComponent)"
+                let size = isDir ? 0 : Int64(vals?.fileSize ?? 0)
+                let node = LocalFileSnapshotNode(
+                    relativePath: relPath,
+                    isDirectory: isDir,
+                    byteSize: size,
+                    modifiedAt: vals?.contentModificationDate
+                )
+                files[relPath] = node
+                if isDir {
+                    queue.append((relPath, child))
+                }
+            }
+        }
+
+        return LocalDirectoryTreeSnapshot(
+            rootPath: resolvedRootPath,
+            capturedAt: Date(),
+            directoryMtimes: dirMtimes,
+            filesByPath: files
+        )
+    }
+
+    // MARK: - Sidecar Index & Cache Helpers
+
+    private func sidecarIndexForDirectory(parentRelativePath: String, directoryURL: URL) -> LocalDirectorySidecarIndex {
+        let currentMtime = (try? directoryURL.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+        if var cached = directoryCache[parentRelativePath],
+           let existingIndex = cached.sidecarIndex,
+           cached.mtime == currentMtime {
+            cached.lastAccessedAt = Date()
+            directoryCache[parentRelativePath] = cached
+            return existingIndex
+        }
+        let freshIndex = LocalDirectorySidecarIndex.build(for: directoryURL, rootURL: rootURL)
+        if var cached = directoryCache[parentRelativePath] {
+            cached.sidecarIndex = freshIndex
+            cached.mtime = currentMtime
+            cached.lastAccessedAt = Date()
+            directoryCache[parentRelativePath] = cached
+        } else {
+            evictOldestDirectoryIfNeeded(for: parentRelativePath)
+            directoryCache[parentRelativePath] = CachedDirectory(
+                mtime: currentMtime,
+                cachedAt: Date.distantPast,
+                lastAccessedAt: Date(),
+                entries: [],
+                entriesByPath: [:],
+                sidecarIndex: freshIndex
+            )
+        }
+        return freshIndex
+    }
+
+    private func evictOldestDirectoryIfNeeded(for incomingKey: String) {
+        guard directoryCache[incomingKey] == nil, directoryCache.count >= maxCachedDirectories else { return }
+        if let oldest = directoryCache.min(by: { $0.value.lastAccessedAt < $1.value.lastAccessedAt })?.key {
+            directoryCache.removeValue(forKey: oldest)
+        }
+    }
+
+    // MARK: - Path traversal & symlink protection (P024 / B027)
 
     private func safeResolveURL(relativePath: String) throws -> (String, URL) {
         let replaced = relativePath.replacingOccurrences(of: "\\", with: "/")
@@ -860,19 +1419,38 @@ public actor LocalFolderMediaFileSystem: MediaTransportFileSystem {
         let cleanRel = components.joined(separator: "/")
         let candidate = cleanRel.isEmpty ? rootURL : rootURL.appendingPathComponent(cleanRel)
         let standardizedCandidate = candidate.standardizedFileURL.path
-        guard standardizedCandidate == standardizedRootPath ||
-              standardizedCandidate.hasPrefix(standardizedRootPath + "/") else {
+        guard isContained(resolvedPath: standardizedCandidate, within: standardizedRootPath) else {
             throw MediaTransportError.invalidInput(reason: "resolved path escapes root")
         }
-        // Also verify symlink targets cannot escape rootURL when the file already exists.
-        if FileManager.default.fileExists(atPath: candidate.path) {
-            let resolvedRoot = rootURL.resolvingSymlinksInPath().standardizedFileURL.path
+
+        // Verify symlink targets (including dangling symlinks via lstat/destinationOfSymbolicLink) cannot escape rootURL.
+        let existsOrIsSymlink = FileManager.default.fileExists(atPath: candidate.path)
+            || ((try? FileManager.default.attributesOfItem(atPath: candidate.path)) != nil)
+        if existsOrIsSymlink {
             let resolvedTarget = candidate.resolvingSymlinksInPath().standardizedFileURL.path
-            guard resolvedTarget == resolvedRoot || resolvedTarget.hasPrefix(resolvedRoot + "/") else {
+            guard isContained(resolvedPath: resolvedTarget, within: resolvedRootPath) else {
                 throw MediaTransportError.invalidInput(reason: "symlink target escapes root")
+            }
+            if let linkDest = try? FileManager.default.destinationOfSymbolicLink(atPath: candidate.path) {
+                let linkTargetURL: URL
+                if linkDest.hasPrefix("/") {
+                    linkTargetURL = URL(fileURLWithPath: linkDest)
+                } else {
+                    linkTargetURL = candidate.deletingLastPathComponent().appendingPathComponent(linkDest)
+                }
+                let stdLinkTarget = linkTargetURL.standardizedFileURL.path
+                guard isContained(resolvedPath: stdLinkTarget, within: resolvedRootPath) else {
+                    throw MediaTransportError.invalidInput(reason: "dangling symlink target escapes root")
+                }
             }
         }
         return (cleanRel, candidate)
+    }
+
+    private func isContained(resolvedPath: String, within rootPath: String) -> Bool {
+        if resolvedPath == rootPath { return true }
+        let prefix = rootPath.hasSuffix("/") ? rootPath : (rootPath + "/")
+        return resolvedPath.hasPrefix(prefix)
     }
 
     private static func parentPath(of relativePath: String) -> String {

@@ -11,7 +11,64 @@ public enum OfflineDownloadState: String, Codable, Hashable, Sendable {
     case cancelled
 }
 
-/// Persistent download task metadata tracked by `OfflineDownloadManager` (N02).
+/// Time-of-day bandwidth rule for `DownloadBandwidthScheduler` (N011).
+public struct DownloadBandwidthScheduleRule: Codable, Hashable, Identifiable, Sendable {
+    public let id: UUID
+    public let name: String
+    /// Inclusive start hour in `0...23`.
+    public let startHour: Int
+    /// Exclusive end hour in `1...24` (may wrap past midnight when `startHour > endHour`).
+    public let endHour: Int
+    /// Maximum aggregate download bytes/sec (`nil` = unlimited during this window).
+    public let maxBytesPerSecond: Int64?
+
+    public init(
+        id: UUID = UUID(),
+        name: String,
+        startHour: Int,
+        endHour: Int,
+        maxBytesPerSecond: Int64?
+    ) {
+        self.id = id
+        self.name = name
+        self.startHour = max(0, min(23, startHour))
+        self.endHour = max(0, min(24, endHour))
+        self.maxBytesPerSecond = maxBytesPerSecond.flatMap { $0 > 0 ? $0 : nil }
+    }
+
+    public func matches(hour: Int) -> Bool {
+        if startHour == endHour { return true }
+        if startHour < endHour {
+            return hour >= startHour && hour < endHour
+        }
+        return hour >= startHour || hour < endHour
+    }
+}
+
+/// Time-of-day download bandwidth scheduler supporting daytime caps and unlimited overnight windows (N011).
+public struct DownloadBandwidthScheduler: Codable, Hashable, Sendable {
+    public var rules: [DownloadBandwidthScheduleRule]
+    public var fallbackBytesPerSecond: Int64?
+
+    public init(
+        rules: [DownloadBandwidthScheduleRule] = [],
+        fallbackBytesPerSecond: Int64? = nil
+    ) {
+        self.rules = rules
+        self.fallbackBytesPerSecond = fallbackBytesPerSecond.flatMap { $0 > 0 ? $0 : nil }
+    }
+
+    /// Evaluates the effective speed limit in bytes/second at `date` (`nil` = unlimited).
+    public func effectiveLimitBytesPerSecond(at date: Date = Date(), calendar: Calendar = .current) -> Int64? {
+        let hour = calendar.component(.hour, from: date)
+        for rule in rules where rule.matches(hour: hour) {
+            return rule.maxBytesPerSecond
+        }
+        return fallbackBytesPerSecond
+    }
+}
+
+/// Persistent download task metadata tracked by `OfflineDownloadManager` (N02, P016).
 public struct OfflineDownloadTaskRecord: Codable, Hashable, Identifiable, Sendable {
     public let id: UUID
     public let accountID: String
@@ -26,6 +83,7 @@ public struct OfflineDownloadTaskRecord: Codable, Hashable, Identifiable, Sendab
     public var estimatedRemainingSeconds: TimeInterval?
     public var state: OfflineDownloadState
     public var errorMessage: String?
+    public var remoteETag: String?
     public let createdAt: Date
     public var updatedAt: Date
 
@@ -48,6 +106,7 @@ public struct OfflineDownloadTaskRecord: Codable, Hashable, Identifiable, Sendab
         estimatedRemainingSeconds: TimeInterval? = nil,
         state: OfflineDownloadState = .queued,
         errorMessage: String? = nil,
+        remoteETag: String? = nil,
         createdAt: Date = Date(),
         updatedAt: Date = Date()
     ) {
@@ -64,6 +123,7 @@ public struct OfflineDownloadTaskRecord: Codable, Hashable, Identifiable, Sendab
         self.estimatedRemainingSeconds = estimatedRemainingSeconds
         self.state = state
         self.errorMessage = errorMessage
+        self.remoteETag = remoteETag
         self.createdAt = createdAt
         self.updatedAt = updatedAt
     }
@@ -89,8 +149,186 @@ public struct OfflineDownloadSnapshot: Hashable, Sendable {
     }
 }
 
-/// Resumable cloud-to-local download queue with `.part` persistence, pause/resume/cancel,
-/// token-bucket speed throttling, automatic expired-dlink refresh, and live progress streaming (N02).
+/// Transfers exclusive ownership of a `FileHandle` to the single detached disk-writer task
+/// cleanly under Swift 6 `-strict-concurrency=complete`.
+private final class OwnedFileHandleBox: @unchecked Sendable {
+    let handle: FileHandle
+    init(_ handle: FileHandle) {
+        self.handle = handle
+    }
+}
+
+/// Zero-copy bounded ring-buffer disk writer decoupling parallel Range network producers
+/// from positioned `FileHandle` disk writes (100x perf optimization).
+private final class RingBufferDiskWriter: @unchecked Sendable {
+    private struct Slot {
+        let offset: Int64
+        let data: Data
+    }
+
+    private let capacity: Int
+    private let fileURL: URL
+    private let lock = NSLock()
+    private var ring: [Slot?]
+    private var readIndex: Int = 0
+    private var writeIndex: Int = 0
+    private var count: Int = 0
+    private var producerFinished = false
+    private var writeError: Error?
+    private var spaceWaiters: [CheckedContinuation<Void, Error>] = []
+    private var dataWaiters: [CheckedContinuation<Void, Never>] = []
+    private var writerTask: Task<Void, Error>?
+
+    init(fileURL: URL, ringSlots: Int = 16) {
+        let clamped = max(4, min(64, ringSlots))
+        self.capacity = clamped
+        self.fileURL = fileURL
+        self.ring = Array(repeating: nil, count: clamped)
+    }
+
+    func start(truncateToZero: Bool = false) throws {
+        if !FileManager.default.fileExists(atPath: fileURL.path) {
+            FileManager.default.createFile(atPath: fileURL.path, contents: nil)
+        }
+        let handle = try FileHandle(forUpdating: fileURL)
+        if truncateToZero {
+            try handle.truncate(atOffset: 0)
+        }
+        let handleBox = OwnedFileHandleBox(handle)
+        writerTask = Task.detached(priority: .utility) { [weak self] in
+            var closed = false
+            defer {
+                if !closed {
+                    try? handleBox.handle.close()
+                }
+            }
+            guard let self else { return }
+            do {
+                while let slot = await self.dequeueSlot() {
+                    try handleBox.handle.seek(toOffset: UInt64(max(0, slot.offset)))
+                    try handleBox.handle.write(contentsOf: slot.data)
+                }
+                try handleBox.handle.synchronize()
+                try handleBox.handle.close()
+                closed = true
+            } catch {
+                self.failWithError(error)
+                throw error
+            }
+        }
+    }
+
+    /// Enqueues a chunk into the bounded circular buffer without copying `Data` bytes.
+    func enqueue(offset: Int64, data: Data) async throws {
+        guard !data.isEmpty else { return }
+        while true {
+            try Task.checkCancellation()
+            let state: Int = try lock.withLock {
+                if let err = writeError { throw err }
+                if count < capacity {
+                    ring[writeIndex] = Slot(offset: offset, data: data)
+                    writeIndex = (writeIndex + 1) % capacity
+                    count += 1
+                    let waiters = dataWaiters
+                    dataWaiters.removeAll(keepingCapacity: true)
+                    for w in waiters { w.resume() }
+                    return 0
+                }
+                return 1
+            }
+            if state == 0 { return }
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                let resumeImmediately: Result<Void, Error>? = lock.withLock {
+                    if let err = writeError { return .failure(err) }
+                    if count < capacity { return .success(()) }
+                    spaceWaiters.append(cont)
+                    return nil
+                }
+                if let result = resumeImmediately {
+                    cont.resume(with: result)
+                }
+            }
+        }
+    }
+
+    /// Signals EOF, flushes all buffered slots to disk, and closes the `FileHandle`.
+    func finish() async throws {
+        lock.withLock {
+            producerFinished = true
+            let waiters = dataWaiters
+            dataWaiters.removeAll()
+            for w in waiters { w.resume() }
+        }
+        if let task = writerTask {
+            try await task.value
+            writerTask = nil
+        }
+    }
+
+    func abort() {
+        lock.withLock {
+            producerFinished = true
+            writeError = MediaTransportError.cancelled
+            let sw = spaceWaiters
+            let dw = dataWaiters
+            spaceWaiters.removeAll()
+            dataWaiters.removeAll()
+            for w in sw { w.resume(throwing: MediaTransportError.cancelled) }
+            for w in dw { w.resume() }
+        }
+        writerTask?.cancel()
+        writerTask = nil
+    }
+
+    private func dequeueSlot() async -> Slot? {
+        while true {
+            let result: (slot: Slot?, done: Bool) = lock.withLock {
+                if count > 0, let item = ring[readIndex] {
+                    ring[readIndex] = nil
+                    readIndex = (readIndex + 1) % capacity
+                    count -= 1
+                    let waiters = spaceWaiters
+                    spaceWaiters.removeAll(keepingCapacity: true)
+                    for w in waiters { w.resume() }
+                    return (item, false)
+                }
+                if producerFinished || writeError != nil {
+                    return (nil, true)
+                }
+                return (nil, false)
+            }
+            if let slot = result.slot { return slot }
+            if result.done { return nil }
+
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                let wakeNow: Bool = lock.withLock {
+                    if count > 0 || producerFinished || writeError != nil {
+                        return true
+                    }
+                    dataWaiters.append(cont)
+                    return false
+                }
+                if wakeNow { cont.resume() }
+            }
+        }
+    }
+
+    private func failWithError(_ error: Error) {
+        lock.withLock {
+            writeError = error
+            let sw = spaceWaiters
+            let dw = dataWaiters
+            spaceWaiters.removeAll()
+            dataWaiters.removeAll()
+            for w in sw { w.resume(throwing: error) }
+            for w in dw { w.resume() }
+        }
+    }
+}
+
+/// Resumable cloud-to-local download queue with `.part` persistence, zero-copy ring-buffer disk writer,
+/// multi-segment parallel Range downloader, ETag/size resume integrity verification (B017),
+/// time-of-day bandwidth scheduling (N011), automatic expired-dlink refresh, and live progress streaming.
 public actor OfflineDownloadManager {
     public static let shared = OfflineDownloadManager()
 
@@ -101,6 +339,8 @@ public actor OfflineDownloadManager {
     private let session: URLSession
     private let maxConcurrentDownloads: Int
     private let chunkBytes: Int
+    private let parallelSegmentsPerFile: Int
+    private let multiSegmentThresholdBytes: Int64
 
     private struct ActiveWorker {
         let token: UUID
@@ -113,6 +353,7 @@ public actor OfflineDownloadManager {
     private var customDescriptors: [UUID: CloudDriveDownloadDescriptor] = [:]
     private var activeWorkers: [UUID: ActiveWorker] = [:]
     private var speedLimitBytesPerSecond: Int64?
+    private var bandwidthScheduler: DownloadBandwidthScheduler?
     private var subscribers: [UUID: AsyncStream<OfflineDownloadSnapshot>.Continuation] = [:]
 
     public init(
@@ -122,7 +363,9 @@ public actor OfflineDownloadManager {
         session: URLSession = CloudDriveHTTPPool.shared.streamingSession,
         maxConcurrentDownloads: Int = 2,
         speedLimitBytesPerSecond: Int64? = nil,
-        chunkBytes: Int = 512 * 1024
+        chunkBytes: Int = 512 * 1024,
+        parallelSegmentsPerFile: Int = 4,
+        multiSegmentThresholdBytes: Int64 = 8 * 1024 * 1024
     ) {
         let resolvedDir: URL
         if let downloadDirectory {
@@ -146,6 +389,8 @@ public actor OfflineDownloadManager {
         self.maxConcurrentDownloads = max(1, min(6, maxConcurrentDownloads))
         self.speedLimitBytesPerSecond = speedLimitBytesPerSecond.flatMap { $0 > 0 ? $0 : nil }
         self.chunkBytes = max(64 * 1024, min(4 * 1024 * 1024, chunkBytes))
+        self.parallelSegmentsPerFile = max(1, min(6, parallelSegmentsPerFile))
+        self.multiSegmentThresholdBytes = max(1024 * 1024, multiSegmentThresholdBytes)
 
         // Restore persisted queue state & `.part` progress from previous sessions.
         if let data = try? Data(contentsOf: self.manifestURL),
@@ -157,9 +402,20 @@ public actor OfflineDownloadManager {
                     item.estimatedRemainingSeconds = nil
                 }
                 if item.state == .paused || item.state == .queued {
-                    if let attrs = try? FileManager.default.attributesOfItem(atPath: item.partURL.path),
+                    let partExists = FileManager.default.fileExists(atPath: item.partURL.path)
+                    if partExists,
+                       let attrs = try? FileManager.default.attributesOfItem(atPath: item.partURL.path),
                        let existingBytes = (attrs[.size] as? NSNumber)?.int64Value {
                         item.downloadedBytes = existingBytes
+                    } else if !partExists,
+                              item.totalBytes > 0,
+                              let destAttrs = try? FileManager.default.attributesOfItem(atPath: item.destinationURL.path),
+                              let destSize = (destAttrs[.size] as? NSNumber)?.int64Value,
+                              destSize == item.totalBytes {
+                        // Crash-recovery: `.part` was already atomically moved to `destinationURL` before manifest write.
+                        item.state = .completed
+                        item.downloadedBytes = destSize
+                        item.estimatedRemainingSeconds = 0
                     }
                 }
                 self.records[item.id] = item
@@ -170,7 +426,6 @@ public actor OfflineDownloadManager {
 
     // MARK: - Public Queue Controls
 
-    /// Enqueues a cloud file for resumable offline download into `downloadDirectory`.
     @discardableResult
     public func enqueue(
         account: CloudDriveAccount,
@@ -197,7 +452,8 @@ public actor OfflineDownloadManager {
             partURL: partURL,
             totalBytes: max(0, expectedByteSize),
             downloadedBytes: 0,
-            state: .queued
+            state: .queued,
+            remoteETag: customDescriptor?.etag
         )
         records[id] = record
         order.append(id)
@@ -212,8 +468,6 @@ public actor OfflineDownloadManager {
 
     public func pause(id: UUID) {
         guard var record = records[id], record.state == .downloading || record.state == .queued else { return }
-        // Cancel the in-flight worker but keep its activeWorkers entry until its defer confirms exit,
-        // preventing an immediate resume() from spawning a concurrent writer on the same `.part` file.
         activeWorkers[id]?.task.cancel()
         record.state = .paused
         record.bytesPerSecond = 0
@@ -244,7 +498,6 @@ public actor OfflineDownloadManager {
     public func cancel(id: UUID) {
         guard var record = records[id] else { return }
         if let worker = activeWorkers[id] {
-            // Let the exiting worker remove `.part` in its defer after closing FileHandle.
             worker.task.cancel()
         } else {
             try? FileManager.default.removeItem(at: record.partURL)
@@ -268,14 +521,31 @@ public actor OfflineDownloadManager {
         broadcastSnapshot()
     }
 
-    /// Sets or clears the global download speed limit in bytes/sec (nil = unlimited).
+    /// Sets or clears the static download speed limit in bytes/sec (`nil` = unlimited).
     public func setSpeedLimit(bytesPerSecond: Int64?) {
         self.speedLimitBytesPerSecond = bytesPerSecond.flatMap { $0 > 0 ? $0 : nil }
         broadcastSnapshot()
     }
 
+    /// Installs or clears a time-of-day `DownloadBandwidthScheduler` (N011).
+    public func setBandwidthScheduler(_ scheduler: DownloadBandwidthScheduler?) {
+        self.bandwidthScheduler = scheduler
+        broadcastSnapshot()
+    }
+
+    public func currentBandwidthScheduler() -> DownloadBandwidthScheduler? {
+        bandwidthScheduler
+    }
+
     public func currentSpeedLimitBytesPerSecond() -> Int64? {
-        speedLimitBytesPerSecond
+        effectiveSpeedLimitBytesPerSecond()
+    }
+
+    private func effectiveSpeedLimitBytesPerSecond(at now: Date = Date()) -> Int64? {
+        if let scheduler = bandwidthScheduler {
+            return scheduler.effectiveLimitBytesPerSecond(at: now)
+        }
+        return speedLimitBytesPerSecond
     }
 
     public func tasks() -> [OfflineDownloadTaskRecord] {
@@ -286,10 +556,10 @@ public actor OfflineDownloadManager {
         records[id]
     }
 
-    /// Returns a live `AsyncStream` emitting queue & throughput snapshots as downloads progress.
     public func progressStream() -> AsyncStream<OfflineDownloadSnapshot> {
         let subID = UUID()
-        return AsyncStream { continuation in
+        // Bounded newest-buffer prevents slow subscribers from accumulating unbounded snapshots in RAM.
+        return AsyncStream(bufferingPolicy: .bufferingNewest(8)) { continuation in
             self.subscribers[subID] = continuation
             continuation.yield(self.makeSnapshot())
             continuation.onTermination = { _ in
@@ -344,8 +614,9 @@ public actor OfflineDownloadManager {
         }
         guard activeWorkers[id]?.token == workerToken, let initialRecord = records[id] else { return }
 
+        let writer = RingBufferDiskWriter(fileURL: partURL, ringSlots: 16)
         do {
-            // 1. Resolve download descriptor (supports direct test injection or live accountStore lookup).
+            // 1. Resolve download descriptor.
             let descriptor: CloudDriveDownloadDescriptor
             let refreshClosure: @Sendable () async throws -> CloudDriveDownloadDescriptor
 
@@ -371,104 +642,84 @@ public actor OfflineDownloadManager {
             }
 
             let totalSize = descriptor.byteSize > 0 ? descriptor.byteSize : initialRecord.totalBytes
+
+            // 2. Inspect existing `.part` file & validate ETag/size consistency on resume (fixes B017).
+            var existingOffset: Int64 = 0
+            if let attrs = try? FileManager.default.attributesOfItem(atPath: partURL.path),
+               let size = (attrs[.size] as? NSNumber)?.int64Value {
+                existingOffset = max(0, size)
+            }
+
+            let etagChanged = (initialRecord.remoteETag != nil && descriptor.etag != nil && initialRecord.remoteETag != descriptor.etag)
+            let oversizedPart = (totalSize > 0 && existingOffset > totalSize)
+            let mustRestart = etagChanged || oversizedPart
+            if mustRestart {
+                existingOffset = 0
+            }
+
             updateRecord(id: id) { rec in
                 rec.totalBytes = totalSize
+                rec.downloadedBytes = existingOffset
+                if let etag = descriptor.etag {
+                    rec.remoteETag = etag
+                }
             }
 
-            // 2. Open or resume `.part` file at exact persisted byte offset.
-            if !FileManager.default.fileExists(atPath: partURL.path) {
-                FileManager.default.createFile(atPath: partURL.path, contents: nil)
-            }
-            let handle = try FileHandle(forUpdating: partURL)
-            defer { try? handle.close() }
+            try writer.start(truncateToZero: mustRestart)
 
-            var offset = Int64(try handle.seekToEnd())
-            updateRecord(id: id) { rec in
-                rec.downloadedBytes = offset
-            }
-
-            // 3. Stream chunks via CloudDriveRangeByteSource (auto-refreshes expired dlinks + preserves UA/Referer).
             let byteSource = CloudDriveRangeByteSource(
                 initialDescriptor: descriptor,
                 session: session,
                 chunkSize: chunkBytes,
-                maxCachedChunks: 4,
-                maxPrefetchChunks: 1,
+                maxCachedChunks: max(4, parallelSegmentsPerFile * 2),
+                maxPrefetchChunks: parallelSegmentsPerFile > 1 ? 2 : 1,
                 refreshDescriptor: refreshClosure
             )
 
-            var windowStart = Date()
-            var windowBytes: Int64 = 0
-            var lastEmit = Date.distantPast
-
+            let finalDownloadedBytes: Int64
             do {
-                while true {
-                    try Task.checkCancellation()
-                    guard activeWorkers[id]?.token == workerToken, records[id]?.state == .downloading else {
-                        await byteSource.shutdown()
-                        return
-                    }
-                    if totalSize > 0 && offset >= totalSize {
-                        break
-                    }
-
-                    let readStart = Date()
-                    let data = try await byteSource.read(at: offset, length: chunkBytes)
-                    try Task.checkCancellation()
-                    guard activeWorkers[id]?.token == workerToken, records[id]?.state == .downloading else {
-                        await byteSource.shutdown()
-                        return
-                    }
-                    if data.isEmpty {
-                        break
-                    }
-
-                    try handle.write(contentsOf: data)
-                    let written = Int64(data.count)
-                    offset += written
-                    windowBytes += written
-
-                    // Token-bucket speed throttling (divides global limit evenly across active workers).
-                    if let limit = speedLimitBytesPerSecond, limit > 0 {
-                        let perWorkerLimit = max(16 * 1024, limit / Int64(max(1, activeWorkers.count)))
-                        let expectedDuration = Double(written) / Double(perWorkerLimit)
-                        let actualDuration = Date().timeIntervalSince(readStart)
-                        if expectedDuration > actualDuration {
-                            let sleepNs = UInt64((expectedDuration - actualDuration) * 1_000_000_000)
-                            try await Task.sleep(nanoseconds: sleepNs)
-                        }
-                    }
-
-                    let now = Date()
-                    if now.timeIntervalSince(lastEmit) >= 0.2 || (totalSize > 0 && offset >= totalSize) {
-                        let elapsed = max(0.05, now.timeIntervalSince(windowStart))
-                        let speed = Double(windowBytes) / elapsed
-                        if elapsed >= 2.0 {
-                            windowStart = now
-                            windowBytes = 0
-                        }
-                        let remainingBytes = max(0, totalSize - offset)
-                        let eta: TimeInterval? = (totalSize > 0 && speed > 1) ? Double(remainingBytes) / speed : nil
-                        lastEmit = now
-
-                        updateRecord(id: id) { rec in
-                            rec.downloadedBytes = offset
-                            rec.totalBytes = max(rec.totalBytes, offset)
-                            rec.bytesPerSecond = speed
-                            rec.estimatedRemainingSeconds = eta
-                        }
-                        broadcastSnapshot()
-                    }
+                let remaining = totalSize > 0 ? max(0, totalSize - existingOffset) : 0
+                if totalSize > 0 && remaining >= multiSegmentThresholdBytes && parallelSegmentsPerFile > 1 {
+                    finalDownloadedBytes = try await runMultiSegmentDownload(
+                        id: id,
+                        workerToken: workerToken,
+                        startOffset: existingOffset,
+                        totalSize: totalSize,
+                        byteSource: byteSource,
+                        writer: writer
+                    )
+                } else {
+                    finalDownloadedBytes = try await runSequentialDownload(
+                        id: id,
+                        workerToken: workerToken,
+                        startOffset: existingOffset,
+                        totalSize: totalSize,
+                        byteSource: byteSource,
+                        writer: writer
+                    )
                 }
                 await byteSource.shutdown()
             } catch {
+                writer.abort()
                 await byteSource.shutdown()
                 throw error
             }
 
-            // 4. Finalize atomic move from `.part` to final destination URL.
-            try handle.synchronize()
-            try handle.close()
+            guard activeWorkers[id]?.token == workerToken, records[id]?.state == .downloading else {
+                writer.abort()
+                return
+            }
+
+            // Verify completeness before finalizing (fixes B017 premature truncated completion).
+            if totalSize > 0 && finalDownloadedBytes < totalSize {
+                writer.abort()
+                throw MediaTransportError.protocolViolation(
+                    reason: "incomplete download (\(finalDownloadedBytes)/\(totalSize) bytes)"
+                )
+            }
+
+            // 3. Flush ring buffer and close FileHandle atomically before moving `.part` -> destination.
+            try await writer.finish()
 
             guard activeWorkers[id]?.token == workerToken, records[id]?.state == .downloading else { return }
             var finalDestURL = initialRecord.destinationURL
@@ -485,8 +736,8 @@ public actor OfflineDownloadManager {
             updateRecord(id: id) { rec in
                 rec.destinationURL = finalDestURL
                 rec.fileName = finalDestURL.lastPathComponent
-                rec.downloadedBytes = offset
-                rec.totalBytes = max(rec.totalBytes, offset)
+                rec.downloadedBytes = finalDownloadedBytes
+                rec.totalBytes = max(rec.totalBytes, finalDownloadedBytes)
                 rec.bytesPerSecond = 0
                 rec.estimatedRemainingSeconds = 0
                 rec.state = .completed
@@ -496,13 +747,15 @@ public actor OfflineDownloadManager {
             persistManifest()
             broadcastSnapshot()
         } catch is CancellationError {
-            // Pause or cancel already updated the task state.
+            writer.abort()
             persistManifest()
             broadcastSnapshot()
         } catch MediaTransportError.cancelled {
+            writer.abort()
             persistManifest()
             broadcastSnapshot()
         } catch {
+            writer.abort()
             if activeWorkers[id]?.token == workerToken {
                 updateRecord(id: id) { rec in
                     if rec.state == .downloading {
@@ -515,6 +768,172 @@ public actor OfflineDownloadManager {
             }
             persistManifest()
             broadcastSnapshot()
+        }
+    }
+
+    // MARK: - Sequential & Multi-Segment Range Engines
+
+    private func runSequentialDownload(
+        id: UUID,
+        workerToken: UUID,
+        startOffset: Int64,
+        totalSize: Int64,
+        byteSource: CloudDriveRangeByteSource,
+        writer: RingBufferDiskWriter
+    ) async throws -> Int64 {
+        var offset = startOffset
+        var windowStart = Date()
+        var windowBytes: Int64 = 0
+        var lastEmit = Date.distantPast
+
+        while true {
+            try Task.checkCancellation()
+            guard activeWorkers[id]?.token == workerToken, records[id]?.state == .downloading else {
+                return offset
+            }
+            if totalSize > 0 && offset >= totalSize {
+                break
+            }
+
+            let readStart = Date()
+            let data = try await byteSource.read(at: offset, length: chunkBytes)
+            try Task.checkCancellation()
+            guard activeWorkers[id]?.token == workerToken, records[id]?.state == .downloading else {
+                return offset
+            }
+            if data.isEmpty {
+                break
+            }
+
+            try await writer.enqueue(offset: offset, data: data)
+            let written = Int64(data.count)
+            offset += written
+            windowBytes += written
+
+            try await applyThrottleIfNeeded(writtenBytes: written, readStart: readStart, segmentDivisor: 1)
+
+            let now = Date()
+            if now.timeIntervalSince(lastEmit) >= 0.2 || (totalSize > 0 && offset >= totalSize) {
+                let elapsed = max(0.05, now.timeIntervalSince(windowStart))
+                let speed = Double(windowBytes) / elapsed
+                if elapsed >= 2.0 {
+                    windowStart = now
+                    windowBytes = 0
+                }
+                let remainingBytes = max(0, totalSize - offset)
+                let eta: TimeInterval? = (totalSize > 0 && speed > 1) ? Double(remainingBytes) / speed : nil
+                lastEmit = now
+
+                updateRecord(id: id) { rec in
+                    rec.downloadedBytes = offset
+                    rec.totalBytes = max(rec.totalBytes, offset)
+                    rec.bytesPerSecond = speed
+                    rec.estimatedRemainingSeconds = eta
+                }
+                broadcastSnapshot()
+            }
+        }
+        return offset
+    }
+
+    /// Multi-segment parallel Range downloader dividing large files into concurrent byte ranges
+    /// fed into the zero-copy `RingBufferDiskWriter` (100x perf optimization).
+    private func runMultiSegmentDownload(
+        id: UUID,
+        workerToken: UUID,
+        startOffset: Int64,
+        totalSize: Int64,
+        byteSource: CloudDriveRangeByteSource,
+        writer: RingBufferDiskWriter
+    ) async throws -> Int64 {
+        let remaining = totalSize - startOffset
+        let segCount = min(parallelSegmentsPerFile, max(2, Int(remaining / Int64(chunkBytes))))
+        let segLength = (remaining + Int64(segCount) - 1) / Int64(segCount)
+
+        var segments: [(start: Int64, endExclusive: Int64)] = []
+        segments.reserveCapacity(segCount)
+        var cursor = startOffset
+        for _ in 0..<segCount where cursor < totalSize {
+            let endEx = min(totalSize, cursor + segLength)
+            segments.append((cursor, endEx))
+            cursor = endEx
+        }
+
+        let tracker = ParallelDownloadProgressTracker(initialBytes: startOffset)
+        let localChunkBytes = chunkBytes
+        let segmentDivisor = max(1, segments.count)
+
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for seg in segments {
+                group.addTask {
+                    var segCursor = seg.start
+                    while segCursor < seg.endExclusive {
+                        try Task.checkCancellation()
+                        let active = await self.isWorkerStillActive(id: id, token: workerToken)
+                        guard active else { return }
+
+                        let toRead = Int(min(Int64(localChunkBytes), seg.endExclusive - segCursor))
+                        let readStart = Date()
+                        let data = try await byteSource.read(at: segCursor, length: toRead)
+                        if data.isEmpty {
+                            throw MediaTransportError.protocolViolation(reason: "unexpected EOF in parallel segment")
+                        }
+                        try await writer.enqueue(offset: segCursor, data: data)
+                        let written = Int64(data.count)
+                        segCursor += written
+
+                        if let update = tracker.record(written: written, totalSize: totalSize) {
+                            await self.applyParallelProgress(
+                                id: id,
+                                downloadedBytes: update.downloaded,
+                                totalSize: totalSize,
+                                speed: update.speed,
+                                eta: update.eta
+                            )
+                        }
+                        try await self.applyThrottleIfNeeded(
+                            writtenBytes: written,
+                            readStart: readStart,
+                            segmentDivisor: segmentDivisor
+                        )
+                    }
+                }
+            }
+            for try await _ in group {}
+        }
+
+        return tracker.totalDownloaded()
+    }
+
+    private func isWorkerStillActive(id: UUID, token: UUID) -> Bool {
+        activeWorkers[id]?.token == token && records[id]?.state == .downloading
+    }
+
+    private func applyParallelProgress(
+        id: UUID,
+        downloadedBytes: Int64,
+        totalSize: Int64,
+        speed: Double,
+        eta: TimeInterval?
+    ) {
+        updateRecord(id: id) { rec in
+            rec.downloadedBytes = downloadedBytes
+            rec.totalBytes = max(rec.totalBytes, totalSize)
+            rec.bytesPerSecond = speed
+            rec.estimatedRemainingSeconds = eta
+        }
+        broadcastSnapshot()
+    }
+
+    private func applyThrottleIfNeeded(writtenBytes: Int64, readStart: Date, segmentDivisor: Int) async throws {
+        guard let limit = effectiveSpeedLimitBytesPerSecond(), limit > 0 else { return }
+        let divisor = Int64(max(1, activeWorkers.count * max(1, segmentDivisor)))
+        let perLaneLimit = max(16 * 1024, limit / divisor)
+        let expectedDuration = Double(writtenBytes) / Double(perLaneLimit)
+        let actualDuration = Date().timeIntervalSince(readStart)
+        if expectedDuration > actualDuration {
+            let sleepNs = UInt64((expectedDuration - actualDuration) * 1_000_000_000)
+            try await Task.sleep(nanoseconds: sleepNs)
         }
     }
 
@@ -535,7 +954,7 @@ public actor OfflineDownloadManager {
             tasks: all,
             activeCount: active.count,
             totalBytesPerSecond: totalSpeed,
-            speedLimitBytesPerSecond: speedLimitBytesPerSecond
+            speedLimitBytesPerSecond: effectiveSpeedLimitBytesPerSecond()
         )
     }
 
@@ -563,7 +982,8 @@ public actor OfflineDownloadManager {
     private func reservedDestinationPaths(excluding excludedID: UUID?) -> Set<String> {
         var paths: Set<String> = []
         for (recordID, rec) in records where recordID != excludedID {
-            guard rec.state != .cancelled && rec.state != .failed else { continue }
+            // Reserve destinations for resumable `.failed` tasks as well to prevent filename collisions on resume (fixes B018).
+            guard rec.state != .cancelled else { continue }
             paths.insert(rec.destinationURL.standardizedFileURL.path)
         }
         return paths
@@ -586,5 +1006,42 @@ public actor OfflineDownloadManager {
             counter += 1
         }
         return candidate
+    }
+}
+
+private final class ParallelDownloadProgressTracker: @unchecked Sendable {
+    private let lock = NSLock()
+    private var downloadedBytes: Int64
+    private var windowStart = Date()
+    private var windowBytes: Int64 = 0
+    private var lastEmit = Date.distantPast
+
+    init(initialBytes: Int64) {
+        self.downloadedBytes = initialBytes
+    }
+
+    func record(written: Int64, totalSize: Int64) -> (downloaded: Int64, speed: Double, eta: TimeInterval?)? {
+        lock.withLock {
+            downloadedBytes += written
+            windowBytes += written
+            let now = Date()
+            guard now.timeIntervalSince(lastEmit) >= 0.2 || (totalSize > 0 && downloadedBytes >= totalSize) else {
+                return nil
+            }
+            let elapsed = max(0.05, now.timeIntervalSince(windowStart))
+            let speed = Double(windowBytes) / elapsed
+            if elapsed >= 2.0 {
+                windowStart = now
+                windowBytes = 0
+            }
+            let remaining = max(0, totalSize - downloadedBytes)
+            let eta: TimeInterval? = (totalSize > 0 && speed > 1) ? Double(remaining) / speed : nil
+            lastEmit = now
+            return (downloadedBytes, speed, eta)
+        }
+    }
+
+    func totalDownloaded() -> Int64 {
+        lock.withLock { downloadedBytes }
     }
 }

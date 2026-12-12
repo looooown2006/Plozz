@@ -62,15 +62,21 @@ public struct PrivacyLockConfiguration: Codable, Equatable, Sendable {
     public init() {}
 }
 
-/// Manages biometric/PIN privacy lock, background auto-lock delay, and private vault visibility (N13).
+/// Manages biometric/PIN privacy lock, failed-attempt lockout backoff (B085),
+/// background auto-lock delay, and private vault visibility (N13 / P077).
 @MainActor
 public final class PrivacyLockManager: ObservableObject {
     public static let shared = PrivacyLockManager()
+
+    public static let maxAttemptsBeforeLockout = 5
+    public static let lockoutDurationSeconds: TimeInterval = 30
 
     @Published public private(set) var config: PrivacyLockConfiguration
     @Published public private(set) var isLocked: Bool = false
     @Published public private(set) var lastErrorMessage: String?
     @Published public private(set) var failedAttempts: Int = 0
+    @Published public private(set) var lockoutUntil: Date?
+    @Published public private(set) var isAuthenticatingBiometrics: Bool = false
 
     private var backgroundEnteredAt: Date?
     private let defaults: UserDefaults
@@ -110,6 +116,16 @@ public final class PrivacyLockManager: ObservableObject {
     public var isPrivateVaultHidden: Bool { config.hidePrivateVault }
     public var hasPINConfigured: Bool { config.pinHash != nil && config.pinSalt != nil }
 
+    public func isLockedOut(at now: Date = Date()) -> Bool {
+        guard let lockoutUntil else { return false }
+        return now < lockoutUntil
+    }
+
+    public func remainingLockoutSeconds(at now: Date = Date()) -> Int {
+        guard let lockoutUntil else { return 0 }
+        return max(0, Int(ceil(lockoutUntil.timeIntervalSince(now))))
+    }
+
     public var biometricKind: BiometricKind {
         #if canImport(LocalAuthentication) && !os(tvOS)
         let context = LAContext()
@@ -135,6 +151,8 @@ public final class PrivacyLockManager: ObservableObject {
         if !enabled {
             isLocked = false
             backgroundEnteredAt = nil
+            failedAttempts = 0
+            lockoutUntil = nil
         }
         schedulePersist()
     }
@@ -154,7 +172,7 @@ public final class PrivacyLockManager: ObservableObject {
         schedulePersist()
     }
 
-    /// Sets a 4-8 digit PIN stored as a salted SHA-256 digest.
+    /// Sets a 4-8 digit PIN stored as a salted SHA-256 digest and resets lockout state (B085).
     @discardableResult
     public func setPIN(_ pin: String) -> Bool {
         let trimmed = pin.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -165,6 +183,8 @@ public final class PrivacyLockManager: ObservableObject {
         let salt = UUID().uuidString
         config.pinSalt = salt
         config.pinHash = Self.hashPIN(trimmed, salt: salt)
+        failedAttempts = 0
+        lockoutUntil = nil
         lastErrorMessage = nil
         schedulePersist()
         return true
@@ -173,6 +193,8 @@ public final class PrivacyLockManager: ObservableObject {
     public func clearPIN() {
         config.pinSalt = nil
         config.pinHash = nil
+        failedAttempts = 0
+        lockoutUntil = nil
         if biometricKind == .none {
             config.isEnabled = false
             isLocked = false
@@ -195,16 +217,27 @@ public final class PrivacyLockManager: ObservableObject {
     }
 
     @discardableResult
-    public func unlockWithPIN(_ pin: String) -> Bool {
+    public func unlockWithPIN(_ pin: String, now: Date = Date()) -> Bool {
+        if isLockedOut(at: now) {
+            let remain = remainingLockoutSeconds(at: now)
+            lastErrorMessage = "尝试次数过多，请 \(remain) 秒后再试"
+            return false
+        }
         if verifyPIN(pin) {
             isLocked = false
             failedAttempts = 0
+            lockoutUntil = nil
             lastErrorMessage = nil
             backgroundEnteredAt = nil
             return true
         }
         failedAttempts += 1
-        lastErrorMessage = "密码不正确"
+        if failedAttempts >= Self.maxAttemptsBeforeLockout {
+            lockoutUntil = now.addingTimeInterval(Self.lockoutDurationSeconds)
+            lastErrorMessage = "密码错误次数过多，已暂停验证 \(Int(Self.lockoutDurationSeconds)) 秒"
+        } else {
+            lastErrorMessage = "密码不正确"
+        }
         return false
     }
 
@@ -241,17 +274,20 @@ public final class PrivacyLockManager: ObservableObject {
         }
     }
 
-    /// Attempts FaceID / TouchID authentication with optional device passcode fallback.
+    /// Attempts FaceID / TouchID authentication with re-entrancy protection against double prompts (B085).
     @discardableResult
     public func authenticateBiometric(reason: String = "验证身份以解锁") async -> Bool {
-        guard config.useBiometrics else { return false }
+        guard config.useBiometrics, !isAuthenticatingBiometrics else { return false }
         #if canImport(LocalAuthentication) && !os(tvOS)
+        isAuthenticatingBiometrics = true
+        defer { isAuthenticatingBiometrics = false }
         let cancelTitle = hasPINConfigured ? "使用密码" : "取消"
         let outcome = await Self.evaluateBiometricsOffActor(reason: reason, cancelTitle: cancelTitle)
         switch outcome {
         case .success:
             isLocked = false
             failedAttempts = 0
+            lockoutUntil = nil
             lastErrorMessage = nil
             backgroundEnteredAt = nil
             return true
@@ -302,10 +338,16 @@ public final class PrivacyLockManager: ObservableObject {
         let key = storageKey
         let targetURL = fileURL
         let actor = persistence
-        Task { [weak self] in
-            await actor.scheduleSave(snapshot, key: key, fileURL: targetURL) { [weak self] data in
-                await MainActor.run { [weak self] in
-                    self?.defaults.set(data, forKey: key)
+        if let targetURL {
+            Task {
+                await actor.scheduleSave(snapshot, key: key, fileURL: targetURL, onEncoded: nil)
+            }
+        } else {
+            Task { [weak self] in
+                await actor.scheduleSave(snapshot, key: key, fileURL: nil) { [weak self] data in
+                    await MainActor.run { [weak self] in
+                        self?.defaults.set(data, forKey: key)
+                    }
                 }
             }
         }
@@ -328,11 +370,10 @@ public final class PrivacyLockManager: ObservableObject {
     }
 }
 
-/// Full-screen privacy lock overlay with FaceID/TouchID and PIN fallback (N13).
+/// Full-screen privacy lock overlay with FaceID/TouchID and PIN fallback (N13 / P077).
 public struct PrivacyLockOverlayView: View {
     @ObservedObject private var manager: PrivacyLockManager
     @State private var pinInput = ""
-    @State private var isAuthenticating = false
 
     public init(manager: PrivacyLockManager = .shared) {
         self.manager = manager
@@ -354,34 +395,12 @@ public struct PrivacyLockOverlayView: View {
                         .font(.title2.bold())
 
                     if manager.hasPINConfigured {
-                        VStack(spacing: 12) {
-                            SecureField("输入密码", text: $pinInput)
-                                #if os(iOS)
-                                .keyboardType(.numberPad)
-                                .textFieldStyle(.roundedBorder)
-                                #endif
-                                .frame(maxWidth: 220)
-                                .multilineTextAlignment(.center)
-
-                            Button("解锁") {
-                                if manager.unlockWithPIN(pinInput) {
-                                    pinInput = ""
-                                } else {
-                                    pinInput = ""
-                                }
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .disabled(pinInput.count < 4)
-                        }
+                        pinUnlockPanel
                     }
 
                     if manager.useBiometrics && manager.biometricKind != .none {
                         Button {
-                            Task {
-                                isAuthenticating = true
-                                _ = await manager.authenticateBiometric()
-                                isAuthenticating = false
-                            }
+                            Task { _ = await manager.authenticateBiometric() }
                         } label: {
                             Label(
                                 "使用\(manager.biometricKind.displayName)解锁",
@@ -389,30 +408,51 @@ public struct PrivacyLockOverlayView: View {
                             )
                         }
                         .buttonStyle(.bordered)
-                        .disabled(isAuthenticating)
+                        .disabled(manager.isAuthenticatingBiometrics)
                     }
 
                     if let error = manager.lastErrorMessage {
                         Text(error)
                             .font(.footnote)
                             .foregroundStyle(.red)
+                            .multilineTextAlignment(.center)
                     }
                 }
                 .padding(32)
             }
             .task {
-                if manager.useBiometrics && manager.biometricKind != .none {
+                if manager.useBiometrics && manager.biometricKind != .none && !manager.isAuthenticatingBiometrics {
                     _ = await manager.authenticateBiometric()
                 }
             }
         }
     }
+
+    private var pinUnlockPanel: some View {
+        VStack(spacing: 12) {
+            SecureField("输入密码", text: $pinInput)
+                #if os(iOS)
+                .keyboardType(.numberPad)
+                .textFieldStyle(.roundedBorder)
+                #endif
+                .frame(maxWidth: 220)
+                .multilineTextAlignment(.center)
+
+            Button("解锁") {
+                _ = manager.unlockWithPIN(pinInput)
+                pinInput = ""
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(pinInput.count < 4 || manager.isLockedOut())
+        }
+    }
 }
 
-/// Settings view for configuring privacy lock, lock delay, PIN, and private vault hiding (N13).
+/// Settings view for configuring privacy lock, lock delay, PIN, and private vault hiding (N13 / P077).
 public struct PrivacyLockSettingsView: View {
     @ObservedObject private var manager: PrivacyLockManager
     @State private var showingPINSetup = false
+    @State private var showingClearPINConfirm = false
     @State private var newPIN = ""
     @State private var confirmPIN = ""
     @State private var pinFormError: String?
@@ -423,106 +463,128 @@ public struct PrivacyLockSettingsView: View {
 
     public var body: some View {
         Form {
-            Section("应用锁") {
-                Toggle("开启隐私锁", isOn: Binding(
-                    get: { manager.isLockEnabled },
-                    set: { enabled in
-                        if enabled && !manager.hasPINConfigured && manager.biometricKind == .none {
-                            showingPINSetup = true
-                        } else {
-                            manager.setLockEnabled(enabled)
-                        }
-                    }
-                ))
-
-                if manager.biometricKind != .none {
-                    Toggle("使用\(manager.biometricKind.displayName)", isOn: Binding(
-                        get: { manager.useBiometrics },
-                        set: { manager.setUseBiometrics($0) }
-                    ))
-                }
-
-                Picker("后台自动锁定", selection: Binding(
-                    get: { manager.lockDelay },
-                    set: { manager.setLockDelay($0) }
-                )) {
-                    ForEach(PrivacyLockDelay.allCases) { delay in
-                        Text(delay.displayName).tag(delay)
-                    }
-                }
-            }
-
-            Section("备用密码") {
-                Button(manager.hasPINConfigured ? "修改密码" : "设置密码") {
-                    newPIN = ""
-                    confirmPIN = ""
-                    pinFormError = nil
-                    showingPINSetup = true
-                }
-
-                if manager.hasPINConfigured {
-                    Button("清除密码", role: .destructive) {
-                        manager.clearPIN()
-                    }
-                }
-            }
-
-            Section("私密空间") {
-                Toggle("隐藏私密内容", isOn: Binding(
-                    get: { manager.isPrivateVaultHidden },
-                    set: { manager.setPrivateVaultHidden($0) }
-                ))
-
-                if manager.isLockEnabled {
-                    Button("立即锁定") {
-                        manager.lockNow()
-                    }
-                }
-            }
+            lockSection
+            pinSection
+            privateVaultSection
         }
         .navigationTitle("隐私保护")
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
         .sheet(isPresented: $showingPINSetup) {
-            NavigationStack {
-                Form {
-                    Section("输入 4-8 位数字密码") {
-                        SecureField("新密码", text: $newPIN)
-                            #if os(iOS)
-                            .keyboardType(.numberPad)
-                            #endif
-                        SecureField("确认密码", text: $confirmPIN)
-                            #if os(iOS)
-                            .keyboardType(.numberPad)
-                            #endif
-                    }
-                    if let pinFormError {
-                        Section {
-                            Text(pinFormError).foregroundStyle(.red).font(.footnote)
-                        }
+            pinSetupSheet
+        }
+        .alert("清除备用密码？", isPresented: $showingClearPINConfirm) {
+            Button("取消", role: .cancel) {}
+            Button("清除", role: .destructive) {
+                manager.clearPIN()
+            }
+        } message: {
+            Text("若设备未开启生物识别，清除密码将同时关闭隐私锁。")
+        }
+    }
+
+    private var lockSection: some View {
+        Section("应用锁") {
+            Toggle("开启隐私锁", isOn: Binding(
+                get: { manager.isLockEnabled },
+                set: { enabled in
+                    if enabled && !manager.hasPINConfigured && manager.biometricKind == .none {
+                        showingPINSetup = true
+                    } else {
+                        manager.setLockEnabled(enabled)
                     }
                 }
-                .navigationTitle("设置密码")
-                .toolbar {
-                    ToolbarItem(placement: .cancellationAction) {
-                        Button("取消") { showingPINSetup = false }
+            ))
+
+            if manager.biometricKind != .none {
+                Toggle("使用\(manager.biometricKind.displayName)", isOn: Binding(
+                    get: { manager.useBiometrics },
+                    set: { manager.setUseBiometrics($0) }
+                ))
+            }
+
+            Picker("后台自动锁定", selection: Binding(
+                get: { manager.lockDelay },
+                set: { manager.setLockDelay($0) }
+            )) {
+                ForEach(PrivacyLockDelay.allCases) { delay in
+                    Text(delay.displayName).tag(delay)
+                }
+            }
+        }
+    }
+
+    private var pinSection: some View {
+        Section("备用密码") {
+            Button(manager.hasPINConfigured ? "修改密码" : "设置密码") {
+                newPIN = ""
+                confirmPIN = ""
+                pinFormError = nil
+                showingPINSetup = true
+            }
+
+            if manager.hasPINConfigured {
+                Button("清除密码", role: .destructive) {
+                    showingClearPINConfirm = true
+                }
+            }
+        }
+    }
+
+    private var privateVaultSection: some View {
+        Section("私密空间") {
+            Toggle("隐藏私密内容", isOn: Binding(
+                get: { manager.isPrivateVaultHidden },
+                set: { manager.setPrivateVaultHidden($0) }
+            ))
+
+            if manager.isLockEnabled {
+                Button("立即锁定") {
+                    manager.lockNow()
+                }
+            }
+        }
+    }
+
+    private var pinSetupSheet: some View {
+        NavigationStack {
+            Form {
+                Section("输入 4-8 位数字密码") {
+                    SecureField("新密码", text: $newPIN)
+                        #if os(iOS)
+                        .keyboardType(.numberPad)
+                        #endif
+                    SecureField("确认密码", text: $confirmPIN)
+                        #if os(iOS)
+                        .keyboardType(.numberPad)
+                        #endif
+                }
+                if let pinFormError {
+                    Section {
+                        Text(pinFormError).foregroundStyle(.red).font(.footnote)
                     }
-                    ToolbarItem(placement: .confirmationAction) {
-                        Button("保存") {
-                            guard newPIN == confirmPIN else {
-                                pinFormError = "两次输入的密码不一致"
-                                return
-                            }
-                            if manager.setPIN(newPIN) {
-                                manager.setLockEnabled(true)
-                                showingPINSetup = false
-                            } else {
-                                pinFormError = manager.lastErrorMessage
-                            }
+                }
+            }
+            .navigationTitle("设置密码")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { showingPINSetup = false }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存") {
+                        guard newPIN == confirmPIN else {
+                            pinFormError = "两次输入的密码不一致"
+                            return
                         }
-                        .disabled(newPIN.count < 4 || confirmPIN.count < 4)
+                        if manager.setPIN(newPIN) {
+                            manager.setLockEnabled(true)
+                            showingPINSetup = false
+                        } else {
+                            pinFormError = manager.lastErrorMessage
+                        }
                     }
+                    .disabled(newPIN.count < 4 || confirmPIN.count < 4)
                 }
             }
         }

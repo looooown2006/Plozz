@@ -1,12 +1,14 @@
 import Foundation
 
 /// Background actor responsible for off-MainActor JSON encoding and atomic file writes
-/// with per-key debouncing so high-frequency playback/settings updates never stall the UI.
+/// with per-key debouncing and monotonic version guards so stale writes can never overwrite newer state.
 public actor PersonalMediaPersistenceActor {
     public static let shared = PersonalMediaPersistenceActor()
 
     private var pendingTasks: [String: Task<Void, Never>] = [:]
-    private var pendingWork: [String: @Sendable () async -> Void] = [:]
+    private var pendingWork: [String: (version: UInt64, work: @Sendable () async -> Void)] = [:]
+    private var latestVersionByKey: [String: UInt64] = [:]
+    private var activeCommitVersionByKey: [String: UInt64] = [:]
 
     public init() {}
 
@@ -18,7 +20,8 @@ public actor PersonalMediaPersistenceActor {
     }
 
     /// Schedules a debounced off-MainActor JSON encode and optional atomic disk write.
-    /// Any previous pending write for the same `key` is coalesced.
+    /// Any previous pending write for the same `key` is coalesced, and monotonically versioned
+    /// to prevent out-of-order stale overwrites when a callback suspends (B068).
     public func scheduleSave<T: Encodable & Sendable>(
         _ value: T,
         key: String,
@@ -28,22 +31,27 @@ public actor PersonalMediaPersistenceActor {
     ) {
         pendingTasks[key]?.cancel()
 
-        let work: @Sendable () async -> Void = {
+        let version = (latestVersionByKey[key] ?? 0) &+ 1
+        latestVersionByKey[key] = version
+
+        let work: @Sendable () async -> Void = { [weak self] in
             let encoder = JSONEncoder()
             guard let data = try? encoder.encode(value) else { return }
+            guard let self, await self.isVersionCurrent(version, forKey: key) else { return }
             if let fileURL {
                 Self.writeAtomically(data, to: fileURL)
             }
             if let onEncoded {
+                guard await self.isVersionCurrent(version, forKey: key) else { return }
                 await onEncoded(data)
             }
         }
 
-        pendingWork[key] = work
+        pendingWork[key] = (version, work)
 
         if debounceNanoseconds == 0 {
             pendingTasks[key] = Task {
-                await self.commitPending(forKey: key)
+                await self.commitPending(forKey: key, expectedVersion: version)
             }
             return
         }
@@ -55,7 +63,7 @@ public actor PersonalMediaPersistenceActor {
                 return
             }
             guard !Task.isCancelled else { return }
-            await self.commitPending(forKey: key)
+            await self.commitPending(forKey: key, expectedVersion: version)
         }
     }
 
@@ -63,8 +71,9 @@ public actor PersonalMediaPersistenceActor {
     public func flush(key: String) async {
         pendingTasks[key]?.cancel()
         pendingTasks[key] = nil
-        if let work = pendingWork.removeValue(forKey: key) {
-            await work()
+        if let pending = pendingWork.removeValue(forKey: key) {
+            activeCommitVersionByKey[key] = pending.version
+            await pending.work()
         }
     }
 
@@ -75,18 +84,25 @@ public actor PersonalMediaPersistenceActor {
         for task in tasks {
             task.cancel()
         }
-        let works = Array(pendingWork.values)
+        let entries = Array(pendingWork)
         pendingWork.removeAll()
-        for work in works {
-            await work()
+        for (key, pending) in entries {
+            activeCommitVersionByKey[key] = pending.version
+            await pending.work()
         }
     }
 
-    private func commitPending(forKey key: String) async {
+    private func isVersionCurrent(_ version: UInt64, forKey key: String) -> Bool {
+        latestVersionByKey[key] == version
+    }
+
+    private func commitPending(forKey key: String, expectedVersion: UInt64) async {
+        guard latestVersionByKey[key] == expectedVersion else { return }
         pendingTasks[key] = nil
-        if let work = pendingWork.removeValue(forKey: key) {
-            await work()
-        }
+        guard let pending = pendingWork[key], pending.version == expectedVersion else { return }
+        pendingWork.removeValue(forKey: key)
+        activeCommitVersionByKey[key] = expectedVersion
+        await pending.work()
     }
 
     private nonisolated static func writeAtomically(_ data: Data, to url: URL) {
@@ -106,10 +122,12 @@ public actor PersonalMediaPersistenceActor {
         let decoder = JSONDecoder()
         if let fileURL,
            let diskData = try? Data(contentsOf: fileURL),
+           !diskData.isEmpty,
            let decoded = try? decoder.decode(T.self, from: diskData) {
             return decoded
         }
         if let legacyData,
+           !legacyData.isEmpty,
            let decoded = try? decoder.decode(T.self, from: legacyData) {
             return decoded
         }

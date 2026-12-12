@@ -438,11 +438,19 @@ targets:
         NSFaceIDUsageDescription: "Plozz 使用面容 ID 解锁隐私保护锁，保护你的个人媒体库与观看记录。"
         NSPhotoLibraryUsageDescription: "Plozz 需要访问相册以导入本地照片、视频与外部字幕素材。"
         NSPhotoLibraryAddUsageDescription: "Plozz 需要将相册照片或视频截图保存到你的设备相册。"
+        NSMicrophoneUsageDescription: "Plozz 仅在开启本机离线语音识别生成 AI 字幕时请求音频输入权限，音频不上传云端。"
+        NSUserActivityTypes:
+          - com.thatcube.plozz.handoff.playback
+          - com.thatcube.plozz.handoff.browse
         NSBonjourServices:
           - _jellyfin._tcp
           - _emby._tcp
           - _smb._tcp
           - _webdav._tcp
+          - _ftp._tcp
+          - _sftp-ssh._tcp
+          - _nfs._tcp
+          - _fnos._tcp
           - _http._tcp
           # Sync & Setup device pairing ("set up another device") over the LAN.
           - ${PLOZZ_PAIRING_SERVICE_TYPE}
@@ -494,6 +502,7 @@ targets:
         BaiduPanClientSecret: "$(BAIDU_PAN_CLIENT_SECRET)"
         Cloud123ClientID: "$(CLOUD123_CLIENT_ID)"
         Cloud123ClientSecret: "$(CLOUD123_CLIENT_SECRET)"
+        QuarkPanClientID: "$(QUARK_PAN_CLIENT_ID)"
         GuangyaClientID: "$(GUANGYA_CLIENT_ID)"
         OneDriveClientID: "$(ONEDRIVE_CLIENT_ID)"
         GoogleDriveClientID: "$(GOOGLE_DRIVE_CLIENT_ID)"

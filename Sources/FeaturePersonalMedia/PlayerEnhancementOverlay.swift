@@ -5,14 +5,14 @@ import FeatureDanmaku
 import UIKit
 #endif
 
-/// Composable, gesture-safe overlay attached to `PlozziOSPlayerView` and `DirectMediaPlayerSheet` (P13):
+/// Composable, gesture-safe overlay attached to `PlozziOSPlayerView` and `DirectMediaPlayerSheet` (P13 / P072):
 /// - Danmaku rendering (`DanmakuOverlayView`) with cancellation-safe reload
 /// - Apple on-device AI subtitles (`AISubtitleOverlayView`)
-/// - Smoothly mounted opening animation transition (透明 / 影院渐显 / 极简)
-/// - Non-conflicting gesture HUD (double-tap skip/pause, vertical swipe brightness/volume, long-press temp speed)
-/// - Screen lock, aspect ratio switcher (fit / fill / 16:9 / 21:9), quick video note with tags
-/// - SleepTimer countdown pill (N11), AB Loop trigger (N12), Intro/Outro skip floating button (N14)
-/// - Safe brightness memory & restore across disappear and background transitions
+/// - Smoothly mounted opening animation with cancellable handle (B076 / Codex #6)
+/// - Cancellation-safe `@GestureState` long-press speed boost (B078 / Codex #5)
+/// - Configurable gesture sensitivity & double-tap seconds (`GestureCustomizationStore`, N076)
+/// - One-tap timestamped bookmark capture (`QuickBookmarkClipCapture`, N083)
+/// - Screen lock, aspect ratio switcher, sleep timer pill, AB loop trigger, intro/outro skip
 public struct PlayerEnhancementOverlay: View {
     public let mediaID: String
     public let mediaTitle: String
@@ -30,6 +30,7 @@ public struct PlayerEnhancementOverlay: View {
     public let onVolumeChange: ((Float) -> Void)?
 
     @ObservedObject private var prefs = PersonalMediaPreferencesStore.shared
+    @ObservedObject private var gestureStore = GestureCustomizationStore.shared
     @ObservedObject private var danmakuStore = DanmakuSettingsStore.shared
     @ObservedObject private var aiSubtitleManager = AppleAISubtitleManager.shared
     @ObservedObject private var sleepTimer: SleepTimerController
@@ -46,28 +47,27 @@ public struct PlayerEnhancementOverlay: View {
     @State private var isScreenLocked = false
     @State private var aspectRatioMode: PlayerAspectRatioMode = .fit
 
-    // Brightness & speed session state (guarded against transient re-appear clobbering)
+    // Brightness & speed session state
     @State private var originalSystemBrightness: CGFloat?
     @State private var appliedDefaultSpeedMediaID: String?
     @State private var currentAppliedSpeed: Double = 1.0
     @State private var isLongPressBoosting = false
-
-    // Opening animation state (stays mounted while fading)
-    @State private var isShowingOpeningVeil = false
-    @State private var openingVeilOpacity: Double = 0.0
-
-    // HUD feedback state
-    @State private var hudIcon: String?
-    @State private var hudText: String?
-    @State private var hudProgress: Double?
-    @State private var hudHideTask: Task<Void, Never>?
-
-    // Gesture tracking
     #if os(iOS)
+    @GestureState private var gestureLongPressActive = false
     @State private var activeVerticalDragSide: VerticalDragSide?
     @State private var dragStartValue: Double = 0.5
     @State private var simulatedVolume: Double = 0.7
     #endif
+
+    // Opening animation & HUD task handles (B076 / Codex #6)
+    @State private var openingAnimationMediaID: String?
+    @State private var isShowingOpeningVeil = false
+    @State private var openingVeilOpacity: Double = 0.0
+    @State private var openingVeilTask: Task<Void, Never>?
+    @State private var hudIcon: String?
+    @State private var hudText: String?
+    @State private var hudProgress: Double?
+    @State private var hudHideTask: Task<Void, Never>?
 
     private enum VerticalDragSide {
         case leftBrightness
@@ -112,126 +112,41 @@ public struct PlayerEnhancementOverlay: View {
 
     public var body: some View {
         ZStack {
-            // 1. Danmaku layer (non-interactive)
-            DanmakuOverlayView(
-                comments: danmakuComments,
-                currentTime: currentTime,
-                isPaused: isPaused,
-                store: danmakuStore
-            )
-            .allowsHitTesting(false)
-
-            // 2. Apple on-device AI subtitle layer (non-interactive)
-            AISubtitleOverlayView(manager: aiSubtitleManager)
-                .allowsHitTesting(false)
-
-            // 3. Touch gesture layer (only on iOS when unlocked and enabled)
+            nonInteractiveMediaLayers
             #if os(iOS)
             if enableTouchGestures && !isScreenLocked {
                 gestureLayer
             }
             #endif
-
-            // 4. Opening animation veil (kept mounted for full opacity fade)
-            if isShowingOpeningVeil {
-                openingAnimationVeil
-                    .opacity(openingVeilOpacity)
-                    .allowsHitTesting(false)
-            }
-
-            // 5. Center HUD indicator (skip, brightness, volume, speed boost, aspect ratio)
-            if let hudText {
-                hudFeedbackBadge(icon: hudIcon, text: hudText, progress: hudProgress)
-                    .allowsHitTesting(false)
-                    .transition(.opacity)
-            }
-
-            // 6. Long-press boost badge (top center)
-            if isLongPressBoosting {
-                VStack {
-                    HStack(spacing: 6) {
-                        Image(systemName: "forward.fill")
-                        Text(String(format: "%.1fx 倍速中", prefs.playback.longPressBoostSpeed))
-                    }
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .background(.black.opacity(0.65), in: Capsule())
-                    .padding(.top, 20)
-                    Spacer()
-                }
-                .allowsHitTesting(false)
-            }
-
-            // 7. Screen lock shield or floating controls
+            feedbackOverlays
             if isScreenLocked {
                 lockedOverlay
             } else {
                 controlsLayer
             }
         }
-        .onAppear {
-            triggerOpeningAnimationIfEnabled()
-            applyBrightnessOnEnter()
-            if aiSubtitleManager.settings.autoEnableOnPlayback && !aiSubtitleManager.isRecognizing {
-                aiSubtitleManager.startLiveRecognition()
-            }
-            if appliedDefaultSpeedMediaID != mediaID {
-                appliedDefaultSpeedMediaID = mediaID
-                currentAppliedSpeed = prefs.playback.defaultPlaybackSpeed
-                if prefs.playback.defaultPlaybackSpeed != 1.0 {
-                    onSetPlaybackSpeed(prefs.playback.defaultPlaybackSpeed)
-                }
-            }
-            introOutroEngine.beginEpisode(episodeID: mediaID)
-        }
-        .onDisappear {
-            hudHideTask?.cancel()
-            if isLongPressBoosting {
-                isLongPressBoosting = false
-                onSetPlaybackSpeed(currentAppliedSpeed)
-            }
-            restoreBrightnessOnExit()
-            if aiSubtitleManager.isRecognizing {
-                aiSubtitleManager.stopLiveRecognition()
-            }
-            if prefs.playback.clearVideoCacheOnClose {
-                Task(priority: .utility) {
-                    await CacheManagementService.shared.clear(categories: [.videoPrecache])
-                }
-            }
-        }
+        .onAppear(perform: handleAppear)
+        .onDisappear(perform: handleDisappear)
         .onChange(of: scenePhase) { _, newPhase in
             #if canImport(UIKit) && os(iOS)
             if newPhase == .background || newPhase == .inactive {
                 restoreBrightnessTemporarily()
             } else if newPhase == .active {
                 applyBrightnessOnEnter()
+                sleepTimer.syncWithWallClock()
             }
             #endif
         }
+        #if os(iOS)
+        .onChange(of: gestureLongPressActive) { _, isActive in
+            syncLongPressBoost(active: isActive)
+        }
+        #endif
         .onChange(of: currentTime) { _, newTime in
             evaluatePlaybackAutomation(at: newTime)
         }
         .task(id: mediaID) {
-            danmakuComments = []
-            introOutroEngine.beginEpisode(episodeID: mediaID)
-            let service = DanmakuService()
-            let loaded = await service.loadDanmaku(
-                title: mediaTitle,
-                fileName: mediaTitle,
-                settings: danmakuStore.settings
-            )
-            guard !Task.isCancelled else { return }
-            danmakuComments = loaded
-
-            let resolvedSeries = seriesID ?? mediaID
-            _ = await introOutroEngine.fetchCloudMarkersIfNeeded(
-                seriesID: resolvedSeries,
-                episodeID: mediaID,
-                cloudRecognitionEnabled: prefs.playback.cloudIntroOutroRecognition
-            )
+            await loadEpisodeOverlays()
         }
         .sheet(isPresented: $showingQuickNoteSheet) {
             quickNoteSheet
@@ -248,6 +163,55 @@ public struct PlayerEnhancementOverlay: View {
                     onSeekTo?(target)
                 }
             )
+        }
+    }
+
+    // MARK: - Sub-layers (Xcode 26.3 Fast Type-Checking)
+
+    @ViewBuilder
+    private var nonInteractiveMediaLayers: some View {
+        DanmakuOverlayView(
+            comments: danmakuComments,
+            currentTime: currentTime,
+            isPaused: isPaused,
+            store: danmakuStore
+        )
+        .allowsHitTesting(false)
+
+        AISubtitleOverlayView(manager: aiSubtitleManager)
+            .allowsHitTesting(false)
+
+        if isShowingOpeningVeil {
+            openingAnimationVeil
+                .opacity(openingVeilOpacity)
+                .allowsHitTesting(false)
+        }
+    }
+
+    @ViewBuilder
+    private var feedbackOverlays: some View {
+        if let hudText {
+            hudFeedbackBadge(icon: hudIcon, text: hudText, progress: hudProgress)
+                .allowsHitTesting(false)
+                .transition(.opacity)
+        }
+
+        if isLongPressBoosting {
+            let activeBoost = max(prefs.playback.longPressBoostSpeed, gestureStore.config.longPressHoldSpeed)
+            VStack {
+                HStack(spacing: 6) {
+                    Image(systemName: "forward.fill")
+                    Text(String(format: "%.1fx 倍速中", activeBoost))
+                }
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(.black.opacity(0.65), in: Capsule())
+                .padding(.top, 20)
+                Spacer()
+            }
+            .allowsHitTesting(false)
         }
     }
 
@@ -283,139 +247,15 @@ public struct PlayerEnhancementOverlay: View {
     private var controlsLayer: some View {
         VStack {
             HStack(alignment: .top) {
-                VStack(alignment: .leading, spacing: 6) {
-                    if prefs.playback.aiFrameInterpolationEnabled &&
-                        AppleFrameInterpolationSession.shouldThrottleForThermalOrPower() {
-                        Label("已省电暂停插帧", systemImage: "thermometer.medium")
-                            .font(.caption2.weight(.medium))
-                            .foregroundStyle(.white.opacity(0.9))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(.black.opacity(0.55), in: Capsule())
-                    }
-
-                    SleepTimerCountdownPill(controller: sleepTimer) {
-                        showingSleepTimerSheet = true
-                    }
-
-                    if abLoopStore.isLoopEnabled,
-                       let a = abLoopStore.pointA,
-                       let b = abLoopStore.pointB {
-                        Button {
-                            showingABLoopSheet = true
-                        } label: {
-                            HStack(spacing: 5) {
-                                Image(systemName: "repeat")
-                                Text("AB \(MediaClipMarker.formatTime(a))-\(MediaClipMarker.formatTime(b)) · \(abLoopStore.currentRepeatCount)")
-                            }
-                            .font(.caption2.monospacedDigit().weight(.semibold))
-                            .foregroundStyle(.yellow)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(.black.opacity(0.55), in: Capsule())
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                .padding(.leading, 64)
-                .padding(.top, 16)
+                statusPillsColumn
+                    .padding(.leading, 64)
+                    .padding(.top, 16)
 
                 Spacer()
 
-                HStack(spacing: 8) {
-                    if danmakuStore.settings.showDanmakuButton,
-                       prefs.playback.enabledPlayerButtons.contains(.danmaku) {
-                        quickActionButton(
-                            icon: danmakuStore.settings.isOverlayActive ? "captions.bubble.fill" : "captions.bubble",
-                            active: danmakuStore.settings.isOverlayActive,
-                            label: "弹幕"
-                        ) {
-                            danmakuStore.settings.isOverlayActive.toggle()
-                        }
-                    }
-
-                    if prefs.playback.enabledPlayerButtons.contains(.aiSubtitle) {
-                        quickActionButton(
-                            icon: "sparkles.rectangle.stack",
-                            active: aiSubtitleManager.isRecognizing,
-                            label: "AI 字幕"
-                        ) {
-                            if aiSubtitleManager.isRecognizing {
-                                aiSubtitleManager.stopLiveRecognition()
-                            } else {
-                                aiSubtitleManager.startLiveRecognition()
-                            }
-                        }
-                    }
-
-                    if prefs.playback.enabledPlayerButtons.contains(.frameInterpolation) {
-                        quickActionButton(
-                            icon: "wand.and.stars",
-                            active: prefs.playback.aiFrameInterpolationEnabled,
-                            label: "AI 插帧"
-                        ) {
-                            prefs.playback.aiFrameInterpolationEnabled.toggle()
-                        }
-                    }
-
-                    if prefs.playback.enabledPlayerButtons.contains(.aspectRatio) {
-                        quickActionButton(
-                            icon: "aspectratio",
-                            active: aspectRatioMode != .fit,
-                            label: "画面比例"
-                        ) {
-                            aspectRatioMode = aspectRatioMode.next
-                            onAspectRatioChange?(aspectRatioMode)
-                            showHUD(icon: "aspectratio", text: "比例：\(aspectRatioMode.rawValue)")
-                        }
-                    }
-
-                    if prefs.playback.enabledPlayerButtons.contains(.sleepTimer) {
-                        quickActionButton(
-                            icon: sleepTimer.isActive ? "moon.zzz.fill" : "moon.zzz",
-                            active: sleepTimer.isActive,
-                            label: "睡眠定时"
-                        ) {
-                            showingSleepTimerSheet = true
-                        }
-                    }
-
-                    if prefs.playback.enabledPlayerButtons.contains(.abLoop) {
-                        quickActionButton(
-                            icon: "repeat",
-                            active: abLoopStore.isLoopEnabled,
-                            label: "AB 循环"
-                        ) {
-                            showingABLoopSheet = true
-                        }
-                    }
-
-                    if prefs.playback.enabledPlayerButtons.contains(.videoNote) {
-                        quickActionButton(
-                            icon: "note.text.badge.plus",
-                            active: false,
-                            label: "视频笔记"
-                        ) {
-                            showingQuickNoteSheet = true
-                        }
-                    }
-
-                    if prefs.playback.enabledPlayerButtons.contains(.screenLock) {
-                        quickActionButton(
-                            icon: "lock",
-                            active: isScreenLocked,
-                            label: "锁屏"
-                        ) {
-                            isScreenLocked = true
-                            showHUD(icon: "lock.fill", text: "已锁屏")
-                        }
-                    }
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(.black.opacity(0.45), in: Capsule())
-                .padding(.trailing, 16)
-                .padding(.top, 16)
+                quickActionsPillBar
+                    .padding(.trailing, 16)
+                    .padding(.top, 16)
             }
 
             Spacer()
@@ -441,6 +281,138 @@ public struct PlayerEnhancementOverlay: View {
         }
     }
 
+    private var statusPillsColumn: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if prefs.playback.aiFrameInterpolationEnabled &&
+                AppleFrameInterpolationSession.shouldThrottleForThermalOrPower() {
+                Label("已省电暂停插帧", systemImage: "thermometer.medium")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.white.opacity(0.9))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(.black.opacity(0.55), in: Capsule())
+            }
+
+            SleepTimerCountdownPill(controller: sleepTimer) {
+                showingSleepTimerSheet = true
+            }
+
+            if abLoopStore.isLoopActive(for: mediaID),
+               let a = abLoopStore.pointA,
+               let b = abLoopStore.pointB {
+                Button {
+                    showingABLoopSheet = true
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "repeat")
+                        Text("AB \(MediaClipMarker.formatTime(a))-\(MediaClipMarker.formatTime(b)) · \(abLoopStore.currentRepeatCount)")
+                    }
+                    .font(.caption2.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(.yellow)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(.black.opacity(0.55), in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    private var quickActionsPillBar: some View {
+        let enabled = prefs.playback.enabledPlayerButtons
+        return HStack(spacing: 8) {
+            if danmakuStore.settings.showDanmakuButton, enabled.contains(.danmaku) {
+                quickActionButton(
+                    icon: danmakuStore.settings.isOverlayActive ? "captions.bubble.fill" : "captions.bubble",
+                    active: danmakuStore.settings.isOverlayActive,
+                    label: "弹幕"
+                ) {
+                    danmakuStore.settings.isOverlayActive.toggle()
+                }
+            }
+
+            if enabled.contains(.aiSubtitle) {
+                quickActionButton(
+                    icon: "sparkles.rectangle.stack",
+                    active: aiSubtitleManager.isRecognizing,
+                    label: "AI 字幕"
+                ) {
+                    if aiSubtitleManager.isRecognizing {
+                        aiSubtitleManager.stopLiveRecognition()
+                    } else {
+                        aiSubtitleManager.startLiveRecognition()
+                    }
+                }
+            }
+
+            if enabled.contains(.frameInterpolation) {
+                quickActionButton(
+                    icon: "wand.and.stars",
+                    active: prefs.playback.aiFrameInterpolationEnabled,
+                    label: "AI 插帧"
+                ) {
+                    prefs.playback.aiFrameInterpolationEnabled.toggle()
+                }
+            }
+
+            if enabled.contains(.aspectRatio) {
+                quickActionButton(
+                    icon: "aspectratio",
+                    active: aspectRatioMode != .fit,
+                    label: "画面比例"
+                ) {
+                    aspectRatioMode = aspectRatioMode.next
+                    onAspectRatioChange?(aspectRatioMode)
+                    showHUD(icon: "aspectratio", text: "比例：\(aspectRatioMode.rawValue)")
+                }
+            }
+
+            if enabled.contains(.sleepTimer) {
+                quickActionButton(
+                    icon: sleepTimer.isActive ? "moon.zzz.fill" : "moon.zzz",
+                    active: sleepTimer.isActive,
+                    label: "睡眠定时"
+                ) {
+                    showingSleepTimerSheet = true
+                }
+            }
+
+            if enabled.contains(.abLoop) {
+                quickActionButton(
+                    icon: "repeat",
+                    active: abLoopStore.isLoopActive(for: mediaID),
+                    label: "AB 循环"
+                ) {
+                    showingABLoopSheet = true
+                }
+            }
+
+            if enabled.contains(.videoNote) {
+                quickActionButton(
+                    icon: "note.text.badge.plus",
+                    active: false,
+                    label: "视频笔记"
+                ) {
+                    showingQuickNoteSheet = true
+                }
+            }
+
+            if enabled.contains(.screenLock) {
+                quickActionButton(
+                    icon: "lock",
+                    active: isScreenLocked,
+                    label: "锁屏"
+                ) {
+                    isScreenLocked = true
+                    showHUD(icon: "lock.fill", text: "已锁屏")
+                }
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(.black.opacity(0.45), in: Capsule())
+    }
+
     // MARK: - iOS Non-Conflicting Gesture HUD
 
     #if os(iOS)
@@ -448,90 +420,155 @@ public struct PlayerEnhancementOverlay: View {
         GeometryReader { geo in
             Color.clear
                 .contentShape(Rectangle())
-                .simultaneousGesture(
-                    SpatialTapGesture(count: 2)
-                        .onEnded { value in
-                            let width = max(1, geo.size.width)
-                            let ratio = value.location.x / width
-                            if ratio < 0.33 {
-                                let delta = -TimeInterval(prefs.playback.rewindSeconds)
-                                onSeekBy?(delta)
-                                showHUD(icon: "gobackward.\(prefs.playback.rewindSeconds)", text: "快退 \(prefs.playback.rewindSeconds) 秒")
-                            } else if ratio > 0.67 {
-                                let delta = TimeInterval(prefs.playback.forwardSeconds)
-                                onSeekBy?(delta)
-                                showHUD(icon: "goforward.\(prefs.playback.forwardSeconds)", text: "快进 \(prefs.playback.forwardSeconds) 秒")
-                            } else if let onTogglePlayPause {
-                                onTogglePlayPause()
-                                showHUD(icon: isPaused ? "play.fill" : "pause.fill", text: isPaused ? "继续播放" : "已暂停")
-                            }
-                        }
-                )
-                .simultaneousGesture(
-                    LongPressGesture(minimumDuration: 0.35)
-                        .sequenced(before: DragGesture(minimumDistance: 0))
-                        .onChanged { value in
-                            switch value {
-                            case .second(true, _):
-                                if !isLongPressBoosting {
-                                    isLongPressBoosting = true
-                                    onSetPlaybackSpeed(prefs.playback.longPressBoostSpeed)
-                                }
-                            default:
-                                break
-                            }
-                        }
-                        .onEnded { _ in
-                            if isLongPressBoosting {
-                                isLongPressBoosting = false
-                                onSetPlaybackSpeed(currentAppliedSpeed)
-                            }
-                        }
-                )
-                .simultaneousGesture(
-                    DragGesture(minimumDistance: 18)
-                        .onChanged { value in
-                            guard !isLongPressBoosting else { return }
-                            let dx = abs(value.translation.width)
-                            let dy = abs(value.translation.height)
-                            if activeVerticalDragSide == nil {
-                                // Only claim clearly vertical drags so horizontal scrubbing/swipes stay free.
-                                guard dy > dx * 1.35 else { return }
-                                let isLeft = value.startLocation.x < geo.size.width * 0.5
-                                activeVerticalDragSide = isLeft ? .leftBrightness : .rightVolume
-                                if isLeft {
-                                    dragStartValue = Double(currentScreen()?.brightness ?? 0.5)
-                                } else {
-                                    dragStartValue = simulatedVolume
-                                }
-                            }
-                            guard let side = activeVerticalDragSide else { return }
-                            let sensitivity = max(140.0, geo.size.height * 0.65)
-                            let delta = Double(-value.translation.height / sensitivity)
-                            let clamped = max(0.0, min(1.0, dragStartValue + delta))
-                            switch side {
-                            case .leftBrightness:
-                                currentScreen()?.brightness = CGFloat(clamped)
-                                showHUD(icon: "sun.max.fill", text: "亮度 \(Int(clamped * 100))%", progress: clamped)
-                            case .rightVolume:
-                                simulatedVolume = clamped
-                                onVolumeChange?(Float(clamped))
-                                showHUD(
-                                    icon: clamped <= 0.01 ? "speaker.slash.fill" : "speaker.wave.2.fill",
-                                    text: "音量 \(Int(clamped * 100))%",
-                                    progress: clamped
-                                )
-                            }
-                        }
-                        .onEnded { _ in
-                            activeVerticalDragSide = nil
-                        }
-                )
+                .simultaneousGesture(doubleTapGesture(width: geo.size.width))
+                .simultaneousGesture(longPressSpeedGesture)
+                .simultaneousGesture(verticalControlDragGesture(size: geo.size))
+        }
+    }
+
+    private func doubleTapGesture(width: CGFloat) -> some Gesture {
+        SpatialTapGesture(count: 2)
+            .onEnded { value in
+                let safeWidth = max(1, width)
+                let ratio = value.location.x / safeWidth
+                let rewindSec = prefs.playback.rewindSeconds
+                let forwardSec = prefs.playback.forwardSeconds
+                if ratio < 0.33 {
+                    onSeekBy?(-TimeInterval(rewindSec))
+                    showHUD(icon: Self.skipSymbolName(seconds: rewindSec, isForward: false), text: "快退 \(rewindSec) 秒")
+                } else if ratio > 0.67 {
+                    onSeekBy?(TimeInterval(forwardSec))
+                    showHUD(icon: Self.skipSymbolName(seconds: forwardSec, isForward: true), text: "快进 \(forwardSec) 秒")
+                } else if let onTogglePlayPause {
+                    onTogglePlayPause()
+                    showHUD(icon: isPaused ? "play.fill" : "pause.fill", text: isPaused ? "继续播放" : "已暂停")
+                }
+            }
+    }
+
+    private var longPressSpeedGesture: some Gesture {
+        // Using @GestureState guarantees automatic reset on system gesture cancellation (B078 / Codex #5).
+        LongPressGesture(minimumDuration: 0.35)
+            .sequenced(before: DragGesture(minimumDistance: 0))
+            .updating($gestureLongPressActive) { value, state, _ in
+                if case .second(true, _) = value {
+                    state = true
+                }
+            }
+    }
+
+    private func verticalControlDragGesture(size: CGSize) -> some Gesture {
+        DragGesture(minimumDistance: 18)
+            .onChanged { value in
+                guard !isLongPressBoosting else { return }
+                let dx = abs(value.translation.width)
+                let dy = abs(value.translation.height)
+                if activeVerticalDragSide == nil {
+                    guard dy > dx * 1.35 else { return }
+                    let isLeft = value.startLocation.x < size.width * 0.5
+                    if isLeft && !gestureStore.config.verticalSwipeBrightnessEnabled { return }
+                    if !isLeft && !gestureStore.config.verticalSwipeVolumeEnabled { return }
+                    activeVerticalDragSide = isLeft ? .leftBrightness : .rightVolume
+                    dragStartValue = isLeft ? Double(currentScreen()?.brightness ?? 0.5) : simulatedVolume
+                }
+                guard let side = activeVerticalDragSide else { return }
+                let sensitivityFactor = max(0.5, min(2.0, gestureStore.config.edgeSwipeSensitivity))
+                let baseSpan = max(140.0, size.height * 0.65) / sensitivityFactor
+                let delta = Double(-value.translation.height / baseSpan)
+                let clamped = max(0.0, min(1.0, dragStartValue + delta))
+                switch side {
+                case .leftBrightness:
+                    currentScreen()?.brightness = CGFloat(clamped)
+                    showHUD(icon: "sun.max.fill", text: "亮度 \(Int(clamped * 100))%", progress: clamped)
+                case .rightVolume:
+                    simulatedVolume = clamped
+                    onVolumeChange?(Float(clamped))
+                    showHUD(
+                        icon: clamped <= 0.01 ? "speaker.slash.fill" : "speaker.wave.2.fill",
+                        text: "音量 \(Int(clamped * 100))%",
+                        progress: clamped
+                    )
+                }
+            }
+            .onEnded { _ in
+                activeVerticalDragSide = nil
+            }
+    }
+
+    private func syncLongPressBoost(active: Bool) {
+        if active && !isLongPressBoosting {
+            isLongPressBoosting = true
+            let speed = max(prefs.playback.longPressBoostSpeed, gestureStore.config.longPressHoldSpeed)
+            onSetPlaybackSpeed(speed)
+        } else if !active && isLongPressBoosting {
+            isLongPressBoosting = false
+            onSetPlaybackSpeed(currentAppliedSpeed)
         }
     }
     #endif
 
-    // MARK: - Sheets & Helpers
+    // MARK: - Lifecycle & Helpers
+
+    private func handleAppear() {
+        triggerOpeningAnimationIfEnabled()
+        applyBrightnessOnEnter()
+        if aiSubtitleManager.settings.autoEnableOnPlayback && !aiSubtitleManager.isRecognizing {
+            aiSubtitleManager.startLiveRecognition()
+        }
+        if appliedDefaultSpeedMediaID != mediaID {
+            appliedDefaultSpeedMediaID = mediaID
+            currentAppliedSpeed = prefs.playback.defaultPlaybackSpeed
+            if prefs.playback.defaultPlaybackSpeed != 1.0 {
+                onSetPlaybackSpeed(prefs.playback.defaultPlaybackSpeed)
+            }
+        }
+        introOutroEngine.beginEpisode(episodeID: mediaID)
+    }
+
+    private func handleDisappear() {
+        hudHideTask?.cancel()
+        hudHideTask = nil
+        openingVeilTask?.cancel()
+        openingVeilTask = nil
+        isShowingOpeningVeil = false
+        if isLongPressBoosting {
+            isLongPressBoosting = false
+            onSetPlaybackSpeed(currentAppliedSpeed)
+        }
+        restoreBrightnessOnExit()
+        if aiSubtitleManager.isRecognizing {
+            aiSubtitleManager.stopLiveRecognition()
+        }
+        if prefs.playback.clearVideoCacheOnClose {
+            Task(priority: .utility) {
+                await CacheManagementService.shared.clear(categories: [.videoPrecache])
+            }
+        }
+    }
+
+    private func loadEpisodeOverlays() async {
+        danmakuComments = []
+        if isLongPressBoosting {
+            isLongPressBoosting = false
+            onSetPlaybackSpeed(currentAppliedSpeed)
+        }
+        introOutroEngine.beginEpisode(episodeID: mediaID)
+        let service = DanmakuService()
+        let loaded = await service.loadDanmaku(
+            title: mediaTitle,
+            fileName: mediaTitle,
+            settings: danmakuStore.settings
+        )
+        guard !Task.isCancelled else { return }
+        danmakuComments = loaded
+
+        let resolvedSeries = seriesID ?? mediaID
+        _ = await introOutroEngine.fetchCloudMarkersIfNeeded(
+            seriesID: resolvedSeries,
+            episodeID: mediaID,
+            cloudRecognitionEnabled: prefs.playback.cloudIntroOutroRecognition
+        )
+    }
 
     private var quickNoteSheet: some View {
         NavigationStack {
@@ -546,6 +583,21 @@ public struct PlayerEnhancementOverlay: View {
                 }
                 Section("标签（可选，逗号分隔）") {
                     TextField("例如：台词, 伏笔", text: $quickNoteTags)
+                }
+                Section {
+                    Button {
+                        _ = QuickBookmarkClipCapture.capture(
+                            mediaID: mediaID,
+                            mediaTitle: mediaTitle,
+                            timestampSeconds: currentTime,
+                            durationSeconds: duration,
+                            alsoSaveClip: true
+                        )
+                        showingQuickNoteSheet = false
+                        showHUD(icon: "bookmark.fill", text: "已保存瞬间书签")
+                    } label: {
+                        Label("一键保存瞬间书签（±5秒片段）", systemImage: "bookmark.circle")
+                    }
                 }
             }
             .navigationTitle("记录视频笔记")
@@ -610,10 +662,13 @@ public struct PlayerEnhancementOverlay: View {
     }
 
     private func triggerOpeningAnimationIfEnabled() {
-        guard prefs.playback.openingAnimationEnabled, !isShowingOpeningVeil else { return }
+        guard prefs.playback.openingAnimationEnabled,
+              openingAnimationMediaID != mediaID else { return }
+        openingAnimationMediaID = mediaID
+        openingVeilTask?.cancel()
         isShowingOpeningVeil = true
         openingVeilOpacity = 1.0
-        Task { @MainActor in
+        openingVeilTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 30_000_000)
             guard !Task.isCancelled else { return }
             withAnimation(.easeOut(duration: 0.45)) {
@@ -669,6 +724,13 @@ public struct PlayerEnhancementOverlay: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(label)
+    }
+
+    /// Safe SF Symbol resolver for skip intervals (B077).
+    internal static func skipSymbolName(seconds: Int, isForward: Bool) -> String {
+        let supported: Set<Int> = [5, 10, 15, 30, 45, 60, 75, 90]
+        let prefix = isForward ? "goforward" : "gobackward"
+        return supported.contains(seconds) ? "\(prefix).\(seconds)" : prefix
     }
 
     #if canImport(UIKit) && os(iOS)

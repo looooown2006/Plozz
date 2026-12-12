@@ -213,6 +213,13 @@ public struct PlozziOSRootView: View {
             if phase == .active {
                 consumePendingPersonalRoute()
                 consumePendingQuickAction()
+                syncPersonalSystemBridges()
+            }
+        }
+        .onChange(of: PrivacyLockManager.shared.isLocked) { _, locked in
+            if !locked {
+                consumePendingPersonalRoute()
+                consumePendingQuickAction()
             }
         }
         .onChange(of: quickActionsManager.pendingAction) { _, _ in
@@ -245,9 +252,8 @@ public struct PlozziOSRootView: View {
         }
         .onAppear {
             SiriVideoCatalog.shared.source = appModel
-            quickActionsManager.registerDefaultShortcuts(
-                continueWatchingTitle: PersonalMediaRecordsStore.shared.history.first?.title
-            )
+            AdaptiveNetworkQualityPolicy.shared.startMonitoring()
+            syncPersonalSystemBridges()
             consumePendingPersonalRoute()
             consumePendingQuickAction()
         }
@@ -258,7 +264,31 @@ public struct PlozziOSRootView: View {
         }
         .onContinueUserActivity(NSUserActivityTypeBrowsingWeb) { activity in
             if let url = activity.webpageURL {
+                if deepLinkCoordinator.handle(url) {
+                    consumePendingPersonalRoute()
+                    return
+                }
                 receivePairingURL(url)
+            }
+        }
+        .onContinueUserActivity(MediaHandoffActivityBridge.playbackActivityType) { activity in
+            guard !PrivacyLockManager.shared.isLocked,
+                  let payload = MediaHandoffActivityBridge.parsePlaybackActivity(activity) else {
+                return
+            }
+            if let url = payload.mediaURL {
+                directPlayItem = DirectPlaybackItem(
+                    id: payload.mediaID,
+                    title: payload.title,
+                    fileName: url.lastPathComponent.isEmpty ? payload.title : url.lastPathComponent,
+                    url: url,
+                    startPosition: payload.positionSeconds,
+                    httpHeaders: payload.httpHeaders,
+                    sourceName: payload.sourceName.isEmpty ? "接力续播" : payload.sourceName,
+                    sourceKind: payload.sourceKind
+                )
+            } else {
+                requestedPersonalTab = .records
             }
         }
     }
@@ -1124,7 +1154,47 @@ public struct PlozziOSRootView: View {
         }
     }
 
+    private func syncPersonalSystemBridges() {
+        let history = PersonalMediaRecordsStore.shared.history
+        quickActionsManager.registerDefaultShortcuts(
+            continueWatchingTitle: history.first?.title
+        )
+        let widgetItems: [WidgetContinueWatchingItem] = history.prefix(8).map { entry in
+            WidgetContinueWatchingItem(
+                id: entry.id,
+                title: entry.title,
+                subtitle: entry.fileName,
+                sourceName: entry.sourceName,
+                progress: entry.progressRatio,
+                remainingLabel: entry.remainingLabel,
+                deepLinkURL: URL(string: "plozz://tab/records"),
+                updatedAt: entry.lastWatchedAt
+            )
+        }
+        _ = try? ContinueWatchingWidgetSnapshotStore.shared.save(
+            items: widgetItems,
+            profileName: appModel.profiles.activeProfile.name
+        )
+        if FeatureFlagRegistry.shared.isEnabled(.spotlightAutoIndexing) {
+            let spotlightRecords: [SpotlightMediaRecord] = history.prefix(40).map { entry in
+                SpotlightMediaRecord(
+                    id: entry.id,
+                    title: entry.title,
+                    subtitle: entry.remainingLabel,
+                    sourceName: entry.sourceName,
+                    keywords: [entry.fileName, entry.sourceName],
+                    deepLinkURL: URL(string: "plozz://tab/records"),
+                    lastInteractedAt: entry.lastWatchedAt
+                )
+            }
+            Task.detached(priority: .utility) {
+                await SpotlightMediaIndexBridge.shared.indexRecords(spotlightRecords)
+            }
+        }
+    }
+
     private func consumePendingPersonalRoute() {
+        guard !PrivacyLockManager.shared.isLocked else { return }
         guard let route = deepLinkCoordinator.consumePendingRoute() else { return }
         switch route {
         case let .playDirect(url, title, headers):
@@ -1140,13 +1210,21 @@ public struct PlozziOSRootView: View {
             )
         case .addStorage:
             showingPersonalAddStorage = true
+        case let .quarkShareSave(shareURL, passcode):
+            showingPersonalAddStorage = true
+            let suffix = passcode.map { "（提取码 \($0)）" } ?? ""
+            let label = shareURL == nil ? "已打开夸克转存入口" : "已识别夸克分享链接\(suffix)"
+            appModel.transientStatusPresenter.present(icon: "cloud.bolt.fill", text: label)
         case .wifiTransfer:
             showingWiFiTransfer = true
+        case let .sleepTimer(minutes):
+            SleepTimerController.shared.start(preset: .custom(minutes: minutes))
+            appModel.transientStatusPresenter.present(icon: "moon.zzz.fill", text: "睡眠定时已设为 \(minutes) 分钟")
         case .oauthCallback:
             appModel.transientStatusPresenter.present(icon: "checkmark.circle", text: "网盘授权回调已接收")
         case .openTab(let tab):
-            switch tab {
-            case "cloud", "library", "cloudLibrary": requestedPersonalTab = .cloudLibrary
+            switch tab.lowercased() {
+            case "cloud", "library", "cloudlibrary": requestedPersonalTab = .cloudLibrary
             case "records", "history": requestedPersonalTab = .records
             case "search": requestedPersonalTab = .search
             case "home": requestedPersonalTab = .home
@@ -1156,6 +1234,7 @@ public struct PlozziOSRootView: View {
     }
 
     private func consumePendingQuickAction() {
+        guard !PrivacyLockManager.shared.isLocked else { return }
         guard let action = quickActionsManager.consumePendingAction() else { return }
         switch action {
         case .continueWatching:

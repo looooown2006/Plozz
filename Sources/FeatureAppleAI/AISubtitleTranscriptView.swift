@@ -3,16 +3,20 @@ import SwiftUI
 import UIKit
 #endif
 
-/// Live searchable AI subtitle transcript drawer with keyword highlighting, tap-to-seek callback,
-/// and one-tap SRT / WebVTT / ASS export.
+/// Live searchable AI subtitle transcript drawer with keyword highlighting, find-and-replace,
+/// timestamped quote bookmarking, tap-to-seek callback, and one-tap SRT / WebVTT / ASS export.
 @MainActor
 public struct AISubtitleTranscriptView: View {
     @ObservedObject private var manager: AppleAISubtitleManager
+    @ObservedObject private var bookmarkStore: AISubtitleQuoteBookmarkStore
     public let currentTime: TimeInterval
     public let onSeek: (TimeInterval) -> Void
     public let onExport: ((AISubtitleExportFormat, String) -> Void)?
 
     @State private var searchQuery: String = ""
+    @State private var replaceQuery: String = ""
+    @State private var showReplaceBar: Bool = false
+    @State private var showBookmarkedOnly: Bool = false
     @State private var selectedExportFormat: AISubtitleExportFormat = .srt
     @State private var exportFeedback: String?
 
@@ -23,13 +27,10 @@ public struct AISubtitleTranscriptView: View {
         onExport: ((AISubtitleExportFormat, String) -> Void)? = nil
     ) {
         self.manager = manager ?? .shared
+        self.bookmarkStore = .shared
         self.currentTime = currentTime
         self.onSeek = onSeek
         self.onExport = onExport
-    }
-
-    private var filteredCues: [AISubtitleCue] {
-        manager.searchCues(query: searchQuery)
     }
 
     private var activeCueID: UUID? {
@@ -39,13 +40,24 @@ public struct AISubtitleTranscriptView: View {
         return manager.lookupCue(at: currentTime)?.id
     }
 
+    private func computeVisibleCues() -> [AISubtitleCue] {
+        let base = manager.searchCues(query: searchQuery)
+        guard showBookmarkedOnly else { return base }
+        let ids = Set(bookmarkStore.bookmarks.map(\.cueID))
+        return base.filter { ids.contains($0.id) }
+    }
+
     public var body: some View {
+        let visibleCues = computeVisibleCues()
         VStack(spacing: 0) {
-            headerToolbar
+            headerToolbar(cueCount: visibleCues.count)
             Divider()
             searchBar
+            if showReplaceBar {
+                replaceBar
+            }
             Divider()
-            transcriptList
+            transcriptList(cues: visibleCues)
         }
         .navigationTitle("AI 字幕文稿")
         #if os(iOS)
@@ -53,13 +65,29 @@ public struct AISubtitleTranscriptView: View {
         #endif
     }
 
-    private var headerToolbar: some View {
+    private func headerToolbar(cueCount: Int) -> some View {
         HStack(spacing: 10) {
-            Text("\(filteredCues.count) 条字幕")
+            Text("\(cueCount) 条字幕")
                 .font(.caption.weight(.medium))
                 .foregroundStyle(.secondary)
 
             Spacer()
+
+            Button {
+                showBookmarkedOnly.toggle()
+            } label: {
+                Image(systemName: showBookmarkedOnly ? "bookmark.fill" : "bookmark")
+                    .font(.caption.weight(.semibold))
+            }
+            .accessibilityLabel("仅看收藏金句")
+
+            Button {
+                showReplaceBar.toggle()
+            } label: {
+                Image(systemName: "arrow.left.arrow.right")
+                    .font(.caption.weight(.semibold))
+            }
+            .accessibilityLabel("查找并替换")
 
             Picker("导出格式", selection: $selectedExportFormat) {
                 ForEach(AISubtitleExportFormat.allCases) { format in
@@ -69,8 +97,11 @@ public struct AISubtitleTranscriptView: View {
             .labelsHidden()
             #if !os(tvOS)
             .pickerStyle(.segmented)
-            .frame(maxWidth: 180)
+            .frame(maxWidth: 165)
             #endif
+            .onChange(of: selectedExportFormat) { _, _ in
+                exportFeedback = nil
+            }
 
             Button {
                 performExport(format: selectedExportFormat)
@@ -115,14 +146,33 @@ public struct AISubtitleTranscriptView: View {
         .padding(.vertical, 8)
     }
 
-    private var transcriptList: some View {
+    private var replaceBar: some View {
+        HStack(spacing: 8) {
+            TextField("替换为…", text: $replaceQuery)
+                .autocorrectionDisabled()
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+            Button("全部替换") {
+                let count = manager.replaceInTranscript(find: searchQuery, replaceWith: replaceQuery)
+                exportFeedback = count > 0 ? "已替换 \(count) 条字幕" : "未匹配到可替换内容"
+            }
+            .font(.caption.weight(.semibold))
+            .disabled(searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+        .padding(.horizontal, 14)
+        .padding(.bottom, 8)
+    }
+
+    private func transcriptList(cues: [AISubtitleCue]) -> some View {
         Group {
-            if filteredCues.isEmpty {
+            if cues.isEmpty {
                 VStack(spacing: 8) {
                     Image(systemName: "captions.bubble")
                         .font(.title2)
                         .foregroundStyle(.secondary)
-                    Text(searchQuery.isEmpty ? "暂无已识别的 AI 字幕记录" : "未找到包含“\(searchQuery)”的台词")
+                    Text(emptyStateText)
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
@@ -132,7 +182,7 @@ public struct AISubtitleTranscriptView: View {
                 ScrollViewReader { proxy in
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 8) {
-                            ForEach(filteredCues) { cue in
+                            ForEach(cues) { cue in
                                 cueRow(cue, isHighlighted: cue.id == activeCueID)
                                     .id(cue.id)
                             }
@@ -141,7 +191,7 @@ public struct AISubtitleTranscriptView: View {
                         .padding(.vertical, 10)
                     }
                     .onChange(of: activeCueID) { _, newID in
-                        guard searchQuery.isEmpty, let newID else { return }
+                        guard searchQuery.isEmpty, !showBookmarkedOnly, let newID else { return }
                         withAnimation(.easeOut(duration: 0.2)) {
                             proxy.scrollTo(newID, anchor: .center)
                         }
@@ -151,40 +201,71 @@ public struct AISubtitleTranscriptView: View {
         }
     }
 
-    private func cueRow(_ cue: AISubtitleCue, isHighlighted: Bool) -> some View {
-        Button {
-            if cue.timestamp.isFinite && cue.timestamp >= 0 {
-                onSeek(cue.timestamp)
-            }
-        } label: {
-            HStack(alignment: .top, spacing: 10) {
-                Text(Self.formatTimestamp(cue.timestamp))
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(isHighlighted ? Color.accentColor : .secondary)
-                    .padding(.top, 2)
-                    .frame(width: 56, alignment: .leading)
+    private var emptyStateText: String {
+        if showBookmarkedOnly {
+            return "暂无收藏的字幕金句"
+        }
+        if searchQuery.isEmpty {
+            return "暂无已识别的 AI 字幕记录"
+        }
+        return "未找到包含“\(searchQuery)”的台词"
+    }
 
-                VStack(alignment: .leading, spacing: 4) {
-                    if let translated = cue.translatedText, !translated.isEmpty {
-                        Text(Self.highlightedAttributedText(translated, query: searchQuery))
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.primary)
+    private func cueRow(_ cue: AISubtitleCue, isHighlighted: Bool) -> some View {
+        let isBookmarked = bookmarkStore.isBookmarked(cueID: cue.id)
+        return HStack(alignment: .top, spacing: 10) {
+            Button {
+                if cue.timestamp.isFinite && cue.timestamp >= 0 {
+                    onSeek(cue.timestamp)
+                }
+            } label: {
+                HStack(alignment: .top, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(Self.formatTimestamp(cue.timestamp))
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(isHighlighted ? Color.accentColor : .secondary)
+                        if let speaker = cue.speakerLabel, !speaker.isEmpty {
+                            Text(speaker)
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.top, 2)
+                    .frame(width: 60, alignment: .leading)
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        if let translated = cue.translatedText, !translated.isEmpty {
+                            Text(Self.highlightedAttributedText(translated, query: searchQuery))
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.primary)
+                                .multilineTextAlignment(.leading)
+                        }
+                        Text(Self.highlightedAttributedText(cue.originalText, query: searchQuery))
+                            .font(.footnote)
+                            .foregroundStyle(cue.translatedText == nil ? .primary : .secondary)
                             .multilineTextAlignment(.leading)
                     }
-                    Text(Self.highlightedAttributedText(cue.originalText, query: searchQuery))
-                        .font(.footnote)
-                        .foregroundStyle(cue.translatedText == nil ? .primary : .secondary)
-                        .multilineTextAlignment(.leading)
+                    Spacer(minLength: 0)
                 }
-                Spacer(minLength: 0)
             }
-            .padding(10)
-            .background(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(isHighlighted ? Color.accentColor.opacity(0.14) : Color.secondary.opacity(0.08))
-            )
+            .buttonStyle(.plain)
+
+            Button {
+                bookmarkStore.toggleBookmark(for: cue, speakerLabel: cue.speakerLabel)
+            } label: {
+                Image(systemName: isBookmarked ? "bookmark.fill" : "bookmark")
+                    .font(.caption)
+                    .foregroundStyle(isBookmarked ? Color.accentColor : .secondary)
+                    .padding(.top, 3)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(isBookmarked ? "取消收藏金句" : "收藏金句")
         }
-        .buttonStyle(.plain)
+        .padding(10)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(isHighlighted ? Color.accentColor.opacity(0.14) : Color.secondary.opacity(0.08))
+        )
     }
 
     private func performExport(format: AISubtitleExportFormat) {
@@ -203,17 +284,20 @@ public struct AISubtitleTranscriptView: View {
         }
     }
 
-    /// Builds an `AttributedString` highlighting all case-insensitive occurrences of `query`.
+    /// Builds an `AttributedString` highlighting all case-insensitive occurrences of `query`
+    /// with strict forward progress and Unicode scalar index safety.
     nonisolated public static func highlightedAttributedText(_ text: String, query: String) -> AttributedString {
         var attributed = AttributedString(text)
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return attributed }
+        guard !trimmed.isEmpty, !text.isEmpty else { return attributed }
 
         var searchStart = text.startIndex
         while searchStart < text.endIndex,
               let range = text.range(of: trimmed, options: [.caseInsensitive], range: searchStart..<text.endIndex) {
+            guard range.upperBound > searchStart else { break }
             if let attrStart = AttributedString.Index(range.lowerBound, within: attributed),
-               let attrEnd = AttributedString.Index(range.upperBound, within: attributed) {
+               let attrEnd = AttributedString.Index(range.upperBound, within: attributed),
+               attrStart < attrEnd {
                 attributed[attrStart..<attrEnd].backgroundColor = .yellow.opacity(0.35)
                 attributed[attrStart..<attrEnd].foregroundColor = .primary
             }
@@ -224,11 +308,14 @@ public struct AISubtitleTranscriptView: View {
 
     nonisolated public static func formatTimestamp(_ seconds: TimeInterval) -> String {
         guard seconds.isFinite, seconds >= 0 else { return "00:00" }
-        // Epoch wall-clock timestamps fall back to HH:mm:ss local clock formatting.
+        // Epoch wall-clock timestamps fall back to HH:mm:ss time-of-day formatting.
         let total = Int(seconds.rounded(.towardZero))
         if total >= 86_400 {
             let daySec = total % 86_400
-            return String(format: "%02d:%02d", (daySec % 3600) / 60, daySec % 60)
+            let h = daySec / 3600
+            let m = (daySec % 3600) / 60
+            let s = daySec % 60
+            return String(format: "%02d:%02d:%02d", h, m, s)
         }
         let h = total / 3600
         let m = (total % 3600) / 60

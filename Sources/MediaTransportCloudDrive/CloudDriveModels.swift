@@ -2,9 +2,18 @@ import Foundation
 import CoreModels
 import MediaTransportCore
 
-/// Supported cloud storage providers for direct OAuth/token streaming.
+/// Authentication mechanism supported by a cloud storage provider.
+public enum CloudDriveAuthMethod: String, Codable, Hashable, Sendable {
+    case oauth2
+    case clientCredentials
+    case cookie
+    case qrCode
+}
+
+/// Supported cloud storage providers for direct OAuth/token/cookie streaming.
 public enum CloudDriveProvider: String, Codable, CaseIterable, Hashable, Identifiable, Sendable {
     case baiduPan = "baidu_pan"
+    case quarkPan = "quark_pan"
     case cloud123 = "cloud_123"
     case guangya = "guangya"
     case oneDrive = "onedrive"
@@ -16,6 +25,7 @@ public enum CloudDriveProvider: String, Codable, CaseIterable, Hashable, Identif
     public var displayName: String {
         switch self {
         case .baiduPan: return "百度网盘"
+        case .quarkPan: return "夸克网盘"
         case .cloud123: return "123 云盘"
         case .guangya: return "光鸭云盘"
         case .oneDrive: return "OneDrive"
@@ -28,6 +38,7 @@ public enum CloudDriveProvider: String, Codable, CaseIterable, Hashable, Identif
     public var transportIdentifier: String {
         switch self {
         case .baiduPan: return "cloud-baidu-pan"
+        case .quarkPan: return "cloud-quark-pan"
         case .cloud123: return "cloud-123"
         case .guangya: return "cloud-guangya"
         case .oneDrive: return "cloud-onedrive"
@@ -39,6 +50,7 @@ public enum CloudDriveProvider: String, Codable, CaseIterable, Hashable, Identif
     public var systemImage: String {
         switch self {
         case .baiduPan: return "cloud.fill"
+        case .quarkPan: return "cloud.bolt.fill"
         case .cloud123: return "externaldrive.badge.icloud"
         case .guangya: return "sparkles.rectangle.stack"
         case .oneDrive: return "icloud.fill"
@@ -47,11 +59,53 @@ public enum CloudDriveProvider: String, Codable, CaseIterable, Hashable, Identif
         }
     }
 
+    /// Alias for `systemImage` for UI layers expecting `iconSystemName`.
+    public var iconSystemName: String { systemImage }
+
+    /// Default REST API base URL for this provider.
+    public var defaultBaseURL: URL {
+        switch self {
+        case .baiduPan:
+            return URL(string: "https://pan.baidu.com")!
+        case .quarkPan:
+            return URL(string: "https://drive-pc.quark.cn")!
+        case .cloud123:
+            return URL(string: "https://open-api.123pan.com")!
+        case .guangya:
+            return URL(string: "https://open.guangya.cloud")!
+        case .oneDrive:
+            return URL(string: "https://graph.microsoft.com")!
+        case .googleDrive:
+            return URL(string: "https://www.googleapis.com")!
+        case .dropbox:
+            return URL(string: "https://api.dropboxapi.com")!
+        }
+    }
+
+    /// Indicates whether this provider supports browser/QR Cookie authentication (`__pus`/`__puus`/`ctoken`).
+    public var supportsCookieAuth: Bool {
+        switch self {
+        case .quarkPan: return true
+        default: return false
+        }
+    }
+
+    /// Preferred authentication methods ordered by recommendation.
+    public var supportedAuthMethods: [CloudDriveAuthMethod] {
+        switch self {
+        case .quarkPan: return [.qrCode, .cookie, .oauth2]
+        case .cloud123: return [.clientCredentials, .oauth2]
+        default: return [.oauth2]
+        }
+    }
+
     /// Default OAuth2 authorization endpoint for interactive sign-in.
     public var authorizationEndpoint: URL {
         switch self {
         case .baiduPan:
             return URL(string: "https://openapi.baidu.com/oauth/2.0/authorize")!
+        case .quarkPan:
+            return URL(string: "https://pan.quark.cn")!
         case .cloud123:
             return URL(string: "https://open-api.123pan.com/api/v1/access_token")!
         case .guangya:
@@ -70,6 +124,8 @@ public enum CloudDriveProvider: String, Codable, CaseIterable, Hashable, Identif
         switch self {
         case .baiduPan:
             return URL(string: "https://openapi.baidu.com/oauth/2.0/token")!
+        case .quarkPan:
+            return URL(string: "https://uop.quark.cn/cas/ajax/getServiceTicketByQrcodeToken")!
         case .cloud123:
             return URL(string: "https://open-api.123pan.com/api/v1/access_token")!
         case .guangya:
@@ -87,6 +143,7 @@ public enum CloudDriveProvider: String, Codable, CaseIterable, Hashable, Identif
     public var defaultScopes: [String] {
         switch self {
         case .baiduPan: return ["basic", "netdisk"]
+        case .quarkPan: return []
         case .cloud123: return ["file.read"]
         case .guangya: return ["files.read"]
         case .oneDrive: return ["Files.Read", "offline_access", "User.Read"]
@@ -95,6 +152,9 @@ public enum CloudDriveProvider: String, Codable, CaseIterable, Hashable, Identif
         }
     }
 }
+
+/// Compatibility alias for modules referring to `CloudDriveProviderKind`.
+public typealias CloudDriveProviderKind = CloudDriveProvider
 
 /// Non-secret metadata for a connected cloud drive account.
 public struct CloudDriveAccount: Codable, Hashable, Identifiable, Sendable {
@@ -125,7 +185,7 @@ public struct CloudDriveAccount: Codable, Hashable, Identifiable, Sendable {
     }
 }
 
-/// Secret token payload stored in Keychain via `CloudDriveCredentialStore`.
+/// Secret token / cookie payload stored in Keychain via `CloudDriveAccountStore`.
 public struct CloudDriveTokens: Codable, Hashable, Sendable {
     public let accessToken: String
     public let refreshToken: String?
@@ -154,7 +214,28 @@ public struct CloudDriveTokens: Codable, Hashable, Sendable {
         guard let expiresAt else { return false }
         return Date().addingTimeInterval(60) >= expiresAt
     }
+
+    /// Returns the effective `Cookie` header value if present in `extraHeaders` or embedded in `accessToken`.
+    public var cookieHeaderValue: String? {
+        for (key, value) in extraHeaders where key.caseInsensitiveCompare("Cookie") == .orderedSame {
+            let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
+        }
+        let trimmedToken = accessToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedToken.contains("=") && (trimmedToken.contains("__pus") || trimmedToken.contains("__puus") || trimmedToken.contains("ctoken") || trimmedToken.contains(";")) {
+            return trimmedToken
+        }
+        return nil
+    }
+
+    /// Returns true if these credentials carry a cookie payload rather than (or in addition to) a bearer token.
+    public var hasCookieCredentials: Bool {
+        cookieHeaderValue != nil
+    }
 }
+
+/// Compatibility alias for modules referring to `CloudDriveTokenSet`.
+public typealias CloudDriveTokenSet = CloudDriveTokens
 
 /// OAuth app registration configuration read from Info.plist or user overrides.
 public struct CloudDriveOAuthConfig: Hashable, Sendable {
@@ -179,6 +260,7 @@ public struct CloudDriveOAuthConfig: Hashable, Sendable {
         let keyPrefix: String
         switch provider {
         case .baiduPan: keyPrefix = "BaiduPan"
+        case .quarkPan: keyPrefix = "QuarkPan"
         case .cloud123: keyPrefix = "Cloud123"
         case .guangya: keyPrefix = "Guangya"
         case .oneDrive: keyPrefix = "OneDrive"
@@ -226,6 +308,43 @@ public struct CloudDriveDownloadDescriptor: Hashable, Sendable {
     public func isNearExpiry(leadTime: TimeInterval = 30, now: Date = Date()) -> Bool {
         guard let expiresAt else { return false }
         return now.addingTimeInterval(leadTime) >= expiresAt
+    }
+}
+
+/// Provider-agnostic storage quota snapshot used for unified quota displays and alert monitoring.
+public struct CloudDriveQuotaInfo: Codable, Hashable, Sendable {
+    public let provider: CloudDriveProvider
+    public let accountID: String?
+    public let totalBytes: Int64
+    public let usedBytes: Int64
+    public let freeBytes: Int64
+    public let vipLabel: String?
+    public let isExpired: Bool
+    public let userName: String?
+
+    public init(
+        provider: CloudDriveProvider,
+        accountID: String? = nil,
+        totalBytes: Int64,
+        usedBytes: Int64,
+        freeBytes: Int64? = nil,
+        vipLabel: String? = nil,
+        isExpired: Bool = false,
+        userName: String? = nil
+    ) {
+        self.provider = provider
+        self.accountID = accountID
+        self.totalBytes = max(0, totalBytes)
+        self.usedBytes = max(0, usedBytes)
+        self.freeBytes = max(0, freeBytes ?? (totalBytes - usedBytes))
+        self.vipLabel = vipLabel
+        self.isExpired = isExpired
+        self.userName = userName
+    }
+
+    public var usedRatio: Double {
+        guard totalBytes > 0 else { return 0 }
+        return min(1.0, max(0.0, Double(usedBytes) / Double(totalBytes)))
     }
 }
 
@@ -299,5 +418,19 @@ public struct BaiduPanQuotaInfo: Codable, Hashable, Sendable {
     public var usedRatio: Double {
         guard totalBytes > 0 else { return 0 }
         return min(1.0, max(0.0, Double(usedBytes) / Double(totalBytes)))
+    }
+
+    /// Converts to provider-agnostic `CloudDriveQuotaInfo`.
+    public func toQuotaInfo(accountID: String? = nil) -> CloudDriveQuotaInfo {
+        CloudDriveQuotaInfo(
+            provider: .baiduPan,
+            accountID: accountID,
+            totalBytes: totalBytes,
+            usedBytes: usedBytes,
+            freeBytes: freeBytes,
+            vipLabel: vipTier.displayName,
+            isExpired: isQuotaExpired,
+            userName: userName
+        )
     }
 }

@@ -78,75 +78,90 @@ public struct AudioVolumeBoostProcessor: Sendable {
     }
 
     /// Applies SIMD-accelerated volume boost, optional dynamics compression, and C1-continuous
-    /// soft-knee limiting in-place to a float PCM buffer. Non-finite samples (NaN/Inf) are sanitized.
+    /// soft-knee limiting in-place to a float PCM buffer with zero heap allocations.
+    /// Non-finite samples (NaN/Inf) are sanitized in a fused pass.
     public func processInPlace(samples: UnsafeMutablePointer<Float>, count: Int) {
         guard count > 0 else { return }
 
-        // 1. Sanitize non-finite samples first so NaN/Inf can never poison vDSP or envelope math.
-        var hadNonFinite = false
-        for i in 0..<count {
-            let s = samples[i]
-            if !s.isFinite {
-                hadNonFinite = true
-                samples[i] = s.isNaN ? 0.0 : (s.sign == .minus ? -1.0 : 1.0)
-            }
-        }
-
         let effectiveGain: Float
         if mode == .standard {
-            guard gainPercent > 100 else { return }
+            if gainPercent <= 100 {
+                // Unity pass-through: sanitize non-finite inputs only.
+                for i in 0..<count {
+                    let s = samples[i]
+                    if !s.isFinite {
+                        samples[i] = s.isNaN ? 0.0 : (s.sign == .minus ? -1.0 : 1.0)
+                    }
+                }
+                return
+            }
             effectiveGain = linearGain
-        } else {
-            effectiveGain = computeStaticBlockGain(samples: samples, count: count)
-        }
-
-        // 2. Vectorized SIMD gain scaling via Accelerate/vDSP.
-        #if canImport(Accelerate)
-        var gain = effectiveGain
-        vDSP_vsmul(samples, 1, &gain, samples, 1, vDSP_Length(count))
-
-        // Early fast-path: if block peak magnitude stays inside the linear headroom (<= 0.85),
-        // zero transcendental tanhf calls are needed!
-        var peak: Float = 0.0
-        vDSP_maxmgv(samples, 1, &peak, vDSP_Length(count))
-        if !hadNonFinite && peak.isFinite && peak <= Self.softKneeThreshold {
+            // Fused single-pass sanitize + linear gain + C1 soft limiter: avoids 3 separate RAM passes!
+            let knee = Self.softKneeThreshold
+            let headroom = max(0.01, 1.0 - knee)
+            let invHeadroom = 1.0 / headroom
+            for i in 0..<count {
+                let raw = samples[i]
+                let clean: Float = raw.isFinite ? raw : (raw.isNaN ? 0.0 : (raw.sign == .minus ? -1.0 : 1.0))
+                let boosted = clean * effectiveGain
+                let mag = abs(boosted)
+                if mag > knee {
+                    let shaped = knee + headroom * tanhf((mag - knee) * invHeadroom)
+                    samples[i] = boosted < 0 ? -shaped : shaped
+                } else {
+                    samples[i] = boosted
+                }
+            }
             return
         }
-        #else
-        for i in 0..<count {
-            samples[i] *= effectiveGain
-        }
-        #endif
 
-        // 3. C1-continuous soft-knee limiter above 0.85:
-        //    f(x) = sign(x) * (k + (1 - k) * tanh((|x| - k) / (1 - k)))
-        //    Matches f(k) = k and f'(k) = 1.0 with zero step discontinuity or audio clicks.
-        Self.applyC1SoftLimiterInPlace(samples: samples, count: count, knee: Self.softKneeThreshold)
+        // Dynamics mode: fused pass 1 (sanitize + sum-of-squares RMS), fused pass 2 (gain + C1 soft limiter).
+        var sumSq: Double = 0.0
+        for i in 0..<count {
+            let s = samples[i]
+            let clean: Float
+            if !s.isFinite {
+                clean = s.isNaN ? 0.0 : (s.sign == .minus ? -1.0 : 1.0)
+                samples[i] = clean
+            } else {
+                clean = s
+            }
+            let d = Double(clean)
+            sumSq += d * d
+        }
+        let rms = Float(sqrt(sumSq / Double(count)))
+        effectiveGain = computeStaticGain(forRMS: rms)
+
+        let knee = Self.softKneeThreshold
+        let headroom = max(0.01, 1.0 - knee)
+        let invHeadroom = 1.0 / headroom
+        for i in 0..<count {
+            let boosted = samples[i] * effectiveGain
+            let mag = abs(boosted)
+            if mag > knee {
+                let shaped = knee + headroom * tanhf((mag - knee) * invHeadroom)
+                samples[i] = boosted < 0 ? -shaped : shaped
+            } else {
+                samples[i] = boosted
+            }
+        }
     }
 
-    /// Processes all float channels of an `AVAudioPCMBuffer` in-place.
+    /// Processes all float channels of an `AVAudioPCMBuffer` (planar or interleaved) in-place.
     public func processBuffer(_ buffer: AVAudioPCMBuffer) {
         let frameCount = Int(buffer.frameLength)
         let channelCount = Int(buffer.format.channelCount)
         guard frameCount > 0, channelCount > 0, let channelData = buffer.floatChannelData else { return }
+        if buffer.format.isInterleaved {
+            processInPlace(samples: channelData[0], count: frameCount * channelCount)
+            return
+        }
         for ch in 0..<channelCount {
             processInPlace(samples: channelData[ch], count: frameCount)
         }
     }
 
-    private func computeStaticBlockGain(samples: UnsafeMutablePointer<Float>, count: Int) -> Float {
-        var rms: Float = 0.0
-        #if canImport(Accelerate)
-        vDSP_rmsqv(samples, 1, &rms, vDSP_Length(count))
-        #else
-        var sumSq: Float = 0.0
-        for i in 0..<count {
-            let s = samples[i]
-            sumSq += s * s
-        }
-        rms = sqrtf(sumSq / Float(count))
-        #endif
-
+    private func computeStaticGain(forRMS rms: Float) -> Float {
         let baseGain = linearGain * mode.makeupGain
         let level = rms * baseGain
         let threshold = mode.compressionThreshold
@@ -197,7 +212,7 @@ public final class AudioVolumeBoostSession: @unchecked Sendable {
         let clamped = max(100, min(300, gainPercent))
         self.targetGainPercent = clamped
         self.mode = mode
-        self.sampleRate = (sampleRate.isFinite && sampleRate >= 8_000.0) ? sampleRate : 48_000.0
+        self.sampleRate = (sampleRate.isFinite && sampleRate >= 8_000.0 && sampleRate <= 384_000.0) ? sampleRate : 48_000.0
         self.currentGain = Float(clamped) / 100.0
     }
 
@@ -223,37 +238,102 @@ public final class AudioVolumeBoostSession: @unchecked Sendable {
     }
 
     /// Processes a mono float PCM buffer in-place with smooth click-free gain ramping and soft limiting.
+    /// Real-time audio-thread safe (zero heap allocations, fused sanitize+RMS and fused ramp+limiter passes).
     public func processInPlace(samples: UnsafeMutablePointer<Float>, count: Int) {
         guard count > 0 else { return }
 
-        // Sanitize non-finite inputs outside or inside lock cleanly.
-        for i in 0..<count {
-            let s = samples[i]
-            if !s.isFinite {
-                samples[i] = s.isNaN ? 0.0 : (s.sign == .minus ? -1.0 : 1.0)
+        // Fused pass 1: sanitize non-finite inputs & accumulate RMS simultaneously.
+        let blockRMS = Self.sanitizeAndMeasureRMS(samples: samples, count: count)
+        let (startGain, endGain) = advanceEnvelopeAndComputeRamp(blockRMS: blockRMS, frameCount: count)
+
+        // Fast bypass if unity throughout the block.
+        if abs(startGain - 1.0) < 0.0005 && abs(endGain - 1.0) < 0.0005 {
+            return
+        }
+
+        // Fused pass 2: vectorized/ramped gain + C1 soft limiter.
+        Self.applyRampAndSoftLimiter(samples: samples, count: count, startGain: startGain, endGain: endGain)
+    }
+
+    /// Processes all float channels of an `AVAudioPCMBuffer` (planar or interleaved) in-place
+    /// with synchronized stereo/multi-channel gain ramping.
+    public func processBuffer(_ buffer: AVAudioPCMBuffer) {
+        let frameCount = Int(buffer.frameLength)
+        let channelCount = Int(buffer.format.channelCount)
+        guard frameCount > 0, channelCount > 0, let channelData = buffer.floatChannelData else { return }
+
+        let sr = buffer.format.sampleRate
+        if sr.isFinite && sr >= 8_000.0 && sr <= 384_000.0 {
+            lock.withLock { sampleRate = sr }
+        }
+
+        if buffer.format.isInterleaved {
+            let totalSamples = frameCount * channelCount
+            let base = channelData[0]
+            let blockRMS = Self.sanitizeAndMeasureRMS(samples: base, count: totalSamples)
+            let (startGain, endGain) = advanceEnvelopeAndComputeRamp(blockRMS: blockRMS, frameCount: frameCount)
+            if abs(startGain - 1.0) < 0.0005 && abs(endGain - 1.0) < 0.0005 {
+                return
+            }
+            let step = frameCount > 1 ? (endGain - startGain) / Float(frameCount - 1) : 0.0
+            let knee = AudioVolumeBoostProcessor.softKneeThreshold
+            let headroom = max(0.01, 1.0 - knee)
+            let invHeadroom = 1.0 / headroom
+            var g = startGain
+            for f in 0..<frameCount {
+                let row = f * channelCount
+                for ch in 0..<channelCount {
+                    let x = base[row + ch] * g
+                    let mag = abs(x)
+                    if mag > knee {
+                        let shaped = knee + headroom * tanhf((mag - knee) * invHeadroom)
+                        base[row + ch] = x < 0 ? -shaped : shaped
+                    } else {
+                        base[row + ch] = x
+                    }
+                }
+                g += step
+            }
+            return
+        }
+
+        // Fused sanitize + linked multi-channel RMS so stereo imaging stays centered.
+        var maxChannelRMS: Float = 0.0
+        for ch in 0..<channelCount {
+            let chRMS = Self.sanitizeAndMeasureRMS(samples: channelData[ch], count: frameCount)
+            if chRMS > maxChannelRMS {
+                maxChannelRMS = chRMS
             }
         }
 
-        // Measure block RMS using SIMD vDSP.
-        var blockRMS: Float = 0.0
-        #if canImport(Accelerate)
-        vDSP_rmsqv(samples, 1, &blockRMS, vDSP_Length(count))
-        #else
-        var sumSq: Float = 0.0
-        for i in 0..<count {
-            let s = samples[i]
-            sumSq += s * s
+        let (startGain, endGain) = advanceEnvelopeAndComputeRamp(blockRMS: maxChannelRMS, frameCount: frameCount)
+        if abs(startGain - 1.0) < 0.0005 && abs(endGain - 1.0) < 0.0005 {
+            return
         }
-        blockRMS = sqrtf(sumSq / Float(count))
-        #endif
-        if !blockRMS.isFinite { blockRMS = 0.0 }
 
-        let (startGain, endGain): (Float, Float) = lock.withLock {
-            let blockSeconds = Double(count) / max(8_000.0, sampleRate)
+        for ch in 0..<channelCount {
+            Self.applyRampAndSoftLimiter(
+                samples: channelData[ch],
+                count: frameCount,
+                startGain: startGain,
+                endGain: endGain
+            )
+        }
+    }
+
+    /// Internal helper used by `AudioMasterDSPPipeline` to compute smoothed boost ramp without applying limiter yet.
+    internal func advanceEnvelopeAndComputeRamp(blockRMS: Float, frameCount: Int) -> (startGain: Float, endGain: Float) {
+        let safeRMS = blockRMS.isFinite ? max(0.0, blockRMS) : 0.0
+        return lock.withLock {
+            let blockSeconds = Double(frameCount) / max(8_000.0, min(384_000.0, sampleRate))
             // Fast attack (12ms) to catch sudden explosions, gentle release (180ms) to avoid pumping.
-            let tau = blockRMS > envelopeRMS ? 0.012 : 0.180
+            let tau = safeRMS > envelopeRMS ? 0.012 : 0.180
             let coeff = Float(1.0 - exp(-blockSeconds / tau))
-            envelopeRMS += coeff * (blockRMS - envelopeRMS)
+            var nextEnv = envelopeRMS + coeff * (safeRMS - envelopeRMS)
+            if !nextEnv.isFinite || nextEnv < 1e-9 {
+                nextEnv = 0.0
+            }
+            envelopeRMS = nextEnv
 
             let baseGain = (Float(targetGainPercent) / 100.0) * mode.makeupGain
             var desiredGain = baseGain
@@ -271,16 +351,36 @@ public final class AudioVolumeBoostSession: @unchecked Sendable {
             let rampAlpha = Float(min(1.0, blockSeconds / 0.015))
             let nextGain = currentGain + (desiredGain - currentGain) * rampAlpha
             let prevGain = currentGain
-            currentGain = nextGain
-            return (prevGain, nextGain)
+            currentGain = nextGain.isFinite ? nextGain : 1.0
+            return (prevGain, currentGain)
         }
+    }
 
-        // Fast bypass if unity throughout the block.
-        if abs(startGain - 1.0) < 0.0005 && abs(endGain - 1.0) < 0.0005 {
-            return
+    internal static func sanitizeAndMeasureRMS(samples: UnsafeMutablePointer<Float>, count: Int) -> Float {
+        var sumSq: Double = 0.0
+        for i in 0..<count {
+            let s = samples[i]
+            let clean: Float
+            if !s.isFinite {
+                clean = s.isNaN ? 0.0 : (s.sign == .minus ? -1.0 : 1.0)
+                samples[i] = clean
+            } else {
+                clean = s
+            }
+            let d = Double(clean)
+            sumSq += d * d
         }
+        let rms = Float(sqrt(sumSq / Double(max(1, count))))
+        return rms.isFinite ? rms : 0.0
+    }
 
-        // Apply click-free linear ramp across the buffer.
+    internal static func applyRampAndSoftLimiter(
+        samples: UnsafeMutablePointer<Float>,
+        count: Int,
+        startGain: Float,
+        endGain: Float,
+        knee: Float = AudioVolumeBoostProcessor.softKneeThreshold
+    ) {
         let step = count > 1 ? (endGain - startGain) / Float(count - 1) : 0.0
         #if canImport(Accelerate)
         if abs(step) < 1e-6 {
@@ -293,116 +393,25 @@ public final class AudioVolumeBoostSession: @unchecked Sendable {
         }
         var peak: Float = 0.0
         vDSP_maxmgv(samples, 1, &peak, vDSP_Length(count))
-        if peak.isFinite && peak <= AudioVolumeBoostProcessor.softKneeThreshold {
+        if peak.isFinite && peak <= knee {
             return
         }
+        AudioVolumeBoostProcessor.applyC1SoftLimiterInPlace(samples: samples, count: count, knee: knee)
         #else
+        let headroom = max(0.01, 1.0 - knee)
+        let invHeadroom = 1.0 / headroom
         var g = startGain
         for i in 0..<count {
-            samples[i] *= g
+            let x = samples[i] * g
             g += step
+            let mag = abs(x)
+            if mag > knee {
+                let shaped = knee + headroom * tanhf((mag - knee) * invHeadroom)
+                samples[i] = x < 0 ? -shaped : shaped
+            } else {
+                samples[i] = x
+            }
         }
         #endif
-
-        AudioVolumeBoostProcessor.applyC1SoftLimiterInPlace(
-            samples: samples,
-            count: count,
-            knee: AudioVolumeBoostProcessor.softKneeThreshold
-        )
-    }
-
-    /// Processes all float channels of an `AVAudioPCMBuffer` in-place with synchronized stereo gain ramping.
-    public func processBuffer(_ buffer: AVAudioPCMBuffer) {
-        let frameCount = Int(buffer.frameLength)
-        let channelCount = Int(buffer.format.channelCount)
-        guard frameCount > 0, channelCount > 0, let channelData = buffer.floatChannelData else { return }
-
-        let sr = buffer.format.sampleRate
-        if sr.isFinite && sr >= 8_000.0 {
-            lock.withLock { sampleRate = sr }
-        }
-
-        // Sanitize all channels and compute linked multi-channel RMS so stereo imaging stays centered.
-        var maxChannelRMS: Float = 0.0
-        for ch in 0..<channelCount {
-            let ptr = channelData[ch]
-            for i in 0..<frameCount {
-                let s = ptr[i]
-                if !s.isFinite {
-                    ptr[i] = s.isNaN ? 0.0 : (s.sign == .minus ? -1.0 : 1.0)
-                }
-            }
-            var chRMS: Float = 0.0
-            #if canImport(Accelerate)
-            vDSP_rmsqv(ptr, 1, &chRMS, vDSP_Length(frameCount))
-            #else
-            var sumSq: Float = 0.0
-            for i in 0..<frameCount { sumSq += ptr[i] * ptr[i] }
-            chRMS = sqrtf(sumSq / Float(frameCount))
-            #endif
-            if chRMS.isFinite && chRMS > maxChannelRMS {
-                maxChannelRMS = chRMS
-            }
-        }
-
-        let (startGain, endGain): (Float, Float) = lock.withLock {
-            let blockSeconds = Double(frameCount) / max(8_000.0, sampleRate)
-            let tau = maxChannelRMS > envelopeRMS ? 0.012 : 0.180
-            let coeff = Float(1.0 - exp(-blockSeconds / tau))
-            envelopeRMS += coeff * (maxChannelRMS - envelopeRMS)
-
-            let baseGain = (Float(targetGainPercent) / 100.0) * mode.makeupGain
-            var desiredGain = baseGain
-            if mode != .standard && mode.compressionRatio > 1.0 {
-                let boostedRMS = envelopeRMS * baseGain
-                let threshold = mode.compressionThreshold
-                if boostedRMS > threshold {
-                    let compressed = threshold * powf(boostedRMS / threshold, 1.0 / mode.compressionRatio)
-                    desiredGain = baseGain * (compressed / boostedRMS)
-                }
-            }
-            desiredGain = max(0.25, min(3.5, desiredGain.isFinite ? desiredGain : 1.0))
-
-            let rampAlpha = Float(min(1.0, blockSeconds / 0.015))
-            let nextGain = currentGain + (desiredGain - currentGain) * rampAlpha
-            let prevGain = currentGain
-            currentGain = nextGain
-            return (prevGain, nextGain)
-        }
-
-        if abs(startGain - 1.0) < 0.0005 && abs(endGain - 1.0) < 0.0005 {
-            return
-        }
-
-        let step = frameCount > 1 ? (endGain - startGain) / Float(frameCount - 1) : 0.0
-        for ch in 0..<channelCount {
-            let ptr = channelData[ch]
-            #if canImport(Accelerate)
-            if abs(step) < 1e-6 {
-                var g = endGain
-                vDSP_vsmul(ptr, 1, &g, ptr, 1, vDSP_Length(frameCount))
-            } else {
-                var start = startGain
-                var increment = step
-                vDSP_vrampmul(ptr, 1, &start, &increment, ptr, 1, vDSP_Length(frameCount))
-            }
-            var peak: Float = 0.0
-            vDSP_maxmgv(ptr, 1, &peak, vDSP_Length(frameCount))
-            if peak.isFinite && peak <= AudioVolumeBoostProcessor.softKneeThreshold {
-                continue
-            }
-            #else
-            var g = startGain
-            for i in 0..<frameCount {
-                ptr[i] *= g
-                g += step
-            }
-            #endif
-            AudioVolumeBoostProcessor.applyC1SoftLimiterInPlace(
-                samples: ptr,
-                count: frameCount,
-                knee: AudioVolumeBoostProcessor.softKneeThreshold
-            )
-        }
     }
 }

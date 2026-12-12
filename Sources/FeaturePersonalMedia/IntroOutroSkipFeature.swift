@@ -259,7 +259,9 @@ public final class IntroOutroSkipEngine: ObservableObject {
             case .promptButton:
                 let countdown = max(1, Int((introEnd - currentTime).rounded(.up)))
                 let prompt = ActiveSkipPrompt(kind: .intro, targetSeconds: introEnd, remainingCountdown: countdown)
-                activePrompt = prompt
+                if activePrompt != prompt {
+                    activePrompt = prompt
+                }
                 return .showPrompt(prompt)
             case .off:
                 break
@@ -287,7 +289,9 @@ public final class IntroOutroSkipEngine: ObservableObject {
                 case .promptButton:
                     let countdown = max(1, Int((resolvedEnd - currentTime).rounded(.up)))
                     let prompt = ActiveSkipPrompt(kind: .outro, targetSeconds: resolvedEnd, remainingCountdown: countdown)
-                    activePrompt = prompt
+                    if activePrompt != prompt {
+                        activePrompt = prompt
+                    }
                     return .showPrompt(prompt)
                 case .off:
                     break
@@ -322,10 +326,16 @@ public final class IntroOutroSkipEngine: ObservableObject {
         let key = storageKey
         let targetURL = fileURL
         let actor = persistence
-        Task { [weak self] in
-            await actor.scheduleSave(snapshot, key: key, fileURL: targetURL) { [weak self] data in
-                await MainActor.run { [weak self] in
-                    self?.defaults.set(data, forKey: key)
+        if let targetURL {
+            Task {
+                await actor.scheduleSave(snapshot, key: key, fileURL: targetURL, onEncoded: nil)
+            }
+        } else {
+            Task { [weak self] in
+                await actor.scheduleSave(snapshot, key: key, fileURL: nil) { [weak self] data in
+                    await MainActor.run { [weak self] in
+                        self?.defaults.set(data, forKey: key)
+                    }
                 }
             }
         }

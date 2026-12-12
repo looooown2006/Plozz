@@ -4,9 +4,9 @@ import MediaTransportCloudDrive
 import MediaTransportLocal
 import ProviderFnOS
 
-/// Unified "添加网络存储" view matching the four storage categories:
+/// Unified "添加网络存储" view matching the four storage categories (P068):
 /// 1. 本机 (Local Files + Wi-Fi Transfer)
-/// 2. 网盘 (WebDAV + Baidu Pan / 123 Pan / Guangya / OneDrive / Google Drive / Dropbox)
+/// 2. 网盘 (Featured 夸克网盘 Card + 分享一键转存 + WebDAV + Baidu/123/Guangya/OneDrive/GDrive/Dropbox)
 /// 3. 局域网存储 (SMB / FTP / NFS / SFTP)
 /// 4. 媒体服务器 (Emby / Jellyfin / Plex / fnOS)
 public struct AddNetworkStorageView: View {
@@ -14,6 +14,8 @@ public struct AddNetworkStorageView: View {
     public var onSelectNativeServer: () -> Void
 
     @State private var selectedCloudProvider: CloudDriveProvider?
+    @State private var showingQuarkSignIn = false
+    @State private var showingQuarkShareImport = false
     @State private var showingWiFiTransfer = false
     @State private var showingFnOSSignIn = false
     @State private var showingLocalFileImporter = false
@@ -41,92 +43,10 @@ public struct AddNetworkStorageView: View {
                 }
             }
 
-            Section("本机") {
-                #if os(iOS)
-                Button {
-                    showingLocalFileImporter = true
-                } label: {
-                    Label("添加本机文件", systemImage: "folder.badge.plus")
-                }
-                #endif
-
-                Button {
-                    showingWiFiTransfer = true
-                } label: {
-                    Label("Wi-Fi 传输", systemImage: "wifi")
-                }
-
-                ForEach(localSources) { source in
-                    HStack {
-                        Label(source.displayName, systemImage: "internaldrive")
-                        Spacer()
-                        Text("已添加")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-            }
-
-            Section("网盘") {
-                Button {
-                    onSelectNativeShare()
-                } label: {
-                    Label("WebDAV", systemImage: "globe")
-                }
-
-                ForEach(CloudDriveProvider.allCases) { provider in
-                    Button {
-                        selectedCloudProvider = provider
-                    } label: {
-                        HStack {
-                            Label(provider.displayName, systemImage: provider.systemImage)
-                            Spacer()
-                            let count = cloudCountsByProvider[provider] ?? 0
-                            if count > 0 {
-                                Text("已连接 \(count)")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                    }
-                }
-            }
-
-            Section("局域网存储") {
-                Button {
-                    onSelectNativeShare()
-                } label: {
-                    Label("SMB（电脑 / NAS 共享文件夹）", systemImage: "externaldrive.connected.to.line.below")
-                }
-
-                Button {
-                    onSelectNativeShare()
-                } label: {
-                    Label("FTP / SFTP / NFS", systemImage: "network")
-                }
-            }
-
-            Section("媒体服务器") {
-                Button {
-                    onSelectNativeServer()
-                } label: {
-                    Label("Emby / Jellyfin / Plex", systemImage: "play.tv")
-                }
-
-                Button {
-                    showingFnOSSignIn = true
-                } label: {
-                    HStack {
-                        Label("飞牛（fnOS）", systemImage: "server.rack")
-                        Spacer()
-                        if !connectedFnOSAccounts.isEmpty {
-                            Text("已连接 \(connectedFnOSAccounts.count)")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                }
-            }
+            localSection
+            cloudDriveSection
+            lanStorageSection
+            mediaServerSection
         }
         .navigationTitle("添加网络存储")
         #if os(iOS)
@@ -135,11 +55,33 @@ public struct AddNetworkStorageView: View {
         .task {
             await reloadAccounts()
         }
+        .sheet(isPresented: $showingQuarkSignIn) {
+            NavigationStack {
+                QuarkPanSignInSheet { account in
+                    statusBanner = "已连接夸克网盘：\(account.displayName)"
+                    Task { await reloadAccounts() }
+                }
+            }
+        }
+        .sheet(isPresented: $showingQuarkShareImport) {
+            NavigationStack {
+                QuarkPanShareImportSheet { result in
+                    statusBanner = "夸克分享已转存 \(result.savedCount) 项"
+                }
+            }
+        }
         .sheet(item: $selectedCloudProvider) { provider in
             NavigationStack {
-                CloudDriveSignInSheet(provider: provider) { account in
-                    statusBanner = "已连接 \(provider.displayName)：\(account.displayName)"
-                    Task { await reloadAccounts() }
+                if provider == .quarkPan {
+                    QuarkPanSignInSheet { account in
+                        statusBanner = "已连接夸克网盘：\(account.displayName)"
+                        Task { await reloadAccounts() }
+                    }
+                } else {
+                    CloudDriveSignInSheet(provider: provider) { account in
+                        statusBanner = "已连接 \(provider.displayName)：\(account.displayName)"
+                        Task { await reloadAccounts() }
+                    }
                 }
             }
         }
@@ -171,6 +113,153 @@ public struct AddNetworkStorageView: View {
         #endif
     }
 
+    // MARK: - Sections
+
+    private var localSection: some View {
+        Section("本机") {
+            #if os(iOS)
+            Button {
+                showingLocalFileImporter = true
+            } label: {
+                Label("添加本机文件", systemImage: "folder.badge.plus")
+            }
+            #endif
+
+            Button {
+                showingWiFiTransfer = true
+            } label: {
+                Label("Wi-Fi 传输", systemImage: "wifi")
+            }
+
+            ForEach(localSources) { source in
+                HStack {
+                    Label(source.displayName, systemImage: "internaldrive")
+                    Spacer()
+                    Text("已添加")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    private var cloudDriveSection: some View {
+        Section("网盘") {
+            quarkFeaturedCard
+
+            Button {
+                onSelectNativeShare()
+            } label: {
+                Label("WebDAV", systemImage: "globe")
+            }
+
+            ForEach(CloudDriveProvider.allCases.filter { $0 != .quarkPan }) { provider in
+                Button {
+                    selectedCloudProvider = provider
+                } label: {
+                    HStack {
+                        Label(provider.displayName, systemImage: provider.systemImage)
+                        Spacer()
+                        let count = cloudCountsByProvider[provider] ?? 0
+                        if count > 0 {
+                            Text("已连接 \(count)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private var quarkFeaturedCard: some View {
+        let quarkCount = cloudCountsByProvider[.quarkPan] ?? 0
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Image(systemName: "cloud.bolt.fill")
+                    .font(.title2)
+                    .foregroundStyle(.blue)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("夸克网盘")
+                        .font(.headline)
+                    Text("扫码 / Cookie 登录 · 4K 原画直链播放")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                if quarkCount > 0 {
+                    Text("已连接 \(quarkCount)")
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.blue.opacity(0.14), in: Capsule())
+                        .foregroundStyle(.blue)
+                }
+            }
+
+            HStack(spacing: 10) {
+                Button {
+                    showingQuarkSignIn = true
+                } label: {
+                    Label("扫码 / Cookie 登录", systemImage: "qrcode.viewfinder")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.borderedProminent)
+
+                Button {
+                    showingQuarkShareImport = true
+                } label: {
+                    Label("分享一键转存", systemImage: "link.badge.plus")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+            }
+        }
+        .padding(.vertical, 6)
+    }
+
+    private var lanStorageSection: some View {
+        Section("局域网存储") {
+            Button {
+                onSelectNativeShare()
+            } label: {
+                Label("SMB（电脑 / NAS 共享文件夹）", systemImage: "externaldrive.connected.to.line.below")
+            }
+
+            Button {
+                onSelectNativeShare()
+            } label: {
+                Label("FTP / SFTP / NFS", systemImage: "network")
+            }
+        }
+    }
+
+    private var mediaServerSection: some View {
+        Section("媒体服务器") {
+            Button {
+                onSelectNativeServer()
+            } label: {
+                Label("Emby / Jellyfin / Plex", systemImage: "play.tv")
+            }
+
+            Button {
+                showingFnOSSignIn = true
+            } label: {
+                HStack {
+                    Label("飞牛（fnOS）", systemImage: "server.rack")
+                    Spacer()
+                    if !connectedFnOSAccounts.isEmpty {
+                        Text("已连接 \(connectedFnOSAccounts.count)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Actions
+
     private func reloadAccounts() async {
         let clouds = await CloudDriveAccountStore.shared.accounts()
         connectedCloudAccounts = clouds
@@ -189,18 +278,17 @@ public struct AddNetworkStorageView: View {
             var importedCount = 0
             var failedCount = 0
             for url in urls {
-                let isDirectory: Bool = await Task.detached(priority: .userInitiated) {
-                    var isDir: ObjCBool = false
-                    let accessed = url.startAccessingSecurityScopedResource()
-                    defer { if accessed { url.stopAccessingSecurityScopedResource() } }
-                    let exists = FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir)
-                    return exists && isDir.boolValue
-                }.value
-
+                // Single security-scoped resource lifecycle per URL (B085).
                 let accessed = url.startAccessingSecurityScopedResource()
                 defer {
                     if accessed { url.stopAccessingSecurityScopedResource() }
                 }
+                let isDirectory: Bool = await Task.detached(priority: .userInitiated) {
+                    var isDir: ObjCBool = false
+                    let exists = FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir)
+                    return exists && isDir.boolValue
+                }.value
+
                 do {
                     if isDirectory {
                         _ = try await LocalMediaSourceStore.shared.addFolder(url: url)
@@ -250,6 +338,14 @@ public struct CloudDriveSignInSheet: View {
     }
 
     public var body: some View {
+        if provider == .quarkPan {
+            QuarkPanSignInSheet(onConnected: onConnected)
+        } else {
+            standardOAuthForm
+        }
+    }
+
+    private var standardOAuthForm: some View {
         Form {
             Section("基本信息") {
                 TextField("显示名称", text: $displayName)

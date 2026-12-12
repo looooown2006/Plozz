@@ -50,61 +50,266 @@ public struct AISubtitleGlossaryEntry: Codable, Hashable, Identifiable, Sendable
     }
 }
 
-/// Compiled, immutable Sendable matcher that applies custom glossary overrides in longest-term-first order.
-public struct AISubtitleGlossaryEngine: Sendable {
-    private struct CompiledRule: @unchecked Sendable {
-        let entry: AISubtitleGlossaryEntry
-        let regex: NSRegularExpression?
+/// Single-pass O(text_len + matches) Aho-Corasick multi-pattern automaton with leftmost-longest
+/// non-overlapping replacement (prevents cascading replacement corruption and eliminates O(N*M) scans).
+internal struct AhoCorasickReplacer: Sendable {
+    internal struct Pattern: Sendable {
+        let exactChars: [Character]
+        let lowerLength: Int
+        let replacement: String
+        let isCaseSensitive: Bool
+        let isWholeWord: Bool
+        let priority: Int
     }
 
-    private let rules: [CompiledRule]
+    private struct Node: Sendable {
+        var children: [Character: Int] = [:]
+        var fail: Int = 0
+        var output: [Int] = []
+    }
+
+    private let nodes: [Node]
+    private let patterns: [Pattern]
+
+    var isEmpty: Bool { patterns.isEmpty }
+
+    init(entries: [AISubtitleGlossaryEntry]) {
+        var compiledPatterns: [Pattern] = []
+        compiledPatterns.reserveCapacity(entries.count)
+
+        // Sort longest-first, deterministic tie-break by case-sensitive first then lexicographical.
+        let sorted = entries.sorted { lhs, rhs in
+            if lhs.sourceTerm.count != rhs.sourceTerm.count {
+                return lhs.sourceTerm.count > rhs.sourceTerm.count
+            }
+            if lhs.isCaseSensitive != rhs.isCaseSensitive {
+                return lhs.isCaseSensitive && !rhs.isCaseSensitive
+            }
+            return lhs.sourceTerm < rhs.sourceTerm
+        }
+
+        var trie: [Node] = [Node()]
+        for (priority, entry) in sorted.enumerated() {
+            let trimmed = entry.sourceTerm.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let exactChars = Array(trimmed)
+            let lowerChars = Array(trimmed.lowercased())
+            guard !lowerChars.isEmpty else { continue }
+
+            let patternIdx = compiledPatterns.count
+            compiledPatterns.append(Pattern(
+                exactChars: exactChars,
+                lowerLength: lowerChars.count,
+                replacement: entry.replacement,
+                isCaseSensitive: entry.isCaseSensitive,
+                isWholeWord: entry.isWholeWord,
+                priority: priority
+            ))
+
+            var state = 0
+            for ch in lowerChars {
+                if let next = trie[state].children[ch] {
+                    state = next
+                } else {
+                    let next = trie.count
+                    trie[state].children[ch] = next
+                    trie.append(Node())
+                    state = next
+                }
+            }
+            trie[state].output.append(patternIdx)
+        }
+
+        // BFS to build Aho-Corasick failure links and propagate dictionary output links.
+        var queue: [Int] = []
+        queue.reserveCapacity(trie.count)
+        for (_, child) in trie[0].children {
+            trie[child].fail = 0
+            queue.append(child)
+        }
+
+        var head = 0
+        while head < queue.count {
+            let current = queue[head]
+            head += 1
+            for (ch, nextState) in trie[current].children {
+                var fallback = trie[current].fail
+                while fallback != 0 && trie[fallback].children[ch] == nil {
+                    fallback = trie[fallback].fail
+                }
+                let failTarget = trie[fallback].children[ch] ?? 0
+                trie[nextState].fail = failTarget
+                if !trie[failTarget].output.isEmpty {
+                    trie[nextState].output.append(contentsOf: trie[failTarget].output)
+                }
+                queue.append(nextState)
+            }
+        }
+
+        self.nodes = trie
+        self.patterns = compiledPatterns
+    }
+
+    func apply(to text: String) -> String {
+        guard !patterns.isEmpty, !text.isEmpty else { return text }
+
+        let origChars = Array(text)
+        let lowerChars = Array(text.lowercased())
+        // Fast Unicode safety check: if case-folding changed character count (rare ligatures like ß -> ss),
+        // map per-character lowercasing to preserve 1:1 indices with `origChars`.
+        let scanChars: [Character]
+        if lowerChars.count == origChars.count {
+            scanChars = lowerChars
+        } else {
+            scanChars = origChars.map { ch in
+                let lowered = String(ch).lowercased()
+                return lowered.count == 1 ? lowered.first! : ch
+            }
+        }
+
+        struct CandidateMatch {
+            let start: Int
+            let end: Int
+            let patternIdx: Int
+        }
+
+        var matches: [CandidateMatch] = []
+        var state = 0
+
+        for idx in 0..<scanChars.count {
+            let ch = scanChars[idx]
+            while state != 0 && nodes[state].children[ch] == nil {
+                state = nodes[state].fail
+            }
+            state = nodes[state].children[ch] ?? 0
+
+            let outs = nodes[state].output
+            guard !outs.isEmpty else { continue }
+            let end = idx + 1
+            for patIdx in outs {
+                let pat = patterns[patIdx]
+                let start = end - pat.lowerLength
+                guard start >= 0 else { continue }
+
+                if pat.isCaseSensitive {
+                    guard pat.exactChars.count == pat.lowerLength else { continue }
+                    var exactOK = true
+                    for offset in 0..<pat.lowerLength {
+                        if origChars[start + offset] != pat.exactChars[offset] {
+                            exactOK = false
+                            break
+                        }
+                    }
+                    if !exactOK { continue }
+                }
+
+                if pat.isWholeWord {
+                    if !Self.satisfiesWordBoundaries(chars: origChars, start: start, end: end) {
+                        continue
+                    }
+                }
+
+                matches.append(CandidateMatch(start: start, end: end, patternIdx: patIdx))
+            }
+        }
+
+        guard !matches.isEmpty else { return text }
+
+        // Resolve overlaps: leftmost-first, then longest-match-first, then highest priority.
+        matches.sort { lhs, rhs in
+            if lhs.start != rhs.start { return lhs.start < rhs.start }
+            let lhsLen = lhs.end - lhs.start
+            let rhsLen = rhs.end - rhs.start
+            if lhsLen != rhsLen { return lhsLen > rhsLen }
+            return patterns[lhs.patternIdx].priority < patterns[rhs.patternIdx].priority
+        }
+
+        var result = ""
+        result.reserveCapacity(text.count + 16)
+        var cursor = 0
+        for m in matches {
+            guard m.start >= cursor else { continue }
+            if m.start > cursor {
+                result.append(contentsOf: origChars[cursor..<m.start])
+            }
+            result.append(patterns[m.patternIdx].replacement)
+            cursor = m.end
+        }
+        if cursor < origChars.count {
+            result.append(contentsOf: origChars[cursor..<origChars.count])
+        }
+        return result
+    }
+
+    private static func satisfiesWordBoundaries(chars: [Character], start: Int, end: Int) -> Bool {
+        let firstChar = chars[start]
+        let lastChar = chars[end - 1]
+        // CJK scripts do not delimit words with spaces; enforce strict word-boundary checks
+        // only on Latin/ASCII alphanumeric/underscore edges.
+        if isASCIIWordChar(firstChar) && start > 0 && isASCIIWordChar(chars[start - 1]) {
+            return false
+        }
+        if isASCIIWordChar(lastChar) && end < chars.count && isASCIIWordChar(chars[end]) {
+            return false
+        }
+        return true
+    }
+
+    private static func isASCIIWordChar(_ ch: Character) -> Bool {
+        guard let scalar = ch.unicodeScalars.first, ch.unicodeScalars.count == 1 else {
+            return false
+        }
+        let v = scalar.value
+        if (v >= 0x30 && v <= 0x39) || (v >= 0x41 && v <= 0x5A) || (v >= 0x61 && v <= 0x7A) || v == 0x5F {
+            return true
+        }
+        // Extended Latin / Cyrillic letters (exclude CJK Unified Ideographs / Hiragana / Katakana / Hangul).
+        if v >= 0x00C0 && v <= 0x04FF {
+            return CharacterSet.alphanumerics.contains(scalar)
+        }
+        return false
+    }
+}
+
+/// Compiled, immutable Sendable matcher that applies custom glossary overrides in O(text_len) single-pass
+/// Aho-Corasick leftmost-longest order without cascading replacement corruption.
+public struct AISubtitleGlossaryEngine: Sendable {
+    private let originalAutomaton: AhoCorasickReplacer
+    private let translatedAutomaton: AhoCorasickReplacer
+    private let bothAutomaton: AhoCorasickReplacer
+    public let activeRuleCount: Int
 
     public init(entries: [AISubtitleGlossaryEntry]) {
-        let active = entries
-            .filter { $0.isEnabled && !$0.sourceTerm.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-            .sorted { lhs, rhs in
-                if lhs.sourceTerm.count != rhs.sourceTerm.count {
-                    return lhs.sourceTerm.count > rhs.sourceTerm.count
-                }
-                return lhs.sourceTerm < rhs.sourceTerm
-            }
-
-        self.rules = active.map { entry in
-            let regex: NSRegularExpression?
-            if entry.isWholeWord {
-                let escaped = NSRegularExpression.escapedPattern(for: entry.sourceTerm)
-                let options: NSRegularExpression.Options = entry.isCaseSensitive ? [] : [.caseInsensitive]
-                regex = try? NSRegularExpression(pattern: "(?<![\\p{L}\\p{N}_])\(escaped)(?![\\p{L}\\p{N}_])", options: options)
-            } else {
-                regex = nil
-            }
-            return CompiledRule(entry: entry, regex: regex)
+        let active = entries.filter {
+            $0.isEnabled && !$0.sourceTerm.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }
+        self.activeRuleCount = active.count
+        let origEntries = active.filter { $0.scope == .both || $0.scope == .original }
+        let transEntries = active.filter { $0.scope == .both || $0.scope == .translated }
+        self.originalAutomaton = AhoCorasickReplacer(entries: origEntries)
+        self.translatedAutomaton = AhoCorasickReplacer(entries: transEntries)
+        self.bothAutomaton = AhoCorasickReplacer(entries: active)
     }
 
-    public var isEmpty: Bool { rules.isEmpty }
+    public var isEmpty: Bool { activeRuleCount == 0 }
 
-    /// Applies matching glossary rules to a single text string for the requested stream scope.
+    /// Applies matching glossary rules to a single text string for the requested stream scope in O(text_len).
     public func apply(to text: String, scope: AISubtitleGlossaryScope) -> String {
-        guard !rules.isEmpty, !text.isEmpty else { return text }
-        var output = text
-        for rule in rules {
-            guard rule.entry.scope == .both || rule.entry.scope == scope else { continue }
-            if let regex = rule.regex {
-                let range = NSRange(output.startIndex..<output.endIndex, in: output)
-                let template = NSRegularExpression.escapedTemplate(for: rule.entry.replacement)
-                output = regex.stringByReplacingMatches(in: output, options: [], range: range, withTemplate: template)
-            } else {
-                let options: String.CompareOptions = rule.entry.isCaseSensitive ? [] : [.caseInsensitive]
-                output = output.replacingOccurrences(of: rule.entry.sourceTerm, with: rule.entry.replacement, options: options)
-            }
+        guard activeRuleCount > 0, !text.isEmpty else { return text }
+        switch scope {
+        case .original:
+            return originalAutomaton.apply(to: text)
+        case .translated:
+            return translatedAutomaton.apply(to: text)
+        case .both:
+            return bothAutomaton.apply(to: text)
         }
-        return output
     }
 
-    /// Applies glossary overrides to both `originalText` and `translatedText` of a subtitle cue.
+    /// Applies glossary overrides to both `originalText` and `translatedText` of a subtitle cue,
+    /// preserving `endTimestamp` and `id`.
     public func apply(to cue: AISubtitleCue) -> AISubtitleCue {
-        guard !rules.isEmpty else { return cue }
+        guard activeRuleCount > 0 else { return cue }
         let updatedOriginal = apply(to: cue.originalText, scope: .original)
         let updatedTranslated = cue.translatedText.map { apply(to: $0, scope: .translated) }
         if updatedOriginal == cue.originalText && updatedTranslated == cue.translatedText {
@@ -114,7 +319,9 @@ public struct AISubtitleGlossaryEngine: Sendable {
             id: cue.id,
             originalText: updatedOriginal,
             translatedText: updatedTranslated,
-            timestamp: cue.timestamp
+            timestamp: cue.timestamp,
+            endTimestamp: cue.endTimestamp,
+            speakerLabel: cue.speakerLabel
         )
     }
 }
@@ -146,18 +353,9 @@ public final class AISubtitleGlossaryStore: ObservableObject {
     }
 
     public func upsert(_ entry: AISubtitleGlossaryEntry) {
-        let trimmedSource = entry.sourceTerm.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedSource.isEmpty else { return }
-        var normalized = entry
-        normalized.sourceTerm = trimmedSource
-        if let idx = entries.firstIndex(where: { $0.id == normalized.id }) {
-            entries[idx] = normalized
-        } else if let idx = entries.firstIndex(where: {
-            $0.sourceTerm.caseInsensitiveCompare(trimmedSource) == .orderedSame && $0.scope == normalized.scope
-        }) {
-            entries[idx] = normalized
-        } else {
-            entries.insert(normalized, at: 0)
+        var working = entries
+        if Self.upsertInto(&working, entry: entry) {
+            entries = working
         }
     }
 
@@ -208,25 +406,25 @@ public final class AISubtitleGlossaryStore: ObservableObject {
         return try encoder.encode(entries)
     }
 
-    /// Imports glossary rules from JSON data, merging with or replacing existing entries.
+    /// Imports glossary rules from JSON data in one batched commit (single automaton rebuild + single persist).
     @discardableResult
     public func importJSON(_ data: Data, replaceExisting: Bool = false) throws -> Int {
         let decoded = try JSONDecoder().decode([AISubtitleGlossaryEntry].self, from: data)
-        if replaceExisting {
-            entries = decoded
-            return decoded.count
-        }
+        var working: [AISubtitleGlossaryEntry] = replaceExisting ? [] : entries
         var imported = 0
         for item in decoded {
-            upsert(item)
-            imported += 1
+            if Self.upsertInto(&working, entry: item) {
+                imported += 1
+            }
         }
+        entries = working
         return imported
     }
 
-    /// Imports simple `sourceTerm\treplacement` or `sourceTerm=replacement` lines.
+    /// Imports simple `sourceTerm\treplacement` or `sourceTerm=replacement` lines in one batched commit.
     @discardableResult
     public func importPlainText(_ text: String, scope: AISubtitleGlossaryScope = .both) -> Int {
+        var working = entries
         var count = 0
         for rawLine in text.split(whereSeparator: \.isNewline) {
             let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -243,10 +441,32 @@ public final class AISubtitleGlossaryStore: ObservableObject {
             let src = String(parts[0]).trimmingCharacters(in: .whitespacesAndNewlines)
             let dst = String(parts[1]).trimmingCharacters(in: .whitespacesAndNewlines)
             guard !src.isEmpty, !dst.isEmpty else { continue }
-            add(sourceTerm: src, replacement: dst, scope: scope)
-            count += 1
+            let entry = AISubtitleGlossaryEntry(sourceTerm: src, replacement: dst, scope: scope)
+            if Self.upsertInto(&working, entry: entry) {
+                count += 1
+            }
+        }
+        if count > 0 {
+            entries = working
         }
         return count
+    }
+
+    private static func upsertInto(_ list: inout [AISubtitleGlossaryEntry], entry: AISubtitleGlossaryEntry) -> Bool {
+        let trimmedSource = entry.sourceTerm.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedSource.isEmpty else { return false }
+        var normalized = entry
+        normalized.sourceTerm = trimmedSource
+        if let idx = list.firstIndex(where: { $0.id == normalized.id }) {
+            list[idx] = normalized
+        } else if let idx = list.firstIndex(where: {
+            $0.sourceTerm.caseInsensitiveCompare(trimmedSource) == .orderedSame && $0.scope == normalized.scope
+        }) {
+            list[idx] = normalized
+        } else {
+            list.insert(normalized, at: 0)
+        }
+        return true
     }
 
     private func persist() {

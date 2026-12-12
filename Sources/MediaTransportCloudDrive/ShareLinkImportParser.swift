@@ -1,8 +1,9 @@
 import Foundation
 
-/// Classified storage / share link family produced by `ShareLinkImportParser` (N03).
+/// Classified storage / share link family produced by `ShareLinkImportParser` (N03, P017).
 public enum ShareLinkKind: String, Codable, Hashable, Sendable {
     case cloudShare
+    case quarkPanShare
     case webDAV
     case cloudDeepLink
 }
@@ -61,16 +62,19 @@ private final class ShareLinkRegexBox: @unchecked Sendable {
     }
 }
 
-/// Parses Baidu Pan share links + extraction codes (including Chinese clipboard share text),
-/// 123 Pan / Google Drive / OneDrive / Dropbox / Guangya share links, WebDAV URLs with credentials,
-/// and `plozz://` cloud deep links into structured import configurations (N03).
+/// Parses Quark Pan (`pan.quark.cn/s/...`), Baidu Pan (`pan.baidu.com/s/...`),
+/// 123 Pan / Google Drive / OneDrive / Dropbox / Guangya share links + extraction codes,
+/// WebDAV URLs with credentials, and `plozz://` cloud deep links into structured import configurations.
 public enum ShareLinkImportParser {
     private static let urlRegex = ShareLinkRegexBox(
         #"(?:https?|davs?|webdavs?|plozz)://[^\s<>\"'\u{3000}\u{FF0C}\u{3002}\u{FF1B}]+"#
     )
     private static let extractionCodeRegex = ShareLinkRegexBox(
-        #"(?:提取码|密码|访问码|pwd|code)\s*[:：=]?\s*([A-Za-z0-9]{4,8})"#
+        #"(?:提取码|密码|访问码|口令|pwd|code)\s*[:：=]?\s*([A-Za-z0-9]{4,8})"#
     )
+    private static let trailingPunctuation: Set<Character> = [
+        ")", "]", "}", ",", ".", ";", "，", "。", "！", "」", "】", "）", "》", "”", "’"
+    ]
 
     /// Parses the first valid share link, WebDAV URL, or cloud deep link found in `rawInput`.
     public static func parse(_ rawInput: String) -> ParsedShareLinkConfig? {
@@ -92,8 +96,8 @@ public enum ShareLinkImportParser {
         for match in matches {
             guard let swiftRange = Range(match.range, in: trimmed) else { continue }
             var rawURL = String(trimmed[swiftRange])
-            // Trim trailing punctuation commonly attached in pasted messages.
-            while let last = rawURL.last, [")", "]", "}", ",", ".", ";", "，", "。", "！"].contains(String(last)) {
+            // Trim trailing ASCII & CJK closing punctuation commonly attached in clipboard messages (fixes B029).
+            while let last = rawURL.last, trailingPunctuation.contains(last) {
                 rawURL.removeLast()
             }
             guard let url = URL(string: rawURL), seenURLs.insert(url.absoluteString).inserted else {
@@ -132,12 +136,17 @@ public enum ShareLinkImportParser {
             return buildWebDAVConfig(comps: comps, originalInput: originalInput, useTLS: scheme.hasSuffix("s"))
         }
 
-        // 3. Baidu Pan share URLs (`pan.baidu.com/s/1xxx`, `yun.baidu.com/s/...`, `pan.baidu.com/share/init?surl=...`)
+        // 3. Quark Pan share URLs (`pan.quark.cn/s/<pwd_id>`, `pan.quark.cn/g/<id>`)
+        if host == "pan.quark.cn" || host.hasSuffix(".quark.cn") {
+            return parseQuarkPanShare(comps: comps, url: url, originalInput: originalInput, fallbackCode: fallbackExtractionCode)
+        }
+
+        // 4. Baidu Pan share URLs (`pan.baidu.com/s/1xxx`, `yun.baidu.com/s/...`, `pan.baidu.com/share/init?surl=...`)
         if host == "pan.baidu.com" || host == "yun.baidu.com" {
             return parseBaiduPanShare(comps: comps, url: url, originalInput: originalInput, fallbackCode: fallbackExtractionCode)
         }
 
-        // 4. 123 Pan share URLs (`123pan.com/s/...`, `123684.com/s/...`, `123865.com/s/...`, `123pan.cn/s/...`)
+        // 5. 123 Pan share URLs (`123pan.com/s/...`, `123684.com/s/...`, `123865.com/s/...`, `123pan.cn/s/...`)
         if host.contains("123pan.") || host.contains("123684.") || host.contains("123865.") || host.contains("123912.") {
             let shareID = extractSegmentAfter("/s/", in: comps.path)
             let code = queryValue("pwd", in: comps) ?? queryValue("code", in: comps) ?? fallbackExtractionCode
@@ -156,7 +165,7 @@ public enum ShareLinkImportParser {
             )
         }
 
-        // 5. Guangya Cloud share URLs
+        // 6. Guangya Cloud share URLs
         if host.contains("guangya.") {
             let shareID = extractSegmentAfter("/s/", in: comps.path) ?? comps.path.split(separator: "/").last.map(String.init)
             let code = queryValue("pwd", in: comps) ?? queryValue("code", in: comps) ?? fallbackExtractionCode
@@ -175,7 +184,7 @@ public enum ShareLinkImportParser {
             )
         }
 
-        // 6. Google Drive share URLs (`/file/d/<id>`, `/drive/folders/<id>`, `?id=<id>`)
+        // 7. Google Drive share URLs (`/file/d/<id>`, `/drive/folders/<id>`, `?id=<id>`)
         if host == "drive.google.com" {
             let shareID = extractSegmentAfter("/d/", in: comps.path)
                 ?? extractSegmentAfter("/folders/", in: comps.path)
@@ -194,7 +203,7 @@ public enum ShareLinkImportParser {
             )
         }
 
-        // 7. OneDrive share URLs (`1drv.ms`, `onedrive.live.com`, `*.sharepoint.com`)
+        // 8. OneDrive share URLs (`1drv.ms`, `onedrive.live.com`, `*.sharepoint.com`)
         if host == "1drv.ms" || host.contains("onedrive.live.com") || host.hasSuffix(".sharepoint.com") {
             let shareID = comps.path.split(separator: "/").last.map(String.init) ?? queryValue("resid", in: comps)
             return ParsedShareLinkConfig(
@@ -211,7 +220,7 @@ public enum ShareLinkImportParser {
             )
         }
 
-        // 8. Dropbox share URLs (`dropbox.com/s/...`, `dropbox.com/scl/fi/...`)
+        // 9. Dropbox share URLs (`dropbox.com/s/...`, `dropbox.com/scl/fi/...`)
         if host.hasSuffix("dropbox.com") {
             let shareID = extractSegmentAfter("/s/", in: comps.path)
                 ?? extractSegmentAfter("/fi/", in: comps.path)
@@ -230,7 +239,7 @@ public enum ShareLinkImportParser {
             )
         }
 
-        // 9. HTTP/HTTPS WebDAV URLs (identified by embedded userinfo or `/dav` / `/webdav` path)
+        // 10. HTTP/HTTPS WebDAV URLs (identified by embedded userinfo or `/dav` / `/webdav` path)
         if scheme == "http" || scheme == "https" {
             let lowerPath = comps.path.lowercased()
             if comps.user != nil || lowerPath.contains("/dav") || lowerPath.contains("/webdav") {
@@ -239,6 +248,41 @@ public enum ShareLinkImportParser {
         }
 
         return nil
+    }
+
+    private static func parseQuarkPanShare(
+        comps: URLComponents,
+        url: URL,
+        originalInput: String,
+        fallbackCode: String?
+    ) -> ParsedShareLinkConfig? {
+        let shareID = extractSegmentAfter("/s/", in: comps.path)
+            ?? extractSegmentAfter("/g/", in: comps.path)
+            ?? queryValue("pwd_id", in: comps)
+        guard let shareID, !shareID.isEmpty else { return nil }
+        let code = queryValue("pwd", in: comps) ?? queryValue("passcode", in: comps) ?? fallbackCode
+
+        var normalized = URLComponents()
+        normalized.scheme = "https"
+        normalized.host = "pan.quark.cn"
+        normalized.path = "/s/\(shareID)"
+        if let code, !code.isEmpty {
+            normalized.queryItems = [URLQueryItem(name: "pwd", value: code)]
+        }
+
+        return ParsedShareLinkConfig(
+            kind: .quarkPanShare,
+            provider: .quarkPan,
+            originalInput: originalInput,
+            normalizedURL: normalized.url ?? url,
+            shareID: shareID,
+            extractionCode: code,
+            host: "pan.quark.cn",
+            port: nil,
+            path: normalized.path,
+            useTLS: true,
+            suggestedDisplayName: "夸克网盘分享 (\(shareID.prefix(8)))"
+        )
     }
 
     private static func parseBaiduPanShare(
@@ -293,6 +337,7 @@ public enum ShareLinkImportParser {
         normalized.path = comps.path.isEmpty ? "/" : comps.path
         guard let cleanURL = normalized.url else { return nil }
 
+        // URLComponents.user and .password are already percent-decoded; avoid double-decoding passwords containing `%` (fixes B029).
         return ParsedShareLinkConfig(
             kind: .webDAV,
             provider: nil,
@@ -301,8 +346,8 @@ public enum ShareLinkImportParser {
             host: host,
             port: comps.port,
             path: normalized.path,
-            username: comps.user?.removingPercentEncoding,
-            password: comps.password?.removingPercentEncoding,
+            username: comps.user,
+            password: comps.password,
             useTLS: useTLS,
             suggestedDisplayName: "WebDAV (\(host))"
         )

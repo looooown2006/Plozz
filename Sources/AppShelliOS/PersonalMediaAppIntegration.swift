@@ -17,16 +17,30 @@ import UIKit
 public enum PlozzDeepLinkRoute: Sendable, Equatable {
     case playDirect(url: URL, title: String?, headers: [String: String])
     case addStorage(providerHint: String?)
+    case quarkShareSave(shareURL: URL?, passcode: String?)
     case wifiTransfer
+    case sleepTimer(minutes: Int)
     case oauthCallback(provider: String, code: String?, state: String?, error: String?, rawURL: URL)
     case openTab(tab: String)
 }
 
 /// Pure, deterministic router for `plozz://` deep links (direct play, add storage,
-/// Wi-Fi transfer, OAuth callbacks, and tab navigation).
+/// Quark share save, Wi-Fi transfer, sleep timer, OAuth callbacks, and tab navigation).
 public enum PlozzDeepLinkRouter {
     public static let supportedSchemes: Set<String> = ["plozz", "plozz-selfbuild"]
-    private static let allowedPlaySchemes: Set<String> = ["http", "https", "rtsp", "rtmp", "file"]
+    private static let allowedPlaySchemes: Set<String> = ["http", "https", "rtsp", "rtmp"]
+    private static let allowedQuarkHosts: Set<String> = ["pan.quark.cn", "drive.quark.cn"]
+
+    private static func sanitizeHeaderValue(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let stripped = raw.unicodeScalars.filter { scalar in
+            scalar.value >= 0x20 && scalar.value != 0x7F
+        }
+        let cleaned = String(String.UnicodeScalarView(stripped))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return nil }
+        return String(cleaned.prefix(512))
+    }
 
     public static func parse(_ url: URL) -> PlozzDeepLinkRoute? {
         guard let scheme = url.scheme?.lowercased(),
@@ -54,10 +68,10 @@ public enum PlozzDeepLinkRouter {
                 return nil
             }
             var headers: [String: String] = [:]
-            if let ua = queryValue("ua"), !ua.isEmpty {
+            if let ua = sanitizeHeaderValue(queryValue("ua")) {
                 headers["User-Agent"] = ua
             }
-            if let referer = queryValue("referer"), !referer.isEmpty {
+            if let referer = sanitizeHeaderValue(queryValue("referer")) {
                 headers["Referer"] = referer
             }
             let title = queryValue("title")?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -70,8 +84,34 @@ public enum PlozzDeepLinkRouter {
             let hint = queryValue("provider")?.trimmingCharacters(in: .whitespacesAndNewlines)
             return .addStorage(providerHint: (hint?.isEmpty == false) ? hint : nil)
 
+        case "quark":
+            let subroute = pathComponents.first ?? "save"
+            guard subroute == "save" || subroute == "share" else { return nil }
+            let rawShare = queryValue("url")?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let parsedShareURL: URL?
+            if let rawShare, !rawShare.isEmpty,
+               let candidate = URL(string: rawShare),
+               let candidateScheme = candidate.scheme?.lowercased(),
+               candidateScheme == "https" || candidateScheme == "http",
+               let candidateHost = candidate.host?.lowercased(),
+               allowedQuarkHosts.contains(candidateHost) {
+                parsedShareURL = candidate
+            } else if rawShare == nil || rawShare?.isEmpty == true {
+                parsedShareURL = nil
+            } else {
+                return nil
+            }
+            let rawCode = (queryValue("code") ?? queryValue("pwd"))?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let normalizedCode = (rawCode?.isEmpty == false) ? String(rawCode!.prefix(16)) : nil
+            return .quarkShareSave(shareURL: parsedShareURL, passcode: normalizedCode)
+
         case "wifi", "wifi-transfer":
             return .wifiTransfer
+
+        case "sleep", "sleep-timer":
+            let rawMinutes = Int(queryValue("minutes") ?? "30") ?? 30
+            let clamped = max(1, min(rawMinutes, 240))
+            return .sleepTimer(minutes: clamped)
 
         case "oauth":
             guard let provider = pathComponents.first, !provider.isEmpty else {
@@ -106,9 +146,10 @@ public enum PlozzDeepLinkRouter {
 
 public extension Notification.Name {
     static let plozzOAuthCallbackReceived = Notification.Name("com.thatcube.plozz.oauthCallbackReceived")
+    static let plozzQuarkShareSaveRequested = Notification.Name("com.thatcube.plozz.quarkShareSaveRequested")
 }
 
-/// Main-actor coordinator holding pending deep-link presentations without stacking sheets.
+/// Main-actor coordinator holding queued deep-link presentations without dropping back-to-back routes.
 @MainActor
 @Observable
 public final class PlozzDeepLinkCoordinator {
@@ -116,6 +157,8 @@ public final class PlozzDeepLinkCoordinator {
 
     public var pendingRoute: PlozzDeepLinkRoute?
     public private(set) var lastOAuthCallbackURL: URL?
+    @ObservationIgnored private var routeQueue: [PlozzDeepLinkRoute] = []
+    private static let maxQueuedRoutes = 8
 
     public init() {}
 
@@ -130,13 +173,31 @@ public final class PlozzDeepLinkCoordinator {
                 userInfo: ["url": url]
             )
         }
-        pendingRoute = route
+        if case let .quarkShareSave(shareURL, passcode) = route {
+            var payload: [String: Any] = [:]
+            if let shareURL { payload["url"] = shareURL }
+            if let passcode { payload["code"] = passcode }
+            NotificationCenter.default.post(
+                name: .plozzQuarkShareSaveRequested,
+                object: nil,
+                userInfo: payload
+            )
+        }
+        if pendingRoute == nil {
+            pendingRoute = route
+        } else {
+            if routeQueue.count >= Self.maxQueuedRoutes {
+                routeQueue.removeFirst()
+            }
+            routeQueue.append(route)
+        }
         return true
     }
 
     public func consumePendingRoute() -> PlozzDeepLinkRoute? {
-        defer { pendingRoute = nil }
-        return pendingRoute
+        guard let current = pendingRoute else { return nil }
+        pendingRoute = routeQueue.isEmpty ? nil : routeQueue.removeFirst()
+        return current
     }
 }
 
@@ -316,8 +377,9 @@ public struct AppDiagnosticsSnapshot: Sendable, Equatable {
     }
 }
 
+@MainActor
 private final class DisplayLinkProxy: NSObject {
-    var onTick: ((CFTimeInterval) -> Void)?
+    var onTick: (@MainActor (CFTimeInterval) -> Void)?
 
     @objc func handleTick(_ link: CADisplayLink) {
         onTick?(link.timestamp)
@@ -348,6 +410,7 @@ private final class DiagnosticsResourceBox: @unchecked Sendable {
     func invalidateAll() {
         lock.lock()
         let link = displayLink
+        let proxy = displayLinkProxy
         let monitor = pathMonitor
         let task = refreshTask
         displayLink = nil
@@ -360,10 +423,16 @@ private final class DiagnosticsResourceBox: @unchecked Sendable {
         monitor?.cancel()
         if let link {
             if Thread.isMainThread {
-                link.invalidate()
+                MainActor.assumeIsolated {
+                    proxy?.onTick = nil
+                    link.invalidate()
+                }
             } else {
                 DispatchQueue.main.async {
-                    link.invalidate()
+                    MainActor.assumeIsolated {
+                        proxy?.onTick = nil
+                        link.invalidate()
+                    }
                 }
             }
         }
@@ -409,10 +478,8 @@ public final class AppDiagnosticsMonitor {
 
         let proxy = DisplayLinkProxy()
         proxy.onTick = { [weak self] timestamp in
-            Task { @MainActor [weak self] in
-                guard let self, self.monitorGeneration == generation else { return }
-                self.recordFrame(at: timestamp)
-            }
+            guard let self, self.monitorGeneration == generation else { return }
+            self.recordFrame(at: timestamp)
         }
         let link = CADisplayLink(target: proxy, selector: #selector(DisplayLinkProxy.handleTick(_:)))
         link.add(to: .main, forMode: .common)
@@ -457,27 +524,47 @@ public final class AppDiagnosticsMonitor {
 
     public func sampleNow() {
         let thermal = AppDiagnosticsSnapshot.thermalDescriptor(for: ProcessInfo.processInfo.thermalState)
+        let memMB = AppDiagnosticsSnapshot.currentMemoryFootprintMB()
+        let hitRate = cacheStats.hitRate()
+        let now = Date()
+        let frameMs = measuredFPS > 0.1 ? (1000.0 / measuredFPS) : 0.0
+        PerformanceTelemetryRingBuffer.shared.append(
+            PerformanceTelemetrySample(
+                timestamp: now.timeIntervalSince1970,
+                fps: measuredFPS,
+                frameTimeMs: frameMs,
+                memoryFootprintMB: memMB,
+                cacheHitRate: hitRate
+            )
+        )
         snapshot = AppDiagnosticsSnapshot(
             fps: measuredFPS,
-            memoryFootprintMB: AppDiagnosticsSnapshot.currentMemoryFootprintMB(),
-            cacheHitRate: cacheStats.hitRate(),
+            memoryFootprintMB: memMB,
+            cacheHitRate: hitRate,
             thermalStateLabel: thermal.label,
             thermalSeverity: thermal.severity,
             networkStatusLabel: networkLabel,
             transports: transportRegistry.snapshot(),
-            sampledAt: Date()
+            sampledAt: now
         )
     }
 
     private func recordFrame(at timestamp: CFTimeInterval) {
+        guard timestamp.isFinite, timestamp > 0 else { return }
         guard lastTickTimestamp > 0 else {
             lastTickTimestamp = timestamp
             return
         }
-        accumulatedFrames += 1
         let delta = timestamp - lastTickTimestamp
+        if delta <= 0 || delta > 5.0 {
+            lastTickTimestamp = timestamp
+            accumulatedFrames = 0
+            return
+        }
+        accumulatedFrames += 1
         if delta >= 0.5 {
-            measuredFPS = Double(accumulatedFrames) / delta
+            let computed = Double(accumulatedFrames) / delta
+            measuredFPS = computed.isFinite ? min(240.0, max(0.0, computed)) : 0.0
             accumulatedFrames = 0
             lastTickTimestamp = timestamp
         }
@@ -496,6 +583,8 @@ public struct DiagnosticsConsoleView: View {
     @State private var cloudReports: [AccountDiagnosticReport] = []
     @State private var isProbingCloud = false
     @State private var offlineTasks: [OfflineDownloadTaskRecord] = []
+    @State private var telemetryExportMessage: String?
+    @State private var memoryReleaseMessage: String?
 
     public init(mode: PresentationMode = .fullPage) {
         self.mode = mode
@@ -547,6 +636,43 @@ public struct DiagnosticsConsoleView: View {
                 LabeledContent("缓存命中率", value: String(format: "%.1f%%", s.cacheHitRate * 100))
                 LabeledContent("设备温控", value: s.thermalStateLabel)
                 LabeledContent("网络状态", value: s.networkStatusLabel)
+                let policySnap = AdaptiveNetworkQualityPolicy.shared.snapshot()
+                LabeledContent("预加载策略", value: "\(policySnap.recommendation.profileLabel) · \(policySnap.recommendation.prefetchChunkCount) 块")
+                let ringSummary = PerformanceTelemetryRingBuffer.shared.summary()
+                if ringSummary.sampleCount > 0 {
+                    LabeledContent("P95 帧耗时", value: String(format: "%.1f ms", ringSummary.p95FrameTimeMs))
+                    LabeledContent("峰值内存", value: String(format: "%.1f MB", ringSummary.peakMemoryMB))
+                }
+                Button("复制诊断 JSON") {
+                    if let data = try? PerformanceTelemetryRingBuffer.shared.exportDiagnosticJSON(),
+                       let json = String(data: data, encoding: .utf8) {
+                        UIPasteboard.general.string = json
+                        telemetryExportMessage = "已复制 \(ringSummary.sampleCount) 条采样到剪贴板"
+                    }
+                }
+                if let telemetryExportMessage {
+                    Text(telemetryExportMessage)
+                        .font(.caption)
+                        .foregroundStyle(.green)
+                }
+                Button("主动释放内存缓存") {
+                    let count = MemoryPressureCoordinator.shared.trigger(level: .warning)
+                    memoryReleaseMessage = "已通知 \(count) 个缓存模块释放内存"
+                }
+                if let memoryReleaseMessage {
+                    Text(memoryReleaseMessage)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Section("运行时特性开关") {
+                ForEach(PlozzFeatureFlag.allCases) { flag in
+                    Toggle(flag.displayName, isOn: Binding(
+                        get: { FeatureFlagRegistry.shared.isEnabled(flag) },
+                        set: { FeatureFlagRegistry.shared.setEnabled($0, for: flag) }
+                    ))
+                }
             }
 
             Section("传输协议状态 (\(s.transports.count))") {
@@ -661,12 +787,14 @@ public struct DiagnosticsConsoleView: View {
 /// Lightweight settings/sheet editor for custom AI subtitle terminology overrides (`AISubtitleGlossaryStore`).
 public struct AISubtitleGlossarySettingsView: View {
     @ObservedObject private var store: AISubtitleGlossaryStore
+    private let embedsNavigationTitle: Bool
     @State private var sourceTerm = ""
     @State private var replacement = ""
     @State private var scope: AISubtitleGlossaryScope = .both
 
-    public init(store: AISubtitleGlossaryStore? = nil) {
+    public init(store: AISubtitleGlossaryStore? = nil, embedsNavigationTitle: Bool = true) {
         self.store = store ?? .shared
+        self.embedsNavigationTitle = embedsNavigationTitle
     }
 
     public var body: some View {
@@ -716,14 +844,18 @@ public struct AISubtitleGlossarySettingsView: View {
                         }
                     }
                     .onDelete { offsets in
-                        for index in offsets where index < store.entries.count {
-                            store.remove(id: store.entries[index].id)
+                        let idsToRemove = offsets.compactMap { index -> UUID? in
+                            guard index >= 0 && index < store.entries.count else { return nil }
+                            return store.entries[index].id
+                        }
+                        for id in idsToRemove {
+                            store.remove(id: id)
                         }
                     }
                 }
             }
         }
-        .navigationTitle("AI 术语词典")
+        .navigationTitle(embedsNavigationTitle ? "AI 术语词典" : "播放增强")
     }
 }
 
@@ -734,21 +866,23 @@ public final class AudioEqualizerPreferencesStore {
     public static let shared = AudioEqualizerPreferencesStore()
 
     private static let storageKey = "plozz.pm.audio_eq.v1"
+    @ObservationIgnored private let defaults: UserDefaults
 
     public var config: AudioEqualizerConfig {
         didSet {
             engine.updateConfig(config)
             if let data = try? JSONEncoder().encode(config) {
-                UserDefaults.standard.set(data, forKey: Self.storageKey)
+                defaults.set(data, forKey: Self.storageKey)
             }
         }
     }
 
     @ObservationIgnored public let engine: AudioEqualizerEngine
 
-    public init() {
+    public init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
         let loaded: AudioEqualizerConfig
-        if let data = UserDefaults.standard.data(forKey: Self.storageKey),
+        if let data = defaults.data(forKey: Self.storageKey),
            let decoded = try? JSONDecoder().decode(AudioEqualizerConfig.self, from: data) {
             loaded = decoded
         } else {
@@ -773,9 +907,12 @@ public final class AudioEqualizerPreferencesStore {
 
 /// Interactive 5-band Audio Equalizer editor for Settings and Player Tools.
 public struct AudioEqualizerSettingsView: View {
+    private let embedsNavigationTitle: Bool
     @State private var store = AudioEqualizerPreferencesStore.shared
 
-    public init() {}
+    public init(embedsNavigationTitle: Bool = true) {
+        self.embedsNavigationTitle = embedsNavigationTitle
+    }
 
     public var body: some View {
         List {
@@ -823,7 +960,7 @@ public struct AudioEqualizerSettingsView: View {
                 }
             }
         }
-        .navigationTitle("音频均衡器")
+        .navigationTitle(embedsNavigationTitle ? "音频均衡器" : "播放增强")
     }
 }
 
@@ -903,9 +1040,9 @@ public struct PlozziOSPlayerToolsSheet: View {
                     case .heatmap:
                         heatmapSection
                     case .equalizer:
-                        AudioEqualizerSettingsView()
+                        AudioEqualizerSettingsView(embedsNavigationTitle: false)
                     case .glossary:
-                        AISubtitleGlossarySettingsView()
+                        AISubtitleGlossarySettingsView(embedsNavigationTitle: false)
                     case .timerAndLoop:
                         timerLoopAndNoteSection
                     }

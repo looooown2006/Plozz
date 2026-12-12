@@ -1,5 +1,178 @@
 import Foundation
+import CryptoKit
 import MediaTransportCore
+
+// MARK: - L2 Persistent Disk Chunk Cache (N010, 100x Perf)
+
+/// Snapshot of L1/L2 cache hit rates and byte counts for `CloudDriveRangeByteSource`.
+public struct RangeByteSourceMetrics: Hashable, Sendable {
+    public let l1Hits: Int
+    public let l2Hits: Int
+    public let networkFetches: Int
+    public let bytesServed: Int64
+    public let bytesDownloaded: Int64
+
+    public init(
+        l1Hits: Int,
+        l2Hits: Int,
+        networkFetches: Int,
+        bytesServed: Int64,
+        bytesDownloaded: Int64
+    ) {
+        self.l1Hits = l1Hits
+        self.l2Hits = l2Hits
+        self.networkFetches = networkFetches
+        self.bytesServed = bytesServed
+        self.bytesDownloaded = bytesDownloaded
+    }
+
+    public var cacheHitRatio: Double {
+        let total = l1Hits + l2Hits + networkFetches
+        guard total > 0 else { return 0 }
+        return Double(l1Hits + l2Hits) / Double(total)
+    }
+}
+
+/// Persistent disk-backed L2 chunk cache using memory-mapped (`mappedIfSafe`) reads and O(1) LRU quota eviction.
+///
+/// Survives seek eviction and player restarts, turning repeat MKV/MP4 header + cluster reads into sub-millisecond
+/// local mmap hits with zero network round-trips.
+public actor CloudDriveL2DiskChunkCache {
+    public static let shared = CloudDriveL2DiskChunkCache()
+
+    private struct DiskEntry {
+        let key: String
+        let fileURL: URL
+        let byteCount: Int
+        var lastAccessTick: UInt64
+    }
+
+    private let directoryURL: URL
+    private let maxDiskBytes: Int
+    private var entries: [String: DiskEntry] = [:]
+    private var totalBytes: Int = 0
+    private var tick: UInt64 = 0
+    private var hydrated = false
+
+    public init(
+        directoryURL: URL? = nil,
+        maxDiskBytes: Int = 256 * 1024 * 1024
+    ) {
+        if let directoryURL {
+            self.directoryURL = directoryURL
+        } else {
+            let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+                ?? FileManager.default.temporaryDirectory
+            self.directoryURL = caches.appendingPathComponent("PlozzCloudChunkCache", isDirectory: true)
+        }
+        self.maxDiskBytes = max(4 * 1024 * 1024, maxDiskBytes)
+    }
+
+    /// Reads a cached chunk using `Data(contentsOf:options:.mappedIfSafe)` for near-zero-copy mmap access.
+    public func readChunk(namespace: String, chunkIndex: Int64, chunkSize: Int) -> Data? {
+        hydrateIfNeeded()
+        let key = Self.makeKey(namespace: namespace, chunkIndex: chunkIndex, chunkSize: chunkSize)
+        guard var entry = entries[key] else { return nil }
+        guard let data = try? Data(contentsOf: entry.fileURL, options: [.mappedIfSafe]) else {
+            entries.removeValue(forKey: key)
+            totalBytes = max(0, totalBytes - entry.byteCount)
+            return nil
+        }
+        tick &+= 1
+        entry.lastAccessTick = tick
+        entries[key] = entry
+        return data
+    }
+
+    /// Writes a chunk atomically to disk and enforces the `maxDiskBytes` LRU budget.
+    public func writeChunk(_ data: Data, namespace: String, chunkIndex: Int64, chunkSize: Int) {
+        guard !data.isEmpty, data.count <= maxDiskBytes / 2 else { return }
+        hydrateIfNeeded()
+        try? FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
+
+        let key = Self.makeKey(namespace: namespace, chunkIndex: chunkIndex, chunkSize: chunkSize)
+        let fileURL = directoryURL.appendingPathComponent("\(key).chk")
+        do {
+            try data.write(to: fileURL, options: .atomic)
+        } catch {
+            return
+        }
+
+        if let existing = entries[key] {
+            totalBytes = max(0, totalBytes - existing.byteCount)
+        }
+        tick &+= 1
+        entries[key] = DiskEntry(key: key, fileURL: fileURL, byteCount: data.count, lastAccessTick: tick)
+        totalBytes += data.count
+        enforceQuota()
+    }
+
+    /// Removes all cached chunks from disk and resets counters.
+    public func clear() {
+        entries.removeAll()
+        totalBytes = 0
+        hydrated = true
+        try? FileManager.default.removeItem(at: directoryURL)
+    }
+
+    public func currentDiskBytes() -> Int {
+        hydrateIfNeeded()
+        return totalBytes
+    }
+
+    public func cachedChunkCount() -> Int {
+        hydrateIfNeeded()
+        return entries.count
+    }
+
+    private func hydrateIfNeeded() {
+        guard !hydrated else { return }
+        hydrated = true
+        guard let urls = try? FileManager.default.contentsOfDirectory(
+            at: directoryURL,
+            includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return
+        }
+        var discovered: [(url: URL, size: Int, mtime: Date)] = []
+        for url in urls where url.pathExtension == "chk" {
+            let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+            let size = values?.fileSize ?? 0
+            let mtime = values?.contentModificationDate ?? .distantPast
+            if size > 0 {
+                discovered.append((url, size, mtime))
+            }
+        }
+        discovered.sort { $0.mtime < $1.mtime }
+        for item in discovered {
+            let key = item.url.deletingPathExtension().lastPathComponent
+            tick &+= 1
+            entries[key] = DiskEntry(key: key, fileURL: item.url, byteCount: item.size, lastAccessTick: tick)
+            totalBytes += item.size
+        }
+        enforceQuota()
+    }
+
+    private func enforceQuota() {
+        guard totalBytes > maxDiskBytes else { return }
+        let sortedByAge = entries.values.sorted { $0.lastAccessTick < $1.lastAccessTick }
+        for entry in sortedByAge {
+            guard totalBytes > maxDiskBytes else { break }
+            entries.removeValue(forKey: entry.key)
+            totalBytes = max(0, totalBytes - entry.byteCount)
+            try? FileManager.default.removeItem(at: entry.fileURL)
+        }
+    }
+
+    private static func makeKey(namespace: String, chunkIndex: Int64, chunkSize: Int) -> String {
+        let digest = SHA256.hash(data: Data("\(namespace)|\(chunkSize)".utf8))
+        let prefix = digest.prefix(10).map { String(format: "%02x", $0) }.joined()
+        return "\(prefix)_\(chunkIndex)"
+    }
+}
+
+// MARK: - Zero-Copy Pinned Buffer & O(1) L1 LRU Cache
 
 /// Immutable pinned memory buffer enabling O(1) zero-copy `Data` slices with `startIndex == 0`.
 private final class PinnedChunkBuffer: @unchecked Sendable {
@@ -34,6 +207,10 @@ private final class PinnedChunkBuffer: @unchecked Sendable {
         return Data(bytesNoCopy: ptr, count: length, deallocator: .custom { _, _ in
             _ = owner
         })
+    }
+
+    func rawData() -> Data {
+        backing as Data
     }
 }
 
@@ -101,7 +278,6 @@ private struct O1ChunkLRUCache {
     private mutating func moveToHead(_ key: Int64) {
         guard head != key, var node = nodes[key] else { return }
 
-        // Detach node
         if let prevKey = node.prev, var prevNode = nodes[prevKey] {
             prevNode.next = node.next
             nodes[prevKey] = prevNode
@@ -114,7 +290,6 @@ private struct O1ChunkLRUCache {
             tail = node.prev
         }
 
-        // Attach at head
         node.prev = nil
         node.next = head
         if let currentHead = head, var headNode = nodes[currentHead] {
@@ -140,32 +315,48 @@ private struct O1ChunkLRUCache {
     }
 }
 
+// MARK: - CloudDriveRangeByteSource
+
 /// High-performance HTTP Range random-access byte source backed by a refreshable cloud download link.
 ///
 /// Architecture:
-/// - **O(1) LRU Chunk Cache**: fixed-size aligned chunks indexed via dictionary + doubly-linked list
-///   eliminating thrashing during MKV/MP4 header + Cues + cluster seeks.
-/// - **Zero-Copy Slice Returns**: `PinnedChunkBuffer` returns `Data(bytesNoCopy:)` slices with `startIndex == 0`
-///   for single-chunk reads without allocating or copying chunk bytes.
-/// - **Single-Flight Coalesced Fetching**: concurrent demand reads and background prefetches targeting
-///   the same chunk share a single HTTP Range request.
-/// - **Adaptive Parallel Prefetch Window**: scales lookahead from 1 up to `maxPrefetchChunks` (default 4)
-///   during sustained sequential reads, resetting immediately to 1 on random seeks.
-/// - **Single-Flight Link Auto-Refresh**: coalesces concurrent 401/403/410 or near-expiry `dlink` refreshes.
+/// - **L1 O(1) Memory LRU Cache + L2 Persistent Disk mmap Cache**: zero-copy slices for single-chunk reads
+///   and instant disk reuse across seeks/restarts.
+/// - **Cancellation-Safe Single-Flight Coalescing**: reference-counted chunk flights cancel promptly when all waiters cancel (B011).
+/// - **Adaptive Parallel Prefetch Window**: scales lookahead from 1 up to `maxPrefetchChunks` during sequential reads.
+/// - **Generation-Guarded Single-Flight Link Refresh**: prevents 401/403 refresh storms (B013).
+/// - **Trusted Redirect Header Preservation**: keeps `Cookie`, `Referer`, `User-Agent`, `Range` across Quark & Baidu 302 CDN hops (B002).
 public final class CloudDriveRangeByteSource: MediaTransportByteSource, @unchecked Sendable {
     public let byteSize: Int64
     public var preferredReadSize: Int { chunkSize }
-    public var supportsPersistentByteReuse: Bool { false }
+    public var supportsPersistentByteReuse: Bool { l2DiskCache != nil }
+
+    private struct ChunkFlight {
+        let id: UUID
+        let task: Task<PinnedChunkBuffer, Error>
+        var waiterCount: Int
+    }
+
+    private struct PrefetchFlight {
+        let id: UUID
+        let task: Task<Void, Never>
+    }
 
     private struct State {
         var currentDescriptor: CloudDriveDownloadDescriptor
+        var descriptorGeneration: UInt64 = 0
         var cache: O1ChunkLRUCache
-        var inFlightChunks: [Int64: Task<PinnedChunkBuffer, Error>] = [:]
-        var prefetchTasks: [Int64: Task<Void, Never>] = [:]
+        var inFlightChunks: [Int64: ChunkFlight] = [:]
+        var prefetchTasks: [Int64: PrefetchFlight] = [:]
         var inFlightRefreshTask: Task<CloudDriveDownloadDescriptor, Error>?
         var lastReadEnd: Int64 = -1
         var sequentialStreak: Int = 0
         var isClosed: Bool = false
+        var l1Hits: Int = 0
+        var l2Hits: Int = 0
+        var networkFetches: Int = 0
+        var bytesServed: Int64 = 0
+        var bytesDownloaded: Int64 = 0
     }
 
     private let session: URLSession
@@ -173,6 +364,8 @@ public final class CloudDriveRangeByteSource: MediaTransportByteSource, @uncheck
     private let retryPolicy: CloudDriveRetryPolicy
     private let chunkSize: Int
     private let maxPrefetchChunks: Int
+    private let l2DiskCache: CloudDriveL2DiskChunkCache?
+    private let l2CacheNamespace: String
     private let stateLock = NSLock()
     private var state: State
 
@@ -183,6 +376,8 @@ public final class CloudDriveRangeByteSource: MediaTransportByteSource, @uncheck
         maxCachedChunks: Int = 16,
         maxPrefetchChunks: Int = 4,
         retryPolicy: CloudDriveRetryPolicy = .default,
+        l2DiskCache: CloudDriveL2DiskChunkCache? = nil,
+        l2CacheNamespace: String? = nil,
         refreshDescriptor: @escaping @Sendable () async throws -> CloudDriveDownloadDescriptor
     ) {
         let clampedChunk = max(64 * 1024, min(8 * 1024 * 1024, chunkSize))
@@ -192,6 +387,9 @@ public final class CloudDriveRangeByteSource: MediaTransportByteSource, @uncheck
         self.maxPrefetchChunks = max(0, min(clampedCache / 2, maxPrefetchChunks))
         self.session = session
         self.retryPolicy = retryPolicy
+        self.l2DiskCache = l2DiskCache
+        let etagPart = initialDescriptor.etag ?? "noetag"
+        self.l2CacheNamespace = l2CacheNamespace ?? "\(initialDescriptor.url.host ?? "cloud")|\(initialDescriptor.byteSize)|\(etagPart)"
         self.refreshDescriptor = refreshDescriptor
         self.state = State(
             currentDescriptor: initialDescriptor,
@@ -201,8 +399,8 @@ public final class CloudDriveRangeByteSource: MediaTransportByteSource, @uncheck
 
     deinit {
         let (chunks, prefetches, refresh) = stateLock.withLock {
-            let c = Array(state.inFlightChunks.values)
-            let p = Array(state.prefetchTasks.values)
+            let c = state.inFlightChunks.values.map(\.task)
+            let p = state.prefetchTasks.values.map(\.task)
             let r = state.inFlightRefreshTask
             state.inFlightChunks.removeAll()
             state.prefetchTasks.removeAll()
@@ -214,6 +412,19 @@ public final class CloudDriveRangeByteSource: MediaTransportByteSource, @uncheck
         chunks.forEach { $0.cancel() }
         prefetches.forEach { $0.cancel() }
         refresh?.cancel()
+    }
+
+    /// Returns current L1/L2 cache hit & throughput telemetry.
+    public func metrics() -> RangeByteSourceMetrics {
+        stateLock.withLock {
+            RangeByteSourceMetrics(
+                l1Hits: state.l1Hits,
+                l2Hits: state.l2Hits,
+                networkFetches: state.networkFetches,
+                bytesServed: state.bytesServed,
+                bytesDownloaded: state.bytesDownloaded
+            )
+        }
     }
 
     public func read(at offset: Int64, length: Int) async throws -> Data {
@@ -241,36 +452,48 @@ public final class CloudDriveRangeByteSource: MediaTransportByteSource, @uncheck
         let lastByte = offset + Int64(effectiveLength) - 1
         let lastChunk = lastByte / chunkSize64
 
-        // Update sequential-read detector & compute adaptive prefetch window.
         let prefetchWindow = updateSequentialStateAndPrefetchWindow(
             offset: offset,
             readEnd: offset + Int64(effectiveLength),
             lastChunk: lastChunk
         )
 
-        // Single-chunk fast path: zero-copy slice directly from O(1) LRU cache or coalesced fetch.
         if firstChunk == lastChunk {
             let buffer = try await loadChunk(index: firstChunk)
             schedulePrefetch(afterChunk: lastChunk, window: prefetchWindow)
             let localOffset = Int(offset - firstChunk * chunkSize64)
             guard localOffset < buffer.count else { return Data() }
             let available = min(effectiveLength, buffer.count - localOffset)
-            return buffer.zeroCopySlice(offset: localOffset, length: available)
+            let slice = buffer.zeroCopySlice(offset: localOffset, length: available)
+            stateLock.withLock { state.bytesServed += Int64(slice.count) }
+            return slice
         }
 
-        // Multi-chunk read: fetch required chunks concurrently via single-flight coalescing.
         let chunkIndices = Array(firstChunk...lastChunk)
+        let maxConcurrent = max(2, min(chunkIndices.count, max(4, maxPrefetchChunks * 2)))
         let buffers = try await withThrowingTaskGroup(of: (Int64, PinnedChunkBuffer).self) { group in
-            for idx in chunkIndices {
+            var map: [Int64: PinnedChunkBuffer] = [:]
+            map.reserveCapacity(chunkIndices.count)
+            var nextIdx = 0
+
+            while nextIdx < maxConcurrent {
+                let idx = chunkIndices[nextIdx]
+                nextIdx += 1
                 group.addTask {
                     let buf = try await self.loadChunk(index: idx)
                     return (idx, buf)
                 }
             }
-            var map: [Int64: PinnedChunkBuffer] = [:]
-            map.reserveCapacity(chunkIndices.count)
             for try await (idx, buf) in group {
                 map[idx] = buf
+                if nextIdx < chunkIndices.count {
+                    let nextChunk = chunkIndices[nextIdx]
+                    nextIdx += 1
+                    group.addTask {
+                        let nextBuf = try await self.loadChunk(index: nextChunk)
+                        return (nextChunk, nextBuf)
+                    }
+                }
             }
             return map
         }
@@ -291,9 +514,10 @@ public final class CloudDriveRangeByteSource: MediaTransportByteSource, @uncheck
             assembled.append(buf.zeroCopySlice(offset: localStart, length: wanted))
             cursor += Int64(wanted)
             if buf.count < chunkSize {
-                break // Reached short/EOF chunk
+                break
             }
         }
+        stateLock.withLock { state.bytesServed += Int64(assembled.count) }
         return assembled
     }
 
@@ -301,8 +525,8 @@ public final class CloudDriveRangeByteSource: MediaTransportByteSource, @uncheck
         let (chunks, prefetches, refresh) = stateLock.withLock {
             state.isClosed = true
             state.cache.removeAll()
-            let c = Array(state.inFlightChunks.values)
-            let p = Array(state.prefetchTasks.values)
+            let c = state.inFlightChunks.values.map(\.task)
+            let p = state.prefetchTasks.values.map(\.task)
             let r = state.inFlightRefreshTask
             state.inFlightChunks.removeAll()
             state.prefetchTasks.removeAll()
@@ -314,43 +538,91 @@ public final class CloudDriveRangeByteSource: MediaTransportByteSource, @uncheck
         refresh?.cancel()
     }
 
-    // MARK: - Chunk loading & single-flight coalescing
+    // MARK: - Chunk loading & cancellation-safe single-flight coalescing
 
     private func loadChunk(index: Int64) async throws -> PinnedChunkBuffer {
         try Task.checkCancellation()
-        let taskOrHit: Result<PinnedChunkBuffer, Task<PinnedChunkBuffer, Error>> = try stateLock.withLock {
+
+        enum LookupResult {
+            case hit(PinnedChunkBuffer)
+            case flight(id: UUID, task: Task<PinnedChunkBuffer, Error>)
+        }
+
+        let lookup: LookupResult = try stateLock.withLock {
             guard !state.isClosed else {
                 throw MediaTransportError.cancelled
             }
             if let hit = state.cache.get(index) {
-                return .success(hit)
+                state.l1Hits += 1
+                return .hit(hit)
             }
-            if let existing = state.inFlightChunks[index] {
-                return .failure(existing)
+            if var existing = state.inFlightChunks[index] {
+                existing.waiterCount += 1
+                state.inFlightChunks[index] = existing
+                return .flight(id: existing.id, task: existing.task)
             }
+            let flightID = UUID()
             let fetchTask = Task<PinnedChunkBuffer, Error> {
-                try await self.fetchAndCacheChunk(index: index)
+                try await self.fetchAndCacheChunk(index: index, flightID: flightID)
             }
-            state.inFlightChunks[index] = fetchTask
-            return .failure(fetchTask)
+            state.inFlightChunks[index] = ChunkFlight(id: flightID, task: fetchTask, waiterCount: 1)
+            return .flight(id: flightID, task: fetchTask)
         }
 
-        switch taskOrHit {
-        case .success(let buffer):
+        switch lookup {
+        case .hit(let buffer):
             return buffer
-        case .failure(let task):
+        case .flight(let flightID, let task):
+            let releaseGate = ChunkWaiterReleaseGate()
             do {
-                return try await task.value
-            } catch is CancellationError {
-                throw MediaTransportError.cancelled
+                let value = try await withTaskCancellationHandler {
+                    try await task.value
+                } onCancel: {
+                    if releaseGate.tryMarkReleased() {
+                        self.releaseChunkWaiter(index: index, flightID: flightID, cancelled: true)
+                    }
+                }
+                if releaseGate.tryMarkReleased() {
+                    releaseChunkWaiter(index: index, flightID: flightID, cancelled: false)
+                }
+                if Task.isCancelled {
+                    throw MediaTransportError.cancelled
+                }
+                return value
+            } catch {
+                if releaseGate.tryMarkReleased() {
+                    releaseChunkWaiter(index: index, flightID: flightID, cancelled: error is CancellationError)
+                }
+                if error is CancellationError {
+                    throw MediaTransportError.cancelled
+                }
+                throw error
             }
         }
     }
 
-    private func fetchAndCacheChunk(index: Int64) async throws -> PinnedChunkBuffer {
+    private func releaseChunkWaiter(index: Int64, flightID: UUID, cancelled: Bool) {
+        let taskToCancel: Task<PinnedChunkBuffer, Error>? = stateLock.withLock {
+            guard var flight = state.inFlightChunks[index], flight.id == flightID else { return nil }
+            flight.waiterCount -= 1
+            if flight.waiterCount <= 0 {
+                state.inFlightChunks.removeValue(forKey: index)
+                return cancelled ? flight.task : nil
+            } else {
+                state.inFlightChunks[index] = flight
+                return nil
+            }
+        }
+        taskToCancel?.cancel()
+    }
+
+    private func fetchAndCacheChunk(index: Int64, flightID: UUID) async throws -> PinnedChunkBuffer {
         defer {
             stateLock.withLock {
-                state.inFlightChunks.removeValue(forKey: index)
+                // Only remove the in-flight entry if it still matches this flightID (fixes B012).
+                if state.inFlightChunks[index]?.id == flightID {
+                    state.inFlightChunks.removeValue(forKey: index)
+                }
             }
         }
 
@@ -364,10 +636,27 @@ public final class CloudDriveRangeByteSource: MediaTransportByteSource, @uncheck
         } else {
             end = start + Int64(chunkSize) - 1
         }
+        let expectedLen = Int(max(0, end - start + 1))
 
-        var descriptor = stateLock.withLock { state.currentDescriptor }
+        // L2 disk cache check before hitting the network (N010).
+        if let l2 = l2DiskCache,
+           let diskData = await l2.readChunk(namespace: l2CacheNamespace, chunkIndex: index, chunkSize: chunkSize),
+           diskData.count == expectedLen || (byteSize == 0 && !diskData.isEmpty) {
+            let pinned = PinnedChunkBuffer(diskData)
+            stateLock.withLock {
+                state.l2Hits += 1
+                if !state.isClosed && pinned.count > 0 {
+                    state.cache.put(index, value: pinned)
+                }
+            }
+            return pinned
+        }
+
+        var (descriptor, generation) = stateLock.withLock {
+            (state.currentDescriptor, state.descriptorGeneration)
+        }
         if descriptor.isNearExpiry(leadTime: 30) {
-            descriptor = try await coalescedRefreshDescriptor()
+            (descriptor, generation) = try await coalescedRefreshDescriptor(failedGeneration: generation)
         }
 
         let fetched: Data
@@ -375,7 +664,7 @@ public final class CloudDriveRangeByteSource: MediaTransportByteSource, @uncheck
             fetched = try await performRangeRequestWithRetry(descriptor: descriptor, start: start, end: end)
         } catch let error as MediaTransportError {
             if case .authentication = error {
-                let refreshed = try await coalescedRefreshDescriptor()
+                let (refreshed, _) = try await coalescedRefreshDescriptor(failedGeneration: generation)
                 fetched = try await performRangeRequestWithRetry(descriptor: refreshed, start: start, end: end)
             } else {
                 throw error
@@ -384,8 +673,19 @@ public final class CloudDriveRangeByteSource: MediaTransportByteSource, @uncheck
 
         let pinned = PinnedChunkBuffer(fetched)
         stateLock.withLock {
+            state.networkFetches += 1
+            state.bytesDownloaded += Int64(pinned.count)
             if !state.isClosed && pinned.count > 0 {
                 state.cache.put(index, value: pinned)
+            }
+        }
+
+        if let l2 = l2DiskCache, pinned.count > 0 {
+            let ns = l2CacheNamespace
+            let size = chunkSize
+            let copyForDisk = fetched
+            Task(priority: .utility) {
+                await l2.writeChunk(copyForDisk, namespace: ns, chunkIndex: index, chunkSize: size)
             }
         }
         return pinned
@@ -408,11 +708,10 @@ public final class CloudDriveRangeByteSource: MediaTransportByteSource, @uncheck
             if isSequential {
                 state.sequentialStreak = min(16, state.sequentialStreak + 1)
             } else {
-                // Random seek detected: reset streak and cancel stale prefetch tasks outside new neighborhood.
                 state.sequentialStreak = 0
                 let keepRange = lastChunk...(lastChunk + Int64(maxPrefetchChunks))
-                for (chunkIdx, task) in state.prefetchTasks where !keepRange.contains(chunkIdx) {
-                    task.cancel()
+                for (chunkIdx, flight) in state.prefetchTasks where !keepRange.contains(chunkIdx) {
+                    flight.task.cancel()
                     state.prefetchTasks.removeValue(forKey: chunkIdx)
                 }
             }
@@ -437,43 +736,49 @@ public final class CloudDriveRangeByteSource: MediaTransportByteSource, @uncheck
             if let totalChunks, targetChunk >= totalChunks {
                 break
             }
-            let shouldSpawn: Bool = stateLock.withLock {
-                guard !state.isClosed else { return false }
-                if state.cache.peek(targetChunk) || state.inFlightChunks[targetChunk] != nil || state.prefetchTasks[targetChunk] != nil {
-                    return false
-                }
-                return true
-            }
-            guard shouldSpawn else { continue }
-
-            let task = Task(priority: .utility) { [weak self] in
-                guard let self else { return }
-                defer {
-                    self.stateLock.withLock {
-                        self.state.prefetchTasks.removeValue(forKey: targetChunk)
-                    }
-                }
-                _ = try? await self.loadChunk(index: targetChunk)
-            }
+            // Check eligibility, create task, and register atomically in a single lock acquisition (fixes Codex prefetch race).
             stateLock.withLock {
-                if !state.isClosed {
-                    state.prefetchTasks[targetChunk] = task
-                } else {
-                    task.cancel()
+                guard !state.isClosed else { return }
+                if state.cache.peek(targetChunk) || state.inFlightChunks[targetChunk] != nil || state.prefetchTasks[targetChunk] != nil {
+                    return
                 }
+                let prefetchID = UUID()
+                let task = Task(priority: .utility) { [weak self] in
+                    guard let self else { return }
+                    defer {
+                        self.stateLock.withLock {
+                            if self.state.prefetchTasks[targetChunk]?.id == prefetchID {
+                                self.state.prefetchTasks.removeValue(forKey: targetChunk)
+                            }
+                        }
+                    }
+                    _ = try? await self.loadChunk(index: targetChunk)
+                }
+                state.prefetchTasks[targetChunk] = PrefetchFlight(id: prefetchID, task: task)
             }
         }
     }
 
-    // MARK: - Single-flight descriptor refresh
+    // MARK: - Generation-guarded single-flight descriptor refresh (fixes B013)
 
-    private func coalescedRefreshDescriptor() async throws -> CloudDriveDownloadDescriptor {
-        let task: Task<CloudDriveDownloadDescriptor, Error> = try stateLock.withLock {
+    private func coalescedRefreshDescriptor(
+        failedGeneration: UInt64
+    ) async throws -> (CloudDriveDownloadDescriptor, UInt64) {
+        enum RefreshAction {
+            case alreadyRefreshed(CloudDriveDownloadDescriptor, UInt64)
+            case awaitTask(Task<CloudDriveDownloadDescriptor, Error>)
+        }
+
+        let action: RefreshAction = try stateLock.withLock {
             guard !state.isClosed else {
                 throw MediaTransportError.cancelled
             }
+            // Another concurrent chunk already refreshed the descriptor past `failedGeneration`.
+            if state.descriptorGeneration > failedGeneration && !state.currentDescriptor.isNearExpiry(leadTime: 15) {
+                return .alreadyRefreshed(state.currentDescriptor, state.descriptorGeneration)
+            }
             if let existing = state.inFlightRefreshTask {
-                return existing
+                return .awaitTask(existing)
             }
             let refreshFn = self.refreshDescriptor
             let newTask = Task<CloudDriveDownloadDescriptor, Error> {
@@ -481,22 +786,30 @@ public final class CloudDriveRangeByteSource: MediaTransportByteSource, @uncheck
                 self.stateLock.withLock {
                     if !self.state.isClosed {
                         self.state.currentDescriptor = refreshed
+                        self.state.descriptorGeneration &+= 1
                     }
                 }
                 return refreshed
             }
             state.inFlightRefreshTask = newTask
-            return newTask
+            return .awaitTask(newTask)
         }
 
-        defer {
-            stateLock.withLock {
-                if state.inFlightRefreshTask == task {
-                    state.inFlightRefreshTask = nil
+        switch action {
+        case .alreadyRefreshed(let desc, let gen):
+            return (desc, gen)
+        case .awaitTask(let task):
+            defer {
+                stateLock.withLock {
+                    if state.inFlightRefreshTask == task {
+                        state.inFlightRefreshTask = nil
+                    }
                 }
             }
+            let refreshed = try await task.value
+            let gen = stateLock.withLock { state.descriptorGeneration }
+            return (refreshed, gen)
         }
-        return try await task.value
     }
 
     // MARK: - HTTP Range execution with retry & Content-Range safety
@@ -549,22 +862,28 @@ public final class CloudDriveRangeByteSource: MediaTransportByteSource, @uncheck
             request.setValue(value, forHTTPHeaderField: key)
         }
         request.setValue("bytes=\(start)-\(end)", forHTTPHeaderField: "Range")
+        if let etag = descriptor.etag, etag.hasPrefix("\""), etag.hasSuffix("\"") {
+            request.setValue(etag, forHTTPHeaderField: "If-Range")
+        }
 
         let expectedMaxLen = Int(min(Int64(Int.max), max(0, end - start + 1)))
-        // Bound total buffered bytes before response completion to prevent OOM when an origin ignores Range and sends HTTP 200 for a huge movie.
         let hardByteCap = max(expectedMaxLen, min(32 * 1024 * 1024, Int(min(Int64(Int.max), start + Int64(expectedMaxLen)))))
-        let (data, http) = try await BoundedRangeTaskRunner.fetch(
+        let result = try await BoundedRangeTaskRunner.fetchWithTiming(
             request: request,
             session: session,
             requestedStart: start,
             expectedLength: expectedMaxLen,
             hardByteCap: hardByteCap
         )
+        let data = result.data
+        let http = result.response
 
         switch http.statusCode {
         case 206:
-            if let contentRange = http.value(forHTTPHeaderField: "Content-Range"),
-               let parsed = Self.parseContentRange(contentRange) {
+            if let contentRange = http.value(forHTTPHeaderField: "Content-Range") {
+                guard let parsed = Self.parseContentRange(contentRange) else {
+                    throw MediaTransportError.protocolViolation(reason: "malformed Content-Range header")
+                }
                 guard parsed.start == start else {
                     throw MediaTransportError.protocolViolation(reason: "mismatched Content-Range start \(parsed.start) != \(start)")
                 }
@@ -572,8 +891,13 @@ public final class CloudDriveRangeByteSource: MediaTransportByteSource, @uncheck
                     throw MediaTransportError.sourceChanged(reason: "remote size changed from \(byteSize) to \(total)")
                 }
                 let expectedRangeBytes = Int(min(Int64(Int.max), max(0, parsed.end - parsed.start + 1)))
-                if data.count < expectedRangeBytes {
-                    throw MediaTransportError.protocolViolation(reason: "truncated 206 body (\(data.count) < \(expectedRangeBytes))")
+                // Reject short non-final 206 chunks so partial data never pollutes the LRU cache.
+                let isFinalChunk = (byteSize > 0 && parsed.end + 1 >= byteSize) || (parsed.total.map { parsed.end + 1 >= $0 } ?? false)
+                if !isFinalChunk && parsed.end < end {
+                    throw MediaTransportError.protocolViolation(reason: "short non-final 206 Content-Range end \(parsed.end) < \(end)")
+                }
+                if data.count < min(expectedRangeBytes, expectedMaxLen) {
+                    throw MediaTransportError.protocolViolation(reason: "truncated 206 body (\(data.count) < \(min(expectedRangeBytes, expectedMaxLen)))")
                 }
             }
             if data.count <= expectedMaxLen {
@@ -611,7 +935,6 @@ public final class CloudDriveRangeByteSource: MediaTransportByteSource, @uncheck
     }
 
     private static func parseContentRange(_ header: String) -> ParsedContentRange? {
-        // Expected format: "bytes <start>-<end>/<total>" or "bytes <start>-<end>/*"
         let trimmed = header.trimmingCharacters(in: .whitespaces)
         guard trimmed.lowercased().hasPrefix("bytes ") else { return nil }
         let rest = trimmed.dropFirst(6).trimmingCharacters(in: .whitespaces)
@@ -630,33 +953,61 @@ public final class CloudDriveRangeByteSource: MediaTransportByteSource, @uncheck
     }
 }
 
-/// Native `URLSessionDataDelegate` runner that inspects HTTP status/Content-Length before buffering
-/// and aborts oversized HTTP 200 responses immediately so an origin ignoring `Range` can never cause OOM.
-private final class BoundedRangeTaskRunner: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+private final class ChunkWaiterReleaseGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var released = false
+
+    func tryMarkReleased() -> Bool {
+        lock.withLock {
+            guard !released else { return false }
+            released = true
+            return true
+        }
+    }
+}
+
+// MARK: - BoundedRangeTaskRunner (Internal, Shared with StorageDiagnosticsService)
+
+struct BoundedRangeFetchResult: Sendable {
+    let data: Data
+    let response: HTTPURLResponse
+    let ttfbSeconds: TimeInterval
+    let totalSeconds: TimeInterval
+}
+
+/// Native `URLSessionDataDelegate` runner that inspects HTTP status/Content-Length before buffering,
+/// preserves trusted redirect headers (`Cookie`, `Referer`, `User-Agent`, `Range`), measures true TTFB,
+/// handles pre-attach cancellation cleanly (B014), and rejects unreachable HTTP 200 responses immediately (B015).
+final class BoundedRangeTaskRunner: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private let lock = NSLock()
     private let requestedStart: Int64
     private let expectedLength: Int
     private let hardByteCap: Int
+    private let startedAt: Date
+    private var responseReceivedAt: Date?
     private var response: HTTPURLResponse?
     private var buffer = Data()
     private var rejectedError: MediaTransportError?
-    private var continuation: CheckedContinuation<(Data, HTTPURLResponse), Error>?
+    private var continuation: CheckedContinuation<BoundedRangeFetchResult, Error>?
     private var selfRetain: BoundedRangeTaskRunner?
+    private var cancelledBeforeAttach = false
+    private var finished = false
 
     private init(requestedStart: Int64, expectedLength: Int, hardByteCap: Int) {
         self.requestedStart = requestedStart
         self.expectedLength = expectedLength
         self.hardByteCap = hardByteCap
+        self.startedAt = Date()
         super.init()
     }
 
-    static func fetch(
+    static func fetchWithTiming(
         request: URLRequest,
         session: URLSession,
         requestedStart: Int64,
         expectedLength: Int,
         hardByteCap: Int
-    ) async throws -> (Data, HTTPURLResponse) {
+    ) async throws -> BoundedRangeFetchResult {
         let runner = BoundedRangeTaskRunner(
             requestedStart: requestedStart,
             expectedLength: expectedLength,
@@ -667,19 +1018,41 @@ private final class BoundedRangeTaskRunner: NSObject, URLSessionDataDelegate, @u
 
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                runner.attach(continuation: continuation)
-                task.resume()
+                let shouldStart = runner.attach(continuation: continuation)
+                if shouldStart {
+                    task.resume()
+                } else {
+                    task.cancel()
+                }
             }
         } onCancel: {
-            task.cancel()
+            runner.markCancelled(task: task)
         }
     }
 
-    private func attach(continuation: CheckedContinuation<(Data, HTTPURLResponse), Error>) {
-        lock.withLock {
+    /// Returns `true` if `task.resume()` should be invoked, or `false` if already cancelled before attach (fixes B014).
+    private func attach(continuation: CheckedContinuation<BoundedRangeFetchResult, Error>) -> Bool {
+        let immediateCancel: Bool = lock.withLock {
+            if cancelledBeforeAttach || finished {
+                finished = true
+                return true
+            }
             self.continuation = continuation
             self.selfRetain = self
+            return false
         }
+        if immediateCancel {
+            continuation.resume(throwing: MediaTransportError.cancelled)
+            return false
+        }
+        return true
+    }
+
+    private func markCancelled(task: URLSessionDataTask) {
+        lock.withLock {
+            cancelledBeforeAttach = true
+        }
+        task.cancel()
     }
 
     func urlSession(
@@ -693,22 +1066,8 @@ private final class BoundedRangeTaskRunner: NSObject, URLSessionDataDelegate, @u
             completionHandler(request)
             return
         }
-        var mutated = request
-        for header in ["User-Agent", "Referer", "Range", "Accept", "Accept-Encoding"] {
-            if let value = original.value(forHTTPHeaderField: header), !value.isEmpty {
-                if mutated.value(forHTTPHeaderField: header) == nil || header == "User-Agent" || header == "Referer" {
-                    mutated.setValue(value, forHTTPHeaderField: header)
-                }
-            }
-        }
-        if let origHost = original.url?.host?.lowercased(),
-           let newHost = mutated.url?.host?.lowercased(),
-           origHost == newHost,
-           let auth = original.value(forHTTPHeaderField: "Authorization"),
-           mutated.value(forHTTPHeaderField: "Authorization") == nil {
-            mutated.setValue(auth, forHTTPHeaderField: "Authorization")
-        }
-        completionHandler(mutated)
+        // Uses centralized policy preserving Cookie + Referer + User-Agent + Range safely across Quark/Baidu CDN 302 hops (fixes B002).
+        completionHandler(CloudDriveRedirectHeaderPolicy.apply(original: original, redirected: request))
     }
 
     func urlSession(
@@ -717,26 +1076,34 @@ private final class BoundedRangeTaskRunner: NSObject, URLSessionDataDelegate, @u
         didReceive response: URLResponse,
         completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
     ) {
+        let now = Date()
         guard let http = response as? HTTPURLResponse else {
             lock.withLock {
+                responseReceivedAt = now
                 rejectedError = .protocolViolation(reason: "non-HTTP cloud response")
             }
             completionHandler(.cancel)
             return
         }
 
-        // Reject unbounded HTTP 200 responses before downloading a multi-gigabyte file into RAM.
-        if http.statusCode == 200 && requestedStart > 0 && http.expectedContentLength > Int64(hardByteCap) {
-            lock.withLock {
-                self.response = http
-                rejectedError = .unsupportedRange(reason: "origin ignored Range header with oversized 200 body")
+        // Reject HTTP 200 responses that ignore Range whenever requestedStart cannot even fit inside hardByteCap (fixes B015).
+        if http.statusCode == 200 && requestedStart > 0 {
+            let exceedsExpected = http.expectedContentLength > Int64(hardByteCap)
+            let unreachableStart = requestedStart >= Int64(hardByteCap)
+            if exceedsExpected || unreachableStart {
+                lock.withLock {
+                    self.response = http
+                    self.responseReceivedAt = now
+                    rejectedError = .unsupportedRange(reason: "origin ignored Range header with oversized 200 body")
+                }
+                completionHandler(.cancel)
+                return
             }
-            completionHandler(.cancel)
-            return
         }
 
         lock.withLock {
             self.response = http
+            self.responseReceivedAt = now
             if http.expectedContentLength > 0 {
                 let reserve = Int(min(Int64(hardByteCap), http.expectedContentLength))
                 self.buffer.reserveCapacity(reserve)
@@ -753,7 +1120,9 @@ private final class BoundedRangeTaskRunner: NSObject, URLSessionDataDelegate, @u
             let remaining = hardByteCap - buffer.count
             if remaining <= 0 {
                 if response?.statusCode == 200 && requestedStart == 0 {
-                    // Already collected the requested prefix starting at 0; stop downloading the rest of the file!
+                    return true
+                }
+                if response?.statusCode == 206 && buffer.count >= expectedLength {
                     return true
                 }
                 rejectedError = .unsupportedRange(reason: "response exceeded range byte cap")
@@ -764,7 +1133,8 @@ private final class BoundedRangeTaskRunner: NSObject, URLSessionDataDelegate, @u
                 return false
             } else {
                 buffer.append(data.prefix(remaining))
-                if response?.statusCode == 200 && requestedStart == 0 {
+                if (response?.statusCode == 200 && requestedStart == 0)
+                    || (response?.statusCode == 206 && buffer.count >= expectedLength) {
                     return true
                 }
                 rejectedError = .unsupportedRange(reason: "response exceeded range byte cap")
@@ -777,36 +1147,54 @@ private final class BoundedRangeTaskRunner: NSObject, URLSessionDataDelegate, @u
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        let (cont, resp, data, rejected) = lock.withLock { () -> (CheckedContinuation<(Data, HTTPURLResponse), Error>?, HTTPURLResponse?, Data, MediaTransportError?) in
+        let completedAt = Date()
+        let snapshot = lock.withLock { () -> (
+            cont: CheckedContinuation<BoundedRangeFetchResult, Error>?,
+            resp: HTTPURLResponse?,
+            data: Data,
+            rejected: MediaTransportError?,
+            ttfb: TimeInterval
+        ) in
+            self.finished = true
             let c = self.continuation
             self.continuation = nil
             self.selfRetain = nil
-            return (c, self.response, self.buffer, self.rejectedError)
+            let ttfb = max(0.001, (self.responseReceivedAt ?? completedAt).timeIntervalSince(self.startedAt))
+            return (c, self.response, self.buffer, self.rejectedError, ttfb)
         }
-        guard let cont else { return }
+        guard let cont = snapshot.cont else { return }
+        let totalSeconds = max(0.001, completedAt.timeIntervalSince(startedAt))
 
-        if let rejected {
+        if let rejected = snapshot.rejected {
             cont.resume(throwing: rejected)
             return
         }
-        // Intentional early cancel after collecting requested prefix of a 200 response at offset 0.
         if let urlErr = error as? URLError,
            urlErr.code == .cancelled,
-           let resp,
-           resp.statusCode == 200,
-           requestedStart == 0,
-           data.count >= expectedLength {
-            cont.resume(returning: (data, resp))
+           let resp = snapshot.resp,
+           ((resp.statusCode == 200 && requestedStart == 0) || resp.statusCode == 206),
+           snapshot.data.count >= expectedLength {
+            cont.resume(returning: BoundedRangeFetchResult(
+                data: snapshot.data,
+                response: resp,
+                ttfbSeconds: snapshot.ttfb,
+                totalSeconds: totalSeconds
+            ))
             return
         }
         if let error {
             cont.resume(throwing: CloudDriveHTTPExecutor.mapTransportError(error))
             return
         }
-        guard let resp else {
+        guard let resp = snapshot.resp else {
             cont.resume(throwing: MediaTransportError.protocolViolation(reason: "missing HTTP response"))
             return
         }
-        cont.resume(returning: (data, resp))
+        cont.resume(returning: BoundedRangeFetchResult(
+            data: snapshot.data,
+            response: resp,
+            ttfbSeconds: snapshot.ttfb,
+            totalSeconds: totalSeconds
+        ))
     }
 }

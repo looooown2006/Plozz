@@ -368,10 +368,17 @@ public final class PersonalMediaPreferencesStore: ObservableObject {
     private func scheduleSave<T: Encodable & Sendable>(_ value: T, key: String, fileName: String) {
         let targetURL = storageDirectory?.appendingPathComponent(fileName)
         let actor = persistence
-        Task { [weak self] in
-            await actor.scheduleSave(value, key: key, fileURL: targetURL) { [weak self] data in
-                await MainActor.run { [weak self] in
-                    self?.defaults.set(data, forKey: key)
+        if let targetURL {
+            // Zero-MainActor-I/O atomic disk persistence (B069).
+            Task {
+                await actor.scheduleSave(value, key: key, fileURL: targetURL, onEncoded: nil)
+            }
+        } else {
+            Task { [weak self] in
+                await actor.scheduleSave(value, key: key, fileURL: nil) { [weak self] data in
+                    await MainActor.run { [weak self] in
+                        self?.defaults.set(data, forKey: key)
+                    }
                 }
             }
         }

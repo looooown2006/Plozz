@@ -38,15 +38,67 @@ final class PersonalMediaExtensionsTests: XCTestCase {
         XCTAssertThrowsError(try client.parseAuthorizationCode(from: callback, expectedState: "wrong"))
     }
 
-    func testAllSixCloudProvidersHaveUniqueValidTransportIdentifiers() throws {
+    func testAllSevenCloudProvidersHaveUniqueValidTransportIdentifiers() throws {
         let ids = CloudDriveProvider.allCases.map(\.transportIdentifier)
-        XCTAssertEqual(ids.count, 6)
-        XCTAssertEqual(Set(ids).count, 6)
+        XCTAssertEqual(ids.count, 7)
+        XCTAssertEqual(Set(ids).count, 7)
+        XCTAssertTrue(ids.contains("cloud-quark-pan"))
+        XCTAssertEqual(CloudDriveProvider.quarkPan.displayName, "夸克网盘")
+        XCTAssertTrue(CloudDriveProvider.quarkPan.supportsCookieAuth)
         for id in ids {
             XCTAssertFalse(id.contains("_"), "MediaTransportEndpointIdentity forbids underscores in \(id)")
             let endpoint = try MediaTransportEndpointIdentity(transportIdentifier: id, host: "cloud.local")
             XCTAssertEqual(endpoint.transportIdentifier, id)
         }
+    }
+
+    func testQuarkPanShareLinkParserAndRedirectCookiePolicy() throws {
+        let clipboard = "分享给你一部电影 https://pan.quark.cn/s/ab12cd34ef56 提取码：9k2m 快来保存！"
+        let parsed = try XCTUnwrap(ShareLinkImportParser.parse(clipboard))
+        XCTAssertEqual(parsed.kind, .quarkPanShare)
+        XCTAssertEqual(parsed.provider, .quarkPan)
+        XCTAssertEqual(parsed.shareID, "ab12cd34ef56")
+        XCTAssertEqual(parsed.extractionCode, "9k2m")
+
+        var original = URLRequest(url: URL(string: "https://drive-pc.quark.cn/1/clouddrive/file/download")!)
+        original.setValue("__pus=abc; __puus=def", forHTTPHeaderField: "Cookie")
+        original.setValue("https://pan.quark.cn/", forHTTPHeaderField: "Referer")
+        original.setValue("Bearer secret-token", forHTTPHeaderField: "Authorization")
+
+        let trustedRedirect = URLRequest(url: URL(string: "https://dl-pc.quark.cn/file/movie.mkv")!)
+        let appliedTrusted = CloudDriveRedirectHeaderPolicy.apply(original: original, redirected: trustedRedirect)
+        XCTAssertEqual(appliedTrusted.value(forHTTPHeaderField: "Cookie"), "__pus=abc; __puus=def")
+        XCTAssertEqual(appliedTrusted.value(forHTTPHeaderField: "Referer"), "https://pan.quark.cn/")
+        XCTAssertNil(appliedTrusted.value(forHTTPHeaderField: "Authorization"))
+
+        let downgradeRedirect = URLRequest(url: URL(string: "http://dl-pc.quark.cn/file/movie.mkv")!)
+        let appliedDowngrade = CloudDriveRedirectHeaderPolicy.apply(original: original, redirected: downgradeRedirect)
+        XCTAssertNil(appliedDowngrade.value(forHTTPHeaderField: "Cookie"))
+
+        let untrustedRedirect = URLRequest(url: URL(string: "https://evil.example.com/file/movie.mkv")!)
+        let appliedUntrusted = CloudDriveRedirectHeaderPolicy.apply(original: original, redirected: untrustedRedirect)
+        XCTAssertNil(appliedUntrusted.value(forHTTPHeaderField: "Cookie"))
+        XCTAssertNil(appliedUntrusted.value(forHTTPHeaderField: "Authorization"))
+    }
+
+    func testDanmakuDuplicateFolderAndAhoCorasickGlossary() {
+        let burst = [
+            DanmakuComment(timeSeconds: 10.0, text: "前方高能"),
+            DanmakuComment(timeSeconds: 10.4, text: "前方高能"),
+            DanmakuComment(timeSeconds: 10.8, text: "前方高能"),
+            DanmakuComment(timeSeconds: 11.0, text: "不同内容")
+        ]
+        let folded = DanmakuDuplicateFolder.fold(burst)
+        XCTAssertLessThan(folded.foldedCount, folded.originalCount)
+        XCTAssertEqual(folded.collapsedDuplicates, 2)
+
+        let entries = [
+            AISubtitleGlossaryEntry(sourceTerm: "foo", replacement: "bar", scope: .both),
+            AISubtitleGlossaryEntry(sourceTerm: "bar", replacement: "baz", scope: .both)
+        ]
+        let replacer = AhoCorasickReplacer(entries: entries)
+        // Single-pass prevents cascading foo -> bar -> baz corruption.
+        XCTAssertEqual(replacer.apply(to: "foo and bar"), "bar and baz")
     }
 
     func testDanmakuBinarySearchWindowAndTwoStepEpisodeID() {

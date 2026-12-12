@@ -1,7 +1,7 @@
 import Foundation
 import Combine
 import AVFoundation
-#if canImport(Speech)
+#if canImport(Speech) && os(iOS)
 import Speech
 #endif
 #if canImport(Translation) && os(iOS)
@@ -127,6 +127,14 @@ public struct AISubtitleSettings: Codable, Equatable, Sendable {
     public var downloadedModelRawValues: Set<String>
     public var silenceGapSeconds: TimeInterval
     public var enableGlossaryOverrides: Bool
+    public var bilingualLayout: AISubtitleBilingualLayout
+    public var stylePreset: AISubtitleStylePreset
+    public var timingSync: AISubtitleTimingSyncConfig
+    public var enablePunctuationNormalization: Bool
+    public var enableSpeakerLabeling: Bool
+    public var enableProfanityFilter: Bool
+    public var blockedSpoilerTerms: [String]
+    public var maskStyle: AISubtitleMaskStyle
 
     private enum CodingKeys: String, CodingKey {
         case targetLanguage
@@ -136,6 +144,14 @@ public struct AISubtitleSettings: Codable, Equatable, Sendable {
         case downloadedModelRawValues
         case silenceGapSeconds
         case enableGlossaryOverrides
+        case bilingualLayout
+        case stylePreset
+        case timingSync
+        case enablePunctuationNormalization
+        case enableSpeakerLabeling
+        case enableProfanityFilter
+        case blockedSpoilerTerms
+        case maskStyle
     }
 
     public init(
@@ -145,7 +161,15 @@ public struct AISubtitleSettings: Codable, Equatable, Sendable {
         showBilingualSubtitles: Bool = true,
         downloadedModelRawValues: Set<String> = [],
         silenceGapSeconds: TimeInterval = 1.5,
-        enableGlossaryOverrides: Bool = true
+        enableGlossaryOverrides: Bool = true,
+        bilingualLayout: AISubtitleBilingualLayout = .topBottom,
+        stylePreset: AISubtitleStylePreset = .cinema,
+        timingSync: AISubtitleTimingSyncConfig = AISubtitleTimingSyncConfig(),
+        enablePunctuationNormalization: Bool = true,
+        enableSpeakerLabeling: Bool = false,
+        enableProfanityFilter: Bool = false,
+        blockedSpoilerTerms: [String] = [],
+        maskStyle: AISubtitleMaskStyle = .asterisks
     ) {
         self.targetLanguage = targetLanguage
         self.autoEnableOnPlayback = autoEnableOnPlayback
@@ -154,6 +178,14 @@ public struct AISubtitleSettings: Codable, Equatable, Sendable {
         self.downloadedModelRawValues = downloadedModelRawValues
         self.silenceGapSeconds = silenceGapSeconds.isFinite ? max(0.4, min(10.0, silenceGapSeconds)) : 1.5
         self.enableGlossaryOverrides = enableGlossaryOverrides
+        self.bilingualLayout = bilingualLayout
+        self.stylePreset = stylePreset
+        self.timingSync = timingSync
+        self.enablePunctuationNormalization = enablePunctuationNormalization
+        self.enableSpeakerLabeling = enableSpeakerLabeling
+        self.enableProfanityFilter = enableProfanityFilter
+        self.blockedSpoilerTerms = blockedSpoilerTerms
+        self.maskStyle = maskStyle
     }
 
     public init(from decoder: Decoder) throws {
@@ -167,6 +199,14 @@ public struct AISubtitleSettings: Codable, Equatable, Sendable {
         let gap = try container.decodeIfPresent(TimeInterval.self, forKey: .silenceGapSeconds) ?? defaults.silenceGapSeconds
         self.silenceGapSeconds = gap.isFinite ? max(0.4, min(10.0, gap)) : defaults.silenceGapSeconds
         self.enableGlossaryOverrides = try container.decodeIfPresent(Bool.self, forKey: .enableGlossaryOverrides) ?? defaults.enableGlossaryOverrides
+        self.bilingualLayout = try container.decodeIfPresent(AISubtitleBilingualLayout.self, forKey: .bilingualLayout) ?? defaults.bilingualLayout
+        self.stylePreset = try container.decodeIfPresent(AISubtitleStylePreset.self, forKey: .stylePreset) ?? defaults.stylePreset
+        self.timingSync = try container.decodeIfPresent(AISubtitleTimingSyncConfig.self, forKey: .timingSync) ?? defaults.timingSync
+        self.enablePunctuationNormalization = try container.decodeIfPresent(Bool.self, forKey: .enablePunctuationNormalization) ?? defaults.enablePunctuationNormalization
+        self.enableSpeakerLabeling = try container.decodeIfPresent(Bool.self, forKey: .enableSpeakerLabeling) ?? defaults.enableSpeakerLabeling
+        self.enableProfanityFilter = try container.decodeIfPresent(Bool.self, forKey: .enableProfanityFilter) ?? defaults.enableProfanityFilter
+        self.blockedSpoilerTerms = try container.decodeIfPresent([String].self, forKey: .blockedSpoilerTerms) ?? defaults.blockedSpoilerTerms
+        self.maskStyle = try container.decodeIfPresent(AISubtitleMaskStyle.self, forKey: .maskStyle) ?? defaults.maskStyle
     }
 }
 
@@ -177,23 +217,133 @@ public struct AISubtitleCue: Equatable, Identifiable, Sendable {
     public let translatedText: String?
     public let timestamp: TimeInterval
     public let endTimestamp: TimeInterval?
+    public let speakerLabel: String?
 
     public init(
         id: UUID = UUID(),
         originalText: String,
         translatedText: String? = nil,
         timestamp: TimeInterval,
-        endTimestamp: TimeInterval? = nil
+        endTimestamp: TimeInterval? = nil,
+        speakerLabel: String? = nil
     ) {
         self.id = id
         self.originalText = originalText
         self.translatedText = translatedText
         self.timestamp = timestamp
         self.endTimestamp = endTimestamp
+        self.speakerLabel = speakerLabel
     }
 }
 
-/// Bounded O(1) append/evict circular buffer for subtitle cues with O(log N) binary-search timestamp lookup.
+/// Incremental inverted token/bigram index enabling O(k) live transcript search instead of O(N) full scans.
+public struct AISubtitleTranscriptIndex: Sendable {
+    private var lowercasedByID: [UUID: String] = [:]
+    private var tokenPostings: [String: Set<UUID>] = [:]
+    private var bigramPostings: [String: Set<UUID>] = [:]
+
+    public init() {}
+
+    public mutating func upsert(_ cue: AISubtitleCue) {
+        remove(id: cue.id)
+        let combined: String
+        if let translated = cue.translatedText, !translated.isEmpty {
+            combined = "\(cue.originalText)\n\(translated)".lowercased()
+        } else {
+            combined = cue.originalText.lowercased()
+        }
+        lowercasedByID[cue.id] = combined
+        for token in Self.extractTokens(combined) {
+            tokenPostings[token, default: []].insert(cue.id)
+        }
+        for bigram in Self.extractBigrams(combined) {
+            bigramPostings[bigram, default: []].insert(cue.id)
+        }
+    }
+
+    public mutating func remove(id: UUID) {
+        guard let old = lowercasedByID.removeValue(forKey: id) else { return }
+        for token in Self.extractTokens(old) {
+            tokenPostings[token]?.remove(id)
+            if tokenPostings[token]?.isEmpty == true {
+                tokenPostings.removeValue(forKey: token)
+            }
+        }
+        for bigram in Self.extractBigrams(old) {
+            bigramPostings[bigram]?.remove(id)
+            if bigramPostings[bigram]?.isEmpty == true {
+                bigramPostings.removeValue(forKey: bigram)
+            }
+        }
+    }
+
+    public mutating func removeAll() {
+        lowercasedByID.removeAll(keepingCapacity: true)
+        tokenPostings.removeAll(keepingCapacity: true)
+        bigramPostings.removeAll(keepingCapacity: true)
+    }
+
+    /// Returns candidate matching cue IDs using inverted bigram/token intersections plus exact substring check.
+    public func matchingIDs(for query: String) -> Set<UUID> {
+        let lowered = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lowered.isEmpty else { return Set(lowercasedByID.keys) }
+
+        let bigrams = Self.extractBigrams(lowered)
+        var candidates: Set<UUID>?
+        if !bigrams.isEmpty {
+            for bg in bigrams {
+                guard let posting = bigramPostings[bg] else { return [] }
+                if let current = candidates {
+                    candidates = current.intersection(posting)
+                } else {
+                    candidates = posting
+                }
+                if candidates?.isEmpty == true { return [] }
+            }
+        } else {
+            // Single-character query fallback against cached lowercased text.
+            var matches = Set<UUID>()
+            for (id, text) in lowercasedByID where text.contains(lowered) {
+                matches.insert(id)
+            }
+            return matches
+        }
+
+        guard let narrowed = candidates else { return [] }
+        var verified = Set<UUID>()
+        for id in narrowed {
+            if let text = lowercasedByID[id], text.contains(lowered) {
+                verified.insert(id)
+            }
+        }
+        return verified
+    }
+
+    private static func extractTokens(_ text: String) -> Set<String> {
+        var result = Set<String>()
+        for part in text.split(whereSeparator: { $0.isWhitespace || $0.isPunctuation }) {
+            if !part.isEmpty {
+                result.insert(String(part))
+            }
+        }
+        return result
+    }
+
+    private static func extractBigrams(_ text: String) -> Set<String> {
+        let chars = Array(text)
+        guard chars.count >= 2 else { return [] }
+        var result = Set<String>()
+        result.reserveCapacity(min(64, chars.count))
+        for i in 0..<(chars.count - 1) {
+            if chars[i].isWhitespace || chars[i + 1].isWhitespace { continue }
+            result.insert(String([chars[i], chars[i + 1]]))
+        }
+        return result
+    }
+}
+
+/// Bounded O(1) append/evict circular buffer for subtitle cues with timestamp-ordered invariant
+/// (even across backward seeks) and O(log N) binary-search timestamp lookup.
 public struct AISubtitleCueRingBuffer: Sendable {
     public let capacity: Int
     private var storage: [AISubtitleCue?]
@@ -222,16 +372,50 @@ public struct AISubtitleCueRingBuffer: Sendable {
         return storage[physical]!
     }
 
-    /// O(1) append with automatic oldest-element eviction when full.
-    public mutating func append(_ cue: AISubtitleCue) {
+    /// O(1) append for monotonic timestamps with automatic oldest-element eviction when full.
+    /// Maintains chronological sort order on backward seeks so O(log N) lookup never misses.
+    @discardableResult
+    public mutating func append(_ cue: AISubtitleCue) -> AISubtitleCue? {
+        let safeCue: AISubtitleCue
+        if !cue.timestamp.isFinite {
+            safeCue = AISubtitleCue(
+                id: cue.id,
+                originalText: cue.originalText,
+                translatedText: cue.translatedText,
+                timestamp: last?.timestamp ?? 0.0,
+                endTimestamp: cue.endTimestamp,
+                speakerLabel: cue.speakerLabel
+            )
+        } else {
+            safeCue = cue
+        }
+
+        var evicted: AISubtitleCue?
         if count < capacity {
             let tail = (head + count) % capacity
-            storage[tail] = cue
+            storage[tail] = safeCue
             count += 1
         } else {
-            storage[head] = cue
+            evicted = storage[head]
+            storage[head] = safeCue
             head = (head + 1) % capacity
         }
+
+        // Fast path: already sorted (99.9% of live playback). Bubble backward only on backward seek.
+        if count >= 2 && self[count - 1].timestamp < self[count - 2].timestamp {
+            var idx = count - 1
+            while idx > 0 {
+                let curPhys = (head + idx) % capacity
+                let prevPhys = (head + idx - 1) % capacity
+                guard let cur = storage[curPhys], let prev = storage[prevPhys], cur.timestamp < prev.timestamp else {
+                    break
+                }
+                storage[curPhys] = prev
+                storage[prevPhys] = cur
+                idx -= 1
+            }
+        }
+        return evicted
     }
 
     /// Replaces the cue matching `id` searching from most recent backwards; returns `true` if updated.
@@ -427,17 +611,44 @@ private final class SpeechAudioRequestBox: @unchecked Sendable {
     #endif
 }
 
+/// Lock-protected monotonic sequence counter preventing out-of-order partial Speech task delivery.
+private final class SpeechCallbackSequenceBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var seq: UInt64 = 0
+
+    func next() -> UInt64 {
+        lock.withLock {
+            seq &+= 1
+            return seq
+        }
+    }
+}
+
 /// Manages Apple on-device Speech recognition models, Translation availability, rolling-session
-/// continuity, glossary overrides, LRU translation cache, and live caption generation.
+/// continuity, glossary overrides, LRU translation cache, incremental search index, and live captions.
 @MainActor
 public final class AppleAISubtitleManager: ObservableObject {
     public static let shared = AppleAISubtitleManager()
+
+    /// Whether Apple's on-device Speech recognition framework is supported on the current OS.
+    public static var isOnDeviceSpeechSupported: Bool {
+        #if canImport(Speech) && os(iOS)
+        return true
+        #else
+        return false
+        #endif
+    }
 
     @Published public var settings: AISubtitleSettings {
         didSet {
             if oldValue.targetLanguage != settings.targetLanguage
                 || oldValue.preferredSourceLanguage != settings.preferredSourceLanguage {
                 handleTranslationLanguageChanged()
+            }
+            if oldValue.enableProfanityFilter != settings.enableProfanityFilter
+                || oldValue.blockedSpoilerTerms != settings.blockedSpoilerTerms
+                || oldValue.maskStyle != settings.maskStyle {
+                rebuildMaskFilter()
             }
             persist()
         }
@@ -456,6 +667,7 @@ public final class AppleAISubtitleManager: ObservableObject {
     private var errorRecoveryTask: Task<Void, Never>?
     private var lastTranslatedSourceText: String = ""
     private var recognitionGeneration: UInt64 = 0
+    private var lastProcessedCallbackSeq: UInt64 = 0
     private var translationEpoch: UInt64 = 0
     private var downloadGenerations: [AISubtitleSourceLanguage: UInt64] = [:]
     private var userDeletedModels: Set<AISubtitleSourceLanguage> = []
@@ -468,9 +680,16 @@ public final class AppleAISubtitleManager: ObservableObject {
     private var currentSegmentStartTimestamp: TimeInterval?
     private var playbackTimeProvider: (() -> TimeInterval)?
 
-    // Fast structures: O(1) ring buffer + O(log N) lookup + O(1) LRU translation cache
+    // Fast structures: O(1) ring buffer + O(log N) lookup + O(1) LRU translation cache + O(k) inverted index
     private var cueRingBuffer = AISubtitleCueRingBuffer(capacity: 2000)
+    private var cueIndexByID: [UUID: Int] = [:]
+    private var transcriptIndex = AISubtitleTranscriptIndex()
     private var translationCache = AISubtitleTranslationLRUCache(capacity: 512)
+
+    // Subtitle post-processing pipelines (N041..N043)
+    private var speakerLabeler = AISubtitleSpeakerLabeler()
+    private let textNormalizer = AISubtitleTextNormalizer()
+    private var maskFilter = AISubtitleContentMaskFilter()
 
     // Thread-safe audio ingestion box (nonisolated access for real-time audio taps)
     private let speechRequestBox = SpeechAudioRequestBox()
@@ -491,6 +710,7 @@ public final class AppleAISubtitleManager: ObservableObject {
         } else {
             self.settings = AISubtitleSettings()
         }
+        rebuildMaskFilter()
         refreshModelAvailability()
     }
 
@@ -509,22 +729,43 @@ public final class AppleAISubtitleManager: ObservableObject {
         (translationCache.hits, translationCache.misses, translationCache.count)
     }
 
+    /// Script-aware same-language comparison: treats `zh-CN`/`zh-Hans` vs `zh-Hant`/`zh-HK` as distinct targets!
+    public static func areSameLanguage(sourceLocaleID: String, targetLocaleID: String) -> Bool {
+        let src = sourceLocaleID.replacingOccurrences(of: "_", with: "-").lowercased()
+        let dst = targetLocaleID.replacingOccurrences(of: "_", with: "-").lowercased()
+        if src == dst { return true }
+        let srcLang = src.split(separator: "-").first.map(String.init) ?? src
+        let dstLang = dst.split(separator: "-").first.map(String.init) ?? dst
+        guard srcLang == dstLang else { return false }
+        // Chinese script distinction: Simplified (zh-cn / zh-hans) != Traditional (zh-hant / zh-hk / zh-tw)
+        if srcLang == "zh" {
+            let srcTraditional = src.contains("hant") || src.contains("hk") || src.contains("tw") || src.contains("mo")
+            let dstTraditional = dst.contains("hant") || dst.contains("hk") || dst.contains("tw") || dst.contains("mo")
+            return srcTraditional == dstTraditional
+        }
+        return true
+    }
+
     public func refreshModelAvailability() {
         var states: [AISubtitleSourceLanguage: AIModelDownloadState] = [:]
+        #if canImport(Speech) && os(iOS)
         for lang in AISubtitleSourceLanguage.allCases {
             if userDeletedModels.contains(lang) {
                 states[lang] = .notDownloaded
                 continue
             }
             var isAvailableLocally = settings.downloadedModelRawValues.contains(lang.rawValue)
-            #if canImport(Speech) && os(iOS)
             if let recognizer = SFSpeechRecognizer(locale: lang.locale),
                recognizer.supportsOnDeviceRecognition {
                 isAvailableLocally = true
             }
-            #endif
             states[lang] = isAvailableLocally ? .downloaded : .notDownloaded
         }
+        #else
+        for lang in AISubtitleSourceLanguage.allCases {
+            states[lang] = .notDownloaded
+        }
+        #endif
         modelStates = states
     }
 
@@ -590,6 +831,7 @@ public final class AppleAISubtitleManager: ObservableObject {
         previousSegmentCommittedText = ""
         lastSpeechActivityDate = nil
         currentSegmentStartTimestamp = nil
+        speakerLabeler.reset()
         beginRecognitionSegment(language: lang)
         scheduleSegmentRollover()
     }
@@ -597,6 +839,7 @@ public final class AppleAISubtitleManager: ObservableObject {
     private func beginRecognitionSegment(language: AISubtitleSourceLanguage) {
         #if canImport(Speech) && os(iOS)
         recognitionGeneration &+= 1
+        lastProcessedCallbackSeq = 0
         let generation = recognitionGeneration
         errorRecoveryTask?.cancel()
         errorRecoveryTask = nil
@@ -604,9 +847,20 @@ public final class AppleAISubtitleManager: ObservableObject {
         recognitionTask?.cancel()
         recognitionTask = nil
 
+        let authStatus = SFSpeechRecognizer.authorizationStatus()
+        guard authStatus == .authorized || authStatus == .notDetermined else {
+            isRecognizing = false
+            statusMessage = "语音识别权限未授予，请在系统设置中允许访问语音识别"
+            return
+        }
         guard let recognizer = SFSpeechRecognizer(locale: language.locale) else {
             isRecognizing = false
             statusMessage = "当前系统不支持 \(language.displayName) 离线识别"
+            return
+        }
+        guard recognizer.isAvailable else {
+            isRecognizing = false
+            statusMessage = "\(language.displayName) 语音识别服务暂不可用"
             return
         }
         guard recognizer.supportsOnDeviceRecognition else {
@@ -621,12 +875,16 @@ public final class AppleAISubtitleManager: ObservableObject {
         self.isRecognizing = true
         self.statusMessage = nil
 
+        let seqBox = SpeechCallbackSequenceBox()
         self.recognitionTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
+            let seq = seqBox.next()
             let transcript = result?.bestTranscription.formattedString
             let isFinal = result?.isFinal ?? false
             let errorMessage = error?.localizedDescription
             Task { @MainActor [weak self] in
                 guard let self, self.recognitionGeneration == generation else { return }
+                guard seq > self.lastProcessedCallbackSeq else { return }
+                self.lastProcessedCallbackSeq = seq
                 if let transcript {
                     self.consecutiveErrorCount = 0
                     self.handleRecognizedTranscript(transcript, isFinal: isFinal)
@@ -636,6 +894,9 @@ public final class AppleAISubtitleManager: ObservableObject {
                 }
             }
         }
+        #else
+        isRecognizing = false
+        statusMessage = "当前平台不支持系统离线语音识别"
         #endif
     }
 
@@ -653,7 +914,8 @@ public final class AppleAISubtitleManager: ObservableObject {
                 originalText: pending.originalText,
                 translatedText: pending.translatedText,
                 timestamp: pending.timestamp,
-                endTimestamp: max(pending.timestamp + 0.5, playbackNow)
+                endTimestamp: max(pending.timestamp + 0.5, playbackNow),
+                speakerLabel: pending.speakerLabel
             )
             appendCueToHistory(finalized)
             previousSegmentCommittedText = finalized.originalText
@@ -661,7 +923,7 @@ public final class AppleAISubtitleManager: ObservableObject {
         }
         lastSpeechActivityDate = now
 
-        // Deduplicate trailing/leading overlap across 50s Speech rolling restarts (P07).
+        // Deduplicate full cumulative prefix + boundary overlap across silence gaps & 50s rolling restarts.
         let deduped = Self.deduplicateSegmentOverlap(
             previousText: previousSegmentCommittedText,
             nextText: rawTranscript
@@ -669,34 +931,40 @@ public final class AppleAISubtitleManager: ObservableObject {
         let trimmed = deduped.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
-        let originalText = applyGlossaryIfEnabled(trimmed, scope: .original)
-        let cachedTrans = cachedTranslation(for: originalText)
+        let postProcessed = postProcessText(trimmed, scope: .original, languageCode: activeSourceLanguage.rawValue)
+        let cachedTrans = cachedTranslation(for: postProcessed)
         let cueStart = currentSegmentStartTimestamp ?? playbackNow
         if currentSegmentStartTimestamp == nil {
             currentSegmentStartTimestamp = cueStart
         }
 
-        // Preserve stable UUID while the same utterance refines, avoiding TranslationSession thrash.
+        // Preserve stable UUID & speaker label while the same utterance refines, avoiding TranslationSession thrash.
         let cueID: UUID
+        let speaker: String?
         if let existing = activeCue, !isFinal,
-           (originalText.hasPrefix(existing.originalText) || existing.originalText.hasPrefix(originalText)) {
+           (postProcessed.hasPrefix(existing.originalText) || existing.originalText.hasPrefix(postProcessed)) {
             cueID = existing.id
+            speaker = existing.speakerLabel
         } else {
             cueID = UUID()
+            speaker = settings.enableSpeakerLabeling
+                ? speakerLabeler.assignSpeaker(text: postProcessed, timestamp: cueStart)
+                : nil
         }
 
         let cue = AISubtitleCue(
             id: cueID,
-            originalText: originalText,
+            originalText: postProcessed,
             translatedText: cachedTrans,
             timestamp: cueStart,
-            endTimestamp: isFinal ? max(cueStart + 0.6, playbackNow) : nil
+            endTimestamp: isFinal ? max(cueStart + 0.6, playbackNow) : nil,
+            speakerLabel: speaker
         )
         self.activeCue = cue
 
         if isFinal {
             appendCueToHistory(cue)
-            previousSegmentCommittedText = originalText
+            previousSegmentCommittedText = postProcessed
             currentSegmentStartTimestamp = nil
         }
     }
@@ -742,7 +1010,8 @@ public final class AppleAISubtitleManager: ObservableObject {
         return fallback.timeIntervalSince1970
     }
 
-    /// Removes duplicated boundary words/characters when a 50s rolling Speech segment overlaps the prior segment.
+    /// Removes duplicated cumulative prefixes and boundary words/characters when a silence gap or
+    /// 50s rolling Speech segment overlaps the prior committed text.
     public static func deduplicateSegmentOverlap(previousText: String, nextText: String) -> String {
         let prev = previousText.trimmingCharacters(in: .whitespacesAndNewlines)
         let next = nextText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -751,11 +1020,20 @@ public final class AppleAISubtitleManager: ObservableObject {
             return ""
         }
 
+        // 0. Full cumulative prefix match (handles Apple Speech returning entire prior utterance after a silence pause).
+        if next.count > prev.count {
+            let prefixRange = next.startIndex..<next.index(next.startIndex, offsetBy: prev.count)
+            if next[prefixRange].caseInsensitiveCompare(prev) == .orderedSame {
+                let remainder = String(next[prefixRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                return remainder
+            }
+        }
+
         // 1. Word-level suffix-prefix overlap (English / European languages).
         let prevWords = prev.split(whereSeparator: \.isWhitespace)
         let nextWords = next.split(whereSeparator: \.isWhitespace)
         if prevWords.count >= 1 && nextWords.count >= 2 {
-            let maxOverlap = min(12, min(prevWords.count, nextWords.count))
+            let maxOverlap = min(24, min(prevWords.count, nextWords.count))
             for k in stride(from: maxOverlap, through: 1, by: -1) {
                 var matches = true
                 for i in 0..<k {
@@ -773,7 +1051,7 @@ public final class AppleAISubtitleManager: ObservableObject {
         // 2. Character-level suffix-prefix overlap (CJK / non-space scripts, minimum 2 chars to avoid false trims).
         let prevChars = Array(prev)
         let nextChars = Array(next)
-        let maxCharOverlap = min(24, min(prevChars.count, nextChars.count))
+        let maxCharOverlap = min(32, min(prevChars.count, nextChars.count))
         if maxCharOverlap >= 2 {
             for k in stride(from: maxCharOverlap, through: 2, by: -1) {
                 var matches = true
@@ -792,17 +1070,23 @@ public final class AppleAISubtitleManager: ObservableObject {
         return next
     }
 
-    /// Returns whether the current cue needs a fresh translation pass (checks same-language guard + LRU cache).
+    /// Returns whether the current cue needs a fresh translation pass (checks script-aware same-language guard + LRU cache).
     public func shouldTranslateCurrentCue() -> Bool {
         guard let cue = activeCue, !cue.originalText.isEmpty, cue.translatedText == nil else { return false }
-        let srcLangPrefix = effectiveSourceLanguage.rawValue.prefix(2).lowercased()
-        let dstLangPrefix = settings.targetLanguage.resolvedLocaleIdentifier.prefix(2).lowercased()
-        if srcLangPrefix == dstLangPrefix {
+        if Self.areSameLanguage(
+            sourceLocaleID: effectiveSourceLanguage.rawValue,
+            targetLocaleID: settings.targetLanguage.resolvedLocaleIdentifier
+        ) {
             return false
         }
         // Check O(1) LRU translation cache before triggering Apple Translation.
         if let cached = cachedTranslation(for: cue.originalText) {
-            applyTranslatedText(cached, for: cue.id, expectedEpoch: translationEpoch)
+            applyTranslatedText(
+                cached,
+                for: cue.id,
+                expectedEpoch: translationEpoch,
+                expectedOriginalText: cue.originalText
+            )
             return false
         }
         return cue.originalText != lastTranslatedSourceText
@@ -814,35 +1098,113 @@ public final class AppleAISubtitleManager: ObservableObject {
         return translationCache.get(key)
     }
 
-    /// Records a recognized cue as the active cue (applying glossary overrides) and appends it to the ring buffer.
+    /// Records a recognized cue as the active cue (applying normalization, glossary, mask & speaker label)
+    /// and appends it to the ring buffer & incremental search index.
     public func recordCue(_ cue: AISubtitleCue) {
-        let processed = applyGlossaryIfEnabled(cue)
+        let processedOriginal = postProcessText(cue.originalText, scope: .original, languageCode: effectiveSourceLanguage.rawValue)
+        let processedTranslated = cue.translatedText.map {
+            postProcessText($0, scope: .translated, languageCode: settings.targetLanguage.resolvedLocaleIdentifier)
+        }
+        let speaker: String?
+        if let explicit = cue.speakerLabel {
+            speaker = explicit
+        } else if settings.enableSpeakerLabeling {
+            speaker = speakerLabeler.assignSpeaker(
+                text: processedOriginal,
+                timestamp: cue.timestamp,
+                endTimestamp: cue.endTimestamp
+            )
+        } else {
+            speaker = nil
+        }
+        let processed = AISubtitleCue(
+            id: cue.id,
+            originalText: processedOriginal,
+            translatedText: processedTranslated,
+            timestamp: cue.timestamp,
+            endTimestamp: cue.endTimestamp,
+            speakerLabel: speaker
+        )
         activeCue = processed
         appendCueToHistory(processed)
     }
 
-    /// O(log N) binary-search lookup for the active subtitle cue at a given playback timestamp.
+    /// O(log N) binary-search lookup for the active subtitle cue at a given playback timestamp,
+    /// honoring global timing offset & drift sync (`settings.timingSync`).
     public func lookupCue(at playbackTime: TimeInterval, defaultDuration: TimeInterval = 3.0) -> AISubtitleCue? {
-        cueRingBuffer.cue(at: playbackTime, defaultDuration: defaultDuration)
+        let rawQueryTime = settings.timingSync.isIdentity
+            ? playbackTime
+            : settings.timingSync.rawTime(forPlaybackTime: playbackTime)
+        return cueRingBuffer.cue(at: rawQueryTime, defaultDuration: defaultDuration)
     }
 
-    /// Searches recorded cues by keyword across both original and translated text.
+    /// Searches recorded cues via the O(k) incremental inverted transcript index across original & translated text.
     public func searchCues(query: String) -> [AISubtitleCue] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return cueHistory }
-        let lowered = trimmed.lowercased()
-        return cueHistory.filter { cue in
-            cue.originalText.lowercased().contains(lowered)
-                || (cue.translatedText?.lowercased().contains(lowered) ?? false)
-        }
+        let matchedIDs = transcriptIndex.matchingIDs(for: trimmed)
+        guard !matchedIDs.isEmpty else { return [] }
+        return cueHistory.filter { matchedIDs.contains($0.id) }
     }
 
-    /// Clears captured subtitle history and active cue.
+    /// N048: Performs find-and-replace across live transcript cues, updating ring buffer, active cue, and index.
+    /// Returns the number of modified cues.
+    @discardableResult
+    public func replaceInTranscript(
+        find: String,
+        replaceWith replacement: String,
+        scope: AISubtitleGlossaryScope = .both,
+        caseSensitive: Bool = false
+    ) -> Int {
+        let target = find.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !target.isEmpty else { return 0 }
+        let options: String.CompareOptions = caseSensitive ? [] : [.caseInsensitive]
+        var modifiedCount = 0
+
+        for idx in cueHistory.indices {
+            let cue = cueHistory[idx]
+            let newOrig: String
+            if scope == .both || scope == .original {
+                newOrig = cue.originalText.replacingOccurrences(of: target, with: replacement, options: options)
+            } else {
+                newOrig = cue.originalText
+            }
+            let newTrans: String?
+            if scope == .both || scope == .translated {
+                newTrans = cue.translatedText?.replacingOccurrences(of: target, with: replacement, options: options)
+            } else {
+                newTrans = cue.translatedText
+            }
+            if newOrig != cue.originalText || newTrans != cue.translatedText {
+                let updated = AISubtitleCue(
+                    id: cue.id,
+                    originalText: newOrig,
+                    translatedText: newTrans,
+                    timestamp: cue.timestamp,
+                    endTimestamp: cue.endTimestamp,
+                    speakerLabel: cue.speakerLabel
+                )
+                cueHistory[idx] = updated
+                cueRingBuffer.update(id: cue.id, with: updated)
+                transcriptIndex.upsert(updated)
+                if activeCue?.id == cue.id {
+                    activeCue = updated
+                }
+                modifiedCount += 1
+            }
+        }
+        return modifiedCount
+    }
+
+    /// Clears captured subtitle history, search index, and active cue.
     public func clearHistory() {
         cueRingBuffer.removeAll()
         cueHistory = []
+        cueIndexByID.removeAll(keepingCapacity: true)
+        transcriptIndex.removeAll()
         activeCue = nil
         previousSegmentCommittedText = ""
+        speakerLabeler.reset()
     }
 
     /// Exports captured AI subtitle history in the specified format (SRT, WebVTT, or ASS).
@@ -894,10 +1256,11 @@ public final class AppleAISubtitleManager: ObservableObject {
             "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"
         ]
         for item in timed {
+            let actor = item.cue.speakerLabel?.replacingOccurrences(of: ",", with: " ") ?? ""
             let body = formattedCueBody(item.cue, lineBreak: "\\N")
                 .replacingOccurrences(of: "\r\n", with: "\\N")
                 .replacingOccurrences(of: "\n", with: "\\N")
-            lines.append("Dialogue: 0,\(Self.formatASSTime(item.start)),\(Self.formatASSTime(item.end)),Default,,0,0,0,,\(body)")
+            lines.append("Dialogue: 0,\(Self.formatASSTime(item.start)),\(Self.formatASSTime(item.end)),Default,\(actor),0,0,0,,\(body)")
         }
         return lines.joined(separator: "\n") + "\n"
     }
@@ -907,18 +1270,22 @@ public final class AppleAISubtitleManager: ObservableObject {
         let firstTime = cueHistory.first?.timestamp ?? 0
         // Only rebase epoch wall-clock timestamps (>= 1e9); preserve media playback timestamps directly.
         let baseOffset: TimeInterval = (firstTime.isFinite && firstTime >= 1_000_000_000) ? firstTime : 0.0
+        let sync = settings.timingSync
 
         var result: [(cue: AISubtitleCue, start: TimeInterval, end: TimeInterval)] = []
         result.reserveCapacity(cueHistory.count)
 
         for idx in cueHistory.indices {
             let cue = cueHistory[idx]
-            let rawStart = cue.timestamp.isFinite ? max(0, cue.timestamp - baseOffset) : 0
-            let start = idx > 0 ? max(rawStart, result[idx - 1].end) : rawStart
+            let rebasedStart = cue.timestamp.isFinite ? max(0, cue.timestamp - baseOffset) : 0
+            let syncedStart = sync.isIdentity ? rebasedStart : sync.adjustedTime(from: rebasedStart)
+            let start = idx > 0 ? max(syncedStart, result[idx - 1].end) : syncedStart
 
             let defaultEnd: TimeInterval
             if let explicitEnd = cue.endTimestamp, explicitEnd.isFinite {
-                defaultEnd = max(start + 0.5, explicitEnd - baseOffset)
+                let rebasedEnd = max(0, explicitEnd - baseOffset)
+                let syncedEnd = sync.isIdentity ? rebasedEnd : sync.adjustedTime(from: rebasedEnd)
+                defaultEnd = max(start + 0.5, syncedEnd)
             } else {
                 defaultEnd = start + 3.0
             }
@@ -926,7 +1293,8 @@ public final class AppleAISubtitleManager: ObservableObject {
             let cappedEnd: TimeInterval
             if idx + 1 < cueHistory.count {
                 let nextRaw = cueHistory[idx + 1].timestamp
-                let nextStart = nextRaw.isFinite ? max(0, nextRaw - baseOffset) : (start + 3.0)
+                let nextRebased = nextRaw.isFinite ? max(0, nextRaw - baseOffset) : (rebasedStart + 3.0)
+                let nextStart = sync.isIdentity ? nextRebased : sync.adjustedTime(from: nextRebased)
                 if nextStart > start + 0.1 {
                     cappedEnd = min(defaultEnd, max(start + 0.1, nextStart - 0.05))
                 } else {
@@ -942,28 +1310,79 @@ public final class AppleAISubtitleManager: ObservableObject {
     }
 
     private func formattedCueBody(_ cue: AISubtitleCue, lineBreak: String) -> String {
+        let prefix = cue.speakerLabel.map { "[\($0)] " } ?? ""
         if let translated = cue.translatedText, !translated.isEmpty {
-            return settings.showBilingualSubtitles
-                ? "\(translated)\(lineBreak)\(cue.originalText)"
-                : translated
+            let effectiveLayout: AISubtitleBilingualLayout
+            if !settings.showBilingualSubtitles && settings.bilingualLayout == .topBottom {
+                effectiveLayout = .targetOnly
+            } else {
+                effectiveLayout = settings.bilingualLayout
+            }
+            switch effectiveLayout {
+            case .topBottom:
+                return "\(prefix)\(translated)\(lineBreak)\(cue.originalText)"
+            case .bottomTop:
+                return "\(prefix)\(cue.originalText)\(lineBreak)\(translated)"
+            case .sideBySide:
+                return "\(prefix)\(cue.originalText) | \(translated)"
+            case .targetOnly:
+                return "\(prefix)\(translated)"
+            case .sourceOnly:
+                return "\(prefix)\(cue.originalText)"
+            }
         }
-        return cue.originalText
+        return "\(prefix)\(cue.originalText)"
     }
 
     private func appendCueToHistory(_ cue: AISubtitleCue) {
         guard !cue.originalText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        if let last = cueRingBuffer.last, last.id == cue.id {
+
+        // O(1) in-place update when refining an already-recorded cue.
+        if let existingIdx = cueIndexByID[cue.id], existingIdx < cueHistory.count, cueHistory[existingIdx].id == cue.id {
             cueRingBuffer.update(id: cue.id, with: cue)
-            cueHistory = cueRingBuffer.orderedArray()
+            cueHistory[existingIdx] = cue
+            transcriptIndex.upsert(cue)
             return
         }
+
         if let last = cueRingBuffer.last,
            last.originalText == cue.originalText,
            abs(cue.timestamp - last.timestamp) < 2.5 {
             return
         }
-        cueRingBuffer.append(cue)
-        cueHistory = cueRingBuffer.orderedArray()
+
+        let wasOutOfOrder = cueRingBuffer.last.map { cue.timestamp.isFinite && cue.timestamp < $0.timestamp } ?? false
+        let evicted = cueRingBuffer.append(cue)
+        if let evicted {
+            transcriptIndex.remove(id: evicted.id)
+        }
+        transcriptIndex.upsert(cue)
+
+        if wasOutOfOrder {
+            // Rare backward seek: rebuild ordered snapshot & index map once.
+            cueHistory = cueRingBuffer.orderedArray()
+            rebuildCueIndexMap()
+        } else {
+            // Fast O(1) amortized append without copying up to 2,000 cues on every tick!
+            if evicted != nil && !cueHistory.isEmpty {
+                let removed = cueHistory.removeFirst()
+                cueIndexByID.removeValue(forKey: removed.id)
+                // Re-index indices after eviction only when ring buffer is saturated.
+                cueHistory.append(cue)
+                rebuildCueIndexMap()
+            } else {
+                cueIndexByID[cue.id] = cueHistory.count
+                cueHistory.append(cue)
+            }
+        }
+    }
+
+    private func rebuildCueIndexMap() {
+        cueIndexByID.removeAll(keepingCapacity: true)
+        cueIndexByID.reserveCapacity(cueHistory.count)
+        for (i, item) in cueHistory.enumerated() {
+            cueIndexByID[item.id] = i
+        }
     }
 
     private static func formatSRTTime(_ seconds: TimeInterval) -> String {
@@ -1001,51 +1420,80 @@ public final class AppleAISubtitleManager: ObservableObject {
     }
 
     /// Updates the translated line produced by Apple's `TranslationSession` (invoked from SwiftUI `.translationTask`).
-    /// Updates both `activeCue` and `cueHistory` (even if `activeCue` already advanced), ignores stale language epochs,
-    /// and populates the LRU cache.
-    public func applyTranslatedText(_ translated: String, for cueID: UUID, expectedEpoch: UInt64? = nil) {
+    /// Guards against stale language epochs AND stale partial utterances (`expectedOriginalText`) so an older
+    /// partial translation can never overwrite a refined utterance or poison its LRU cache key!
+    public func applyTranslatedText(
+        _ translated: String,
+        for cueID: UUID,
+        expectedEpoch: UInt64? = nil,
+        expectedOriginalText: String? = nil
+    ) {
         if let expectedEpoch, expectedEpoch != translationEpoch {
             return
         }
-        let finalTranslated = applyGlossaryIfEnabled(translated, scope: .translated)
-        var sourceTextForCache: String?
+        let finalTranslated = postProcessText(
+            translated,
+            scope: .translated,
+            languageCode: settings.targetLanguage.resolvedLocaleIdentifier
+        )
 
+        // Always cache valid translations under the exact source text that was translated.
+        if let expectedOriginalText, !expectedOriginalText.isEmpty, !finalTranslated.isEmpty {
+            translationCache.put(finalTranslated, forKey: translationCacheKey(for: expectedOriginalText))
+        }
+
+        var fallbackCacheSource: String?
         if let current = activeCue, current.id == cueID {
-            sourceTextForCache = current.originalText
+            if let expectedOriginalText, current.originalText != expectedOriginalText {
+                // Active utterance already grew beyond the translated snapshot; do not overwrite.
+                return
+            }
+            fallbackCacheSource = current.originalText
             lastTranslatedSourceText = current.originalText
             let updated = AISubtitleCue(
                 id: current.id,
                 originalText: current.originalText,
                 translatedText: finalTranslated,
                 timestamp: current.timestamp,
-                endTimestamp: current.endTimestamp
+                endTimestamp: current.endTimestamp,
+                speakerLabel: current.speakerLabel
             )
             activeCue = updated
-            if cueRingBuffer.update(id: cueID, with: updated) {
-                cueHistory = cueRingBuffer.orderedArray()
+            if let idx = cueIndexByID[cueID], idx < cueHistory.count, cueHistory[idx].id == cueID {
+                cueRingBuffer.update(id: cueID, with: updated)
+                cueHistory[idx] = updated
+                transcriptIndex.upsert(updated)
             }
-        } else if let idx = cueHistory.lastIndex(where: { $0.id == cueID }) {
+        } else if let idx = cueIndexByID[cueID], idx < cueHistory.count, cueHistory[idx].id == cueID {
             let existing = cueHistory[idx]
-            sourceTextForCache = existing.originalText
+            if let expectedOriginalText, existing.originalText != expectedOriginalText {
+                return
+            }
+            fallbackCacheSource = existing.originalText
             let updated = AISubtitleCue(
                 id: existing.id,
                 originalText: existing.originalText,
                 translatedText: finalTranslated,
                 timestamp: existing.timestamp,
-                endTimestamp: existing.endTimestamp
+                endTimestamp: existing.endTimestamp,
+                speakerLabel: existing.speakerLabel
             )
-            if cueRingBuffer.update(id: cueID, with: updated) {
-                cueHistory = cueRingBuffer.orderedArray()
-            }
+            cueRingBuffer.update(id: cueID, with: updated)
+            cueHistory[idx] = updated
+            transcriptIndex.upsert(updated)
         }
 
-        if let src = sourceTextForCache, !src.isEmpty, !finalTranslated.isEmpty {
+        if expectedOriginalText == nil,
+           let src = fallbackCacheSource,
+           !src.isEmpty,
+           !finalTranslated.isEmpty {
             translationCache.put(finalTranslated, forKey: translationCacheKey(for: src))
         }
     }
 
     public func stopLiveRecognition() {
         recognitionGeneration &+= 1
+        lastProcessedCallbackSeq = 0
         segmentRolloverTask?.cancel()
         segmentRolloverTask = nil
         errorRecoveryTask?.cancel()
@@ -1072,9 +1520,30 @@ public final class AppleAISubtitleManager: ObservableObject {
                 originalText: current.originalText,
                 translatedText: nil,
                 timestamp: current.timestamp,
-                endTimestamp: current.endTimestamp
+                endTimestamp: current.endTimestamp,
+                speakerLabel: current.speakerLabel
             )
         }
+    }
+
+    private func rebuildMaskFilter() {
+        maskFilter = AISubtitleContentMaskFilter(
+            blockedTerms: settings.blockedSpoilerTerms,
+            includeDefaultProfanity: settings.enableProfanityFilter,
+            maskStyle: settings.maskStyle
+        )
+    }
+
+    private func postProcessText(_ text: String, scope: AISubtitleGlossaryScope, languageCode: String?) -> String {
+        var result = text
+        if settings.enablePunctuationNormalization {
+            result = textNormalizer.normalize(result, languageCode: languageCode)
+        }
+        result = applyGlossaryIfEnabled(result, scope: scope)
+        if !maskFilter.isEmpty {
+            result = maskFilter.mask(result)
+        }
+        return result
     }
 
     private func translationCacheKey(for sourceText: String) -> String {

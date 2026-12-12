@@ -1,7 +1,7 @@
 import Foundation
 import MediaTransportCore
 
-/// Classification of an account's stored OAuth token health (N04).
+/// Classification of an account's stored OAuth/Cookie credential health (N04).
 public enum TokenHealthStatus: String, Codable, Hashable, Sendable {
     case valid
     case expiringSoon
@@ -86,7 +86,39 @@ public struct CDNEndpointScore: Codable, Hashable, Identifiable, Sendable {
     }
 }
 
-/// Probes cloud account token health, API latency, Range throughput, and ranks CDN endpoints (N04).
+/// Proactive warning emitted when a cloud account's token or cookie is nearing expiry (N016).
+public struct CloudDriveTokenExpiryWarning: Codable, Hashable, Identifiable, Sendable {
+    public let id: String
+    public let accountID: String
+    public let provider: CloudDriveProvider
+    public let displayName: String
+    public let status: TokenHealthStatus
+    public let expiresInSeconds: TimeInterval?
+    public let canAutoRefresh: Bool
+    public let recommendedAction: String
+
+    public init(
+        accountID: String,
+        provider: CloudDriveProvider,
+        displayName: String,
+        status: TokenHealthStatus,
+        expiresInSeconds: TimeInterval?,
+        canAutoRefresh: Bool,
+        recommendedAction: String
+    ) {
+        self.id = accountID
+        self.accountID = accountID
+        self.provider = provider
+        self.displayName = displayName
+        self.status = status
+        self.expiresInSeconds = expiresInSeconds
+        self.canAutoRefresh = canAutoRefresh
+        self.recommendedAction = recommendedAction
+    }
+}
+
+/// Probes cloud account token health, API latency, OOM-safe Range throughput, true TTFB,
+/// and ranks CDN endpoints (N04, P018).
 public actor StorageDiagnosticsService {
     public static let shared = StorageDiagnosticsService()
 
@@ -101,12 +133,16 @@ public actor StorageDiagnosticsService {
         self.session = session
     }
 
-    /// Evaluates stored OAuth token expiry and refreshability without performing network I/O.
+    /// Evaluates stored OAuth/Cookie credential expiry and refreshability without performing network I/O.
     public nonisolated static func evaluateTokenHealth(
         _ tokens: CloudDriveTokens?,
         now: Date = Date()
     ) -> (status: TokenHealthStatus, expiresIn: TimeInterval?) {
-        guard let tokens, !tokens.accessToken.isEmpty else {
+        guard let tokens else {
+            return (.missing, nil)
+        }
+        let hasCredential = !tokens.accessToken.isEmpty || tokens.hasCookieCredentials
+        guard hasCredential else {
             return (.missing, nil)
         }
         guard let expiresAt = tokens.expiresAt else {
@@ -238,6 +274,7 @@ public actor StorageDiagnosticsService {
         }
     }
 
+    /// OOM-safe CDN probe measuring true TTFB separately from body transfer throughput (fixes B028).
     private func probeCDNEndpoint(
         url: URL,
         headers: [String: String],
@@ -251,20 +288,20 @@ public actor StorageDiagnosticsService {
         }
         request.setValue("bytes=0-\(probeBytes - 1)", forHTTPHeaderField: "Range")
 
-        let started = Date()
         do {
-            let (data, response) = try await session.data(for: request)
-            let elapsed = max(0.001, Date().timeIntervalSince(started))
-            let ttfbMs = elapsed * 1000.0
-
-            guard let http = response as? HTTPURLResponse else {
-                return CDNEndpointScore(url: url, score: 0, errorSummary: "非 HTTP 响应")
-            }
-
+            let result = try await BoundedRangeTaskRunner.fetchWithTiming(
+                request: request,
+                session: session,
+                requestedStart: 0,
+                expectedLength: probeBytes,
+                hardByteCap: probeBytes
+            )
+            let http = result.response
+            let ttfbMs = result.ttfbSeconds * 1000.0
             let ok = (200...299).contains(http.statusCode)
             let supportsRange = http.statusCode == 206
                 || (http.value(forHTTPHeaderField: "Accept-Ranges")?.lowercased().contains("bytes") == true)
-            let bps = ok ? Double(data.count) / elapsed : 0
+            let bps = ok ? Double(result.data.count) / max(0.001, result.totalSeconds) : 0
             let score = ok
                 ? Self.computeCDNScore(ttfbMs: ttfbMs, throughputBytesPerSecond: bps, supportsRange: supportsRange)
                 : 0
@@ -327,13 +364,11 @@ public actor StorageDiagnosticsService {
         supportsRange: Bool
     ) -> Int {
         var score = supportsRange ? 25 : 5
-        // Latency component (up to 35 pts)
         if ttfbMs <= 80 { score += 35 }
         else if ttfbMs <= 200 { score += 28 }
         else if ttfbMs <= 500 { score += 18 }
         else if ttfbMs <= 1200 { score += 8 }
 
-        // Throughput component (up to 40 pts)
         let mbps = throughputBytesPerSecond / (1024 * 1024)
         if mbps >= 30 { score += 40 }
         else if mbps >= 15 { score += 32 }
@@ -342,5 +377,91 @@ public actor StorageDiagnosticsService {
         else if mbps > 0 { score += 5 }
 
         return min(100, max(0, score))
+    }
+}
+
+/// Scans connected accounts for upcoming token/cookie expirations and proactively refreshes
+/// refreshable credentials in the background before playback hits 401 errors (N016).
+public actor CloudDriveTokenPreWarner {
+    public static let shared = CloudDriveTokenPreWarner()
+
+    private let accountStore: CloudDriveAccountStore
+    private let oauthClient: CloudDriveOAuthClient
+
+    public init(
+        accountStore: CloudDriveAccountStore = .shared,
+        oauthClient: CloudDriveOAuthClient = CloudDriveOAuthClient()
+    ) {
+        self.accountStore = accountStore
+        self.oauthClient = oauthClient
+    }
+
+    /// Scans all connected accounts and returns warnings for any credential expiring within `leadTimeSeconds`.
+    public func scanWarnings(
+        leadTimeSeconds: TimeInterval = 3600,
+        now: Date = Date()
+    ) async -> [CloudDriveTokenExpiryWarning] {
+        let accounts = await accountStore.accounts()
+        var warnings: [CloudDriveTokenExpiryWarning] = []
+
+        for account in accounts {
+            let tokens = await accountStore.tokens(for: account.id)
+            let (status, expiresIn) = StorageDiagnosticsService.evaluateTokenHealth(tokens, now: now)
+            let withinLeadWindow = expiresIn.map { $0 <= leadTimeSeconds } ?? false
+            guard status != .valid || withinLeadWindow else { continue }
+
+            let canRefresh = (tokens?.refreshToken?.isEmpty == false)
+                || (account.provider == .cloud123 && tokens?.clientID != nil && tokens?.clientSecret != nil)
+                || (account.provider == .quarkPan && tokens?.hasCookieCredentials == true)
+
+            let action: String
+            switch status {
+            case .missing:
+                action = "请重新登录 \(account.provider.displayName)"
+            case .expiredNoRefresh:
+                action = "凭证已过期，请扫码或重新授权"
+            case .expiredRefreshable:
+                action = "凭证已过期，可自动静默刷新"
+            case .expiringSoon, .valid:
+                action = canRefresh ? "即将过期，建议后台预刷新" : "即将过期，请准备重新登录"
+            }
+
+            warnings.append(CloudDriveTokenExpiryWarning(
+                accountID: account.id,
+                provider: account.provider,
+                displayName: account.displayName,
+                status: status,
+                expiresInSeconds: expiresIn,
+                canAutoRefresh: canRefresh,
+                recommendedAction: action
+            ))
+        }
+        return warnings.sorted { ($0.expiresInSeconds ?? -.infinity) < ($1.expiresInSeconds ?? -.infinity) }
+    }
+
+    /// Proactively refreshes all expiring/expired refreshable accounts concurrently and returns refreshed account IDs.
+    @discardableResult
+    public func preWarmRefreshableAccounts(leadTimeSeconds: TimeInterval = 3600) async -> [String] {
+        let warnings = await scanWarnings(leadTimeSeconds: leadTimeSeconds)
+        let refreshable = warnings.filter(\.canAutoRefresh)
+        guard !refreshable.isEmpty else { return [] }
+
+        var refreshedIDs: [String] = []
+        for warning in refreshable {
+            guard let tokens = await accountStore.tokens(for: warning.accountID) else { continue }
+            do {
+                let refreshed = try await oauthClient.refreshToken(
+                    provider: warning.provider,
+                    currentTokens: tokens,
+                    fallbackConfig: CloudDriveOAuthConfig.fromBundle(provider: warning.provider)
+                )
+                if try await accountStore.saveTokensIfAccountExists(refreshed, for: warning.accountID) {
+                    refreshedIDs.append(warning.accountID)
+                }
+            } catch {
+                continue
+            }
+        }
+        return refreshedIDs
     }
 }
