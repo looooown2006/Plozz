@@ -130,8 +130,9 @@ public struct CloudFolderPickerSheet: View {
                                 .font(.caption)
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 6)
+                                .foregroundStyle(customPathDraft == folder ? Color.white : Color.primary)
                                 .background(
-                                    customPathDraft == folder ? Color.accentColor.opacity(0.18) : Color.secondary.opacity(0.12),
+                                    customPathDraft == folder ? PersonalMediaButtonTheme.primaryBlue : Color.secondary.opacity(0.12),
                                     in: Capsule()
                                 )
                         }
@@ -322,6 +323,9 @@ public struct PanSearchSettingsSheet: View {
     @State private var testingSourceID: String?
     @State private var isTestingAll = false
     @State private var testStatusMap: [String: String] = [:]
+    @State private var latestTests: [String: PanSearchSourceStatus] = [:]
+    @State private var healthMap: [String: PanSourceHealthSnapshot] = [:]
+    @State private var cacheCleared = false
 
     private let searchService = PanResourceSearchService()
 
@@ -357,6 +361,10 @@ public struct PanSearchSettingsSheet: View {
             quarkDefaultFolder = loaded.defaultSavePath(for: .quarkPan)
             baiduDefaultFolder = loaded.defaultSavePath(for: .baiduPan)
             instantPlayFolder = loaded.instantPlayFolderPath
+            while !Task.isCancelled {
+                await refreshHealth()
+                do { try await Task.sleep(for: .seconds(2)) } catch { break }
+            }
         }
     }
 
@@ -425,79 +433,112 @@ public struct PanSearchSettingsSheet: View {
         }
     }
 
+    @ViewBuilder
     private var configuredSourcesSection: some View {
-        Section {
-            HStack(spacing: 10) {
-                Button {
-                    Task { await testAllSourcesNow() }
-                } label: {
-                    HStack(spacing: 6) {
-                        if isTestingAll {
-                            ProgressView().controlSize(.mini)
-                        } else {
-                            Image(systemName: "stethoscope")
-                        }
-                        Text(isTestingAll ? "测试中…" : "一键全测所有源")
-                            .font(.caption.weight(.semibold))
-                    }
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(PersonalMediaButtonTheme.primaryBlue)
-                .foregroundStyle(.white)
-                .disabled(isTestingAll || prefs.sources.isEmpty)
+        sourceActionsSection
+        sourceGroup(.customJSONTemplate, title: "免代理直连源")
+        sourceGroup(.panSouAPI, title: "PanSou 聚合接口")
+        sourceGroup(.telegramChannel, title: "Telegram 频道源")
+    }
 
-                Spacer()
-
-                Button("恢复默认源") {
-                    Task {
-                        prefs = await PanSearchConfigStore.shared.resetToVerifiedDefaults()
-                        testStatusMap = [:]
-                    }
-                }
-                .font(.caption)
-                .buttonStyle(.bordered)
+    private var sourceActionsSection: some View {
+        Section("源检测与缓存") {
+            Button {
+                Task { await testAllSourcesNow() }
+            } label: {
+                Label(isTestingAll ? "测试中…" : "一键全测所有源", systemImage: "stethoscope")
             }
+            .buttonStyle(.borderedProminent)
+            .tint(PersonalMediaButtonTheme.primaryBlue)
+            .foregroundStyle(.white)
+            .disabled(isTestingAll || testingSourceID != nil || prefs.sources.isEmpty)
 
-            ForEach($prefs.sources) { $source in
-                VStack(alignment: .leading, spacing: 6) {
-                    Toggle(isOn: $source.isEnabled) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(source.name)
-                                .font(.subheadline.weight(.medium))
-                            Text("\(source.kind.displayName) · \(source.endpoint)")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        }
-                    }
-                    HStack {
-                        if let status = testStatusMap[source.id] {
-                            Text(status)
-                                .font(.caption2)
-                                .foregroundStyle(status.hasPrefix("正常") ? .green : .orange)
-                        }
-                        Spacer()
-                        Button {
-                            let snapshot = source
-                            Task { await testSource(snapshot) }
-                        } label: {
-                            if testingSourceID == source.id {
-                                ProgressView().controlSize(.mini)
-                            } else {
-                                Text("测试连接").font(.caption2)
-                            }
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
-                    }
+            Button("一键关闭超时/失效源") {
+                for index in prefs.sources.indices where latestTests[prefs.sources[index].id]?.succeeded == false {
+                    prefs.sources[index].isEnabled = false
                 }
+                Task { await persistChanges() }
+            }
+            .disabled(isTestingAll || !latestTests.values.contains { !$0.succeeded })
+
+            Button(cacheCleared ? "搜索缓存已清空" : "清空搜索缓存") {
+                Task {
+                    await PanSearchResultCache.shared.clearAll()
+                    cacheCleared = true
+                }
+            }
+            Button("恢复 28 个实测默认源") {
+                prefs.sources = PanSearchPreferences.defaultSources
+                testStatusMap = [:]
+                latestTests = [:]
+                Task {
+                    await persistChanges()
+                    await PanSourceHealthTracker.shared.resetAll()
+                    await refreshHealth()
+                }
+            }
+            .disabled(isTestingAll || testingSourceID != nil)
+        }
+    }
+
+    private func sourceGroup(_ kind: PanSearchSourceKind, title: String) -> some View {
+        let indices = prefs.sources.indices.filter { prefs.sources[$0].kind == kind }
+        return Section(title) {
+            ForEach(indices, id: \.self) { index in
+                sourceRow($prefs.sources[index])
             }
             .onDelete { offsets in
-                prefs.sources.remove(atOffsets: offsets)
+                let ids = Set(offsets.map { prefs.sources[indices[$0]].id })
+                prefs.sources.removeAll { ids.contains($0.id) }
             }
-        } header: {
-            Text("已配置源（\(prefs.sources.count)）")
         }
+    }
+
+    private func sourceRow(_ source: Binding<PanSearchSourceConfig>) -> some View {
+        let snapshot = source.wrappedValue
+        return VStack(alignment: .leading, spacing: 6) {
+            Toggle(isOn: source.isEnabled) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(snapshot.name).font(.subheadline.weight(.medium))
+                    Text(snapshot.endpoint).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                }
+            }
+            HStack {
+                VStack(alignment: .leading) {
+                    Text(healthText(snapshot.id)).font(.caption2).foregroundStyle(.secondary)
+                    if let status = testStatusMap[snapshot.id] {
+                        Text(status).font(.caption2)
+                            .foregroundStyle(status.hasPrefix("正常") ? .green : .orange)
+                    }
+                }
+                Spacer()
+                Button {
+                    Task { await testSource(snapshot) }
+                } label: {
+                    Text(testingSourceID == snapshot.id ? "测试中…" : "测试连接").font(.caption2)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .disabled(isTestingAll || testingSourceID != nil)
+            }
+        }
+    }
+
+    private func healthText(_ id: String) -> String {
+        guard let health = healthMap[id], health.successCount + health.failureCount > 0 else { return "尚未检测" }
+        let latency = Int(health.ewmaLatencyMs)
+        if let until = health.cooldownUntil {
+            return "冷却中 · \(max(0, Int(until.timeIntervalSinceNow)))s · \(latency)ms"
+        }
+        return "\(health.successCount) 次成功 · \(health.failureCount) 次失败 · \(latency)ms"
+    }
+
+    private func refreshHealth() async {
+        let ids = prefs.sources.map(\.id)
+        var snapshots: [String: PanSourceHealthSnapshot] = [:]
+        for id in ids { snapshots[id] = await PanSourceHealthTracker.shared.snapshot(for: id) }
+        guard !Task.isCancelled else { return }
+        healthMap = snapshots
     }
 
     private var endpointPlaceholder: String {
@@ -535,6 +576,8 @@ public struct PanSearchSettingsSheet: View {
         testingSourceID = source.id
         defer { testingSourceID = nil }
         let status = await searchService.testSource(source)
+        latestTests[source.id] = status
+        await refreshHealth()
         if let err = status.errorMessage {
             testStatusMap[source.id] = "失败：\(err)"
         } else {
@@ -546,6 +589,8 @@ public struct PanSearchSettingsSheet: View {
         isTestingAll = true
         defer { isTestingAll = false }
         let results = await searchService.testAllSources(prefs.sources, query: "三体")
+        latestTests = Dictionary(uniqueKeysWithValues: results.map { ($0.id, $0) })
+        await refreshHealth()
         for st in results {
             if let err = st.errorMessage {
                 testStatusMap[st.id] = "失败：\(err)"

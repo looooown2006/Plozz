@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import MediaTransportCore
 
 // MARK: - Cloud Resource Kind
@@ -250,76 +251,75 @@ public struct PanSearchPreferences: Codable, Hashable, Sendable {
         CloudDriveProvider.cloud123.rawValue: "Plozz/搜盘转存"
     ]
 
-    /// Legacy broken v1 channel IDs replaced during automatic v2 migration.
+    /// Legacy broken v1 channel IDs replaced during automatic migration.
     public static let deprecatedV1SourceIDs: Set<String> = [
         "tg-quark-4k", "tg-baidu-share", "tg-pan123-share", "tg-yyets-share"
     ]
 
     public static let defaultSources: [PanSearchSourceConfig] = [
         PanSearchSourceConfig(
-            id: "web-quark4k-flarum",
-            name: "直连 · 夸克 4K 社区（免代理）",
+            id: "web-quark4k-flarum", name: "直连 · 夸克 4K 社区（免代理）",
             kind: .customJSONTemplate,
             endpoint: "https://quark4k.com/api/discussions?filter[q]={query}&include=firstPost&page[limit]=20",
-            isEnabled: true,
-            priorityWeight: 95
+            priorityWeight: 98
         ),
         PanSearchSourceConfig(
-            id: "web-squark-api",
-            name: "直连 · 热门夸克接口（免代理）",
+            id: "web-squark-api", name: "直连 · 热门夸克接口（免代理）",
             kind: .customJSONTemplate,
-            endpoint: "https://squark.cc.cd/api/search?kw={query}",
-            isEnabled: true,
-            priorityWeight: 90
+            endpoint: "https://squark.cc.cd/api/search?kw={query}", priorityWeight: 92
         ),
-        PanSearchSourceConfig(
-            id: "tg-aliyun-4k-movies",
-            name: "TG · 4K 影视三盘（夸克/百度/阿里）",
-            kind: .telegramChannel,
-            endpoint: "Aliyun_4K_Movies",
-            isEnabled: true,
-            priorityWeight: 92
-        ),
-        PanSearchSourceConfig(
-            id: "tg-bdwpzhpd",
-            name: "TG · 百度网盘资源综合",
-            kind: .telegramChannel,
-            endpoint: "bdwpzhpd",
-            isEnabled: true,
-            priorityWeight: 88
-        ),
-        PanSearchSourceConfig(
-            id: "tg-quark-movies",
-            name: "TG · 夸克影视频道",
-            kind: .telegramChannel,
-            endpoint: "Quark_Movies",
-            isEnabled: true,
-            priorityWeight: 86
-        ),
-        PanSearchSourceConfig(
-            id: "tg-q66share",
-            name: "TG · Q66 多盘精选",
-            kind: .telegramChannel,
-            endpoint: "Q66Share",
-            isEnabled: true,
-            priorityWeight: 80
-        ),
-        PanSearchSourceConfig(
-            id: "tg-quarkfree",
-            name: "TG · QuarkFree 夸克资源",
-            kind: .telegramChannel,
-            endpoint: "QuarkFree",
-            isEnabled: true,
-            priorityWeight: 78
-        ),
-        PanSearchSourceConfig(
-            id: "tg-panjclub",
-            name: "TG · PanjClub 网盘分享",
-            kind: .telegramChannel,
-            endpoint: "PanjClub",
-            isEnabled: true,
-            priorityWeight: 75
-        )
+        PanSearchSourceConfig(id: "tg-tg654tg", name: "TG · TG654TG",
+                              kind: .telegramChannel, endpoint: "TG654TG", priorityWeight: 90),
+        PanSearchSourceConfig(id: "tg-tgbokee", name: "TG · tgbokee",
+                              kind: .telegramChannel, endpoint: "tgbokee", priorityWeight: 89),
+        PanSearchSourceConfig(id: "tg-leoziyuan", name: "TG · leoziyuan",
+                              kind: .telegramChannel, endpoint: "leoziyuan", priorityWeight: 88),
+        PanSearchSourceConfig(id: "tg-wppindao", name: "TG · WPpindao",
+                              kind: .telegramChannel, endpoint: "WPpindao", priorityWeight: 87),
+        PanSearchSourceConfig(id: "tg-kduanju", name: "TG · kduanju",
+                              kind: .telegramChannel, endpoint: "kduanju", priorityWeight: 86),
+        PanSearchSourceConfig(id: "tg-kuyupan", name: "TG · kuyupan",
+                              kind: .telegramChannel, endpoint: "kuyupan", priorityWeight: 85),
+        PanSearchSourceConfig(id: "tg-aliyun-4k-movies", name: "TG · Aliyun_4K_Movies",
+                              kind: .telegramChannel, endpoint: "Aliyun_4K_Movies", priorityWeight: 84),
+        PanSearchSourceConfig(id: "tg-ucquark", name: "TG · ucquark",
+                              kind: .telegramChannel, endpoint: "ucquark", priorityWeight: 83),
+        PanSearchSourceConfig(id: "tg-netdisk_movies", name: "TG · Netdisk_Movies",
+                              kind: .telegramChannel, endpoint: "Netdisk_Movies", priorityWeight: 82),
+        PanSearchSourceConfig(id: "tg-vip115hot", name: "TG · vip115hot",
+                              kind: .telegramChannel, endpoint: "vip115hot", priorityWeight: 81),
+        PanSearchSourceConfig(id: "tg-yydf_hzl", name: "TG · yydf_hzl",
+                              kind: .telegramChannel, endpoint: "yydf_hzl", priorityWeight: 80),
+        PanSearchSourceConfig(id: "tg-phzvip", name: "TG · phzvip",
+                              kind: .telegramChannel, endpoint: "phzvip", priorityWeight: 79),
+        PanSearchSourceConfig(id: "tg-yunpanx", name: "TG · yunpanx",
+                              kind: .telegramChannel, endpoint: "yunpanx", priorityWeight: 78),
+        PanSearchSourceConfig(id: "tg-xiangxiunbb", name: "TG · XiangxiuNBB",
+                              kind: .telegramChannel, endpoint: "XiangxiuNBB", priorityWeight: 77),
+        PanSearchSourceConfig(id: "tg-wpan8", name: "TG · wpan8",
+                              kind: .telegramChannel, endpoint: "wpan8", priorityWeight: 76),
+        PanSearchSourceConfig(id: "tg-gokuapan", name: "TG · gokuapan",
+                              kind: .telegramChannel, endpoint: "gokuapan", priorityWeight: 75),
+        PanSearchSourceConfig(id: "tg-bdwpzhpd", name: "TG · bdwpzhpd",
+                              kind: .telegramChannel, endpoint: "bdwpzhpd", priorityWeight: 74),
+        PanSearchSourceConfig(id: "tg-wp123zy", name: "TG · wp123zy",
+                              kind: .telegramChannel, endpoint: "wp123zy", priorityWeight: 73),
+        PanSearchSourceConfig(id: "tg-sharealiyun", name: "TG · shareAliyun",
+                              kind: .telegramChannel, endpoint: "shareAliyun", priorityWeight: 72),
+        PanSearchSourceConfig(id: "tg-dianying4k", name: "TG · dianying4k",
+                              kind: .telegramChannel, endpoint: "dianying4k", priorityWeight: 71),
+        PanSearchSourceConfig(id: "tg-tgsearchers7", name: "TG · tgsearchers7",
+                              kind: .telegramChannel, endpoint: "tgsearchers7", priorityWeight: 70),
+        PanSearchSourceConfig(id: "tg-panzi88com", name: "TG · Panzi88com",
+                              kind: .telegramChannel, endpoint: "Panzi88com", priorityWeight: 69),
+        PanSearchSourceConfig(id: "tg-youxigs", name: "TG · youxigs",
+                              kind: .telegramChannel, endpoint: "youxigs", priorityWeight: 68),
+        PanSearchSourceConfig(id: "tg-quark-movies", name: "TG · Quark_Movies",
+                              kind: .telegramChannel, endpoint: "Quark_Movies", priorityWeight: 67),
+        PanSearchSourceConfig(id: "tg-q66share", name: "TG · Q66Share",
+                              kind: .telegramChannel, endpoint: "Q66Share", priorityWeight: 66),
+        PanSearchSourceConfig(id: "tg-quarkfree", name: "TG · QuarkFree",
+                              kind: .telegramChannel, endpoint: "QuarkFree", priorityWeight: 65)
     ]
 }
 
@@ -327,7 +327,8 @@ public struct PanSearchPreferences: Codable, Hashable, Sendable {
 public actor PanSearchConfigStore {
     public static let shared = PanSearchConfigStore()
 
-    private let defaultsKey = "com.thatcube.plozz.panSearchPreferences.v2"
+    private let defaultsKey = "com.thatcube.plozz.panSearchPreferences.v3"
+    private let legacyV2Key = "com.thatcube.plozz.panSearchPreferences.v2"
     private let legacyV1Key = "com.thatcube.plozz.panSearchPreferences.v1"
     private let suiteName: String?
     private var cached: PanSearchPreferences?
@@ -351,15 +352,28 @@ public actor PanSearchConfigStore {
             cached = decoded
             return decoded
         }
-        // Migrate v1 installs automatically: drop dead v1 default channels, keep any user-added custom sources,
-        // and prepend the live-verified v2 default sources.
-        if let legacyData = store.data(forKey: legacyV1Key),
-           var migrated = try? JSONDecoder().decode(PanSearchPreferences.self, from: legacyData) {
-            let v2IDs = Set(PanSearchPreferences.defaultSources.map(\.id))
-            let customSources = migrated.sources.filter { src in
-                !PanSearchPreferences.deprecatedV1SourceIDs.contains(src.id) && !v2IDs.contains(src.id)
+        for legacyKey in [legacyV2Key, legacyV1Key] {
+            guard let data = store.data(forKey: legacyKey),
+                  var migrated = try? JSONDecoder().decode(PanSearchPreferences.self, from: data) else { continue }
+            let defaultIDs = Set(PanSearchPreferences.defaultSources.map(\.id))
+            var seenIDs: Set<String> = []
+            var seenEndpoints: Set<String> = []
+            // Preserve user sources and enabled choices, including equivalent sources under custom IDs.
+            let retained = migrated.sources.filter { source in
+                guard !PanSearchPreferences.deprecatedV1SourceIDs.contains(source.id),
+                      !defaultIDs.contains(source.id) else { return false }
+                return seenIDs.insert(source.id).inserted
+                    && seenEndpoints.insert(source.endpoint.lowercased()).inserted
             }
-            migrated.sources = customSources + PanSearchPreferences.defaultSources
+            let defaults = PanSearchPreferences.defaultSources.compactMap { source -> PanSearchSourceConfig? in
+                guard seenEndpoints.insert(source.endpoint.lowercased()).inserted else { return nil }
+                var updated = source
+                if let previous = migrated.sources.first(where: { $0.id == source.id }) {
+                    updated.isEnabled = previous.isEnabled
+                }
+                return updated
+            }
+            migrated.sources = retained + defaults
             save(migrated)
             return migrated
         }
@@ -450,7 +464,7 @@ public enum PanSearchSortMode: String, CaseIterable, Identifiable, Sendable {
 }
 
 /// Single deduplicated cloud-drive search hit ready for display, saving, or instant play.
-public struct PanSearchResultItem: Identifiable, Hashable, Sendable {
+public struct PanSearchResultItem: Identifiable, Hashable, Codable, Sendable {
     public let id: String
     public let title: String
     public let shareURL: URL
@@ -498,7 +512,7 @@ public struct PanSearchResultItem: Identifiable, Hashable, Sendable {
 }
 
 /// Per-source execution status returned alongside aggregated results.
-public struct PanSearchSourceStatus: Identifiable, Hashable, Sendable {
+public struct PanSearchSourceStatus: Identifiable, Hashable, Codable, Sendable {
     public let id: String
     public let sourceName: String
     public let kind: PanSearchSourceKind
@@ -526,7 +540,7 @@ public struct PanSearchSourceStatus: Identifiable, Hashable, Sendable {
 }
 
 /// Complete aggregated search response across all enabled sources.
-public struct PanAggregatedSearchResponse: Sendable {
+public struct PanAggregatedSearchResponse: Codable, Sendable {
     public let query: String
     public let items: [PanSearchResultItem]
     public let sourceStatuses: [PanSearchSourceStatus]
@@ -548,9 +562,9 @@ public struct PanAggregatedSearchResponse: Sendable {
 // MARK: - Regex Helper
 
 private final class PanRegexBox: @unchecked Sendable {
-    let regex: NSRegularExpression
+    let regex: NSRegularExpression?
     init(_ pattern: String, options: NSRegularExpression.Options = [.caseInsensitive]) {
-        self.regex = try! NSRegularExpression(pattern: pattern, options: options)
+        self.regex = try? NSRegularExpression(pattern: pattern, options: options)
     }
 }
 
@@ -564,6 +578,8 @@ private final class PanRegexBox: @unchecked Sendable {
 public struct PanResourceSearchService: Sendable {
     private let session: URLSession
     private let perSourceTimeoutSeconds: TimeInterval
+    private let cache: PanSearchResultCache
+    private let healthTracker: PanSourceHealthTracker
 
     private static let broadLinkRegex = PanRegexBox(
         #"(?:https?://(?:pan\.quark\.cn|drive\.quark\.cn|pan\.baidu\.com|yun\.baidu\.com|(?:www\.)?(?:123pan|123684|123865|123912)\.[a-z]+|(?:www\.)?(?:alipan|aliyundrive)\.com|drive\.uc\.cn|pan\.xunlei\.com|cloud\.189\.cn|(?:caiyun|yun)\.139\.com|(?:115|115cdn|anxia)\.com|mypikpak\.com|drive\.google\.com|1drv\.ms|onedrive\.live\.com|(?:www\.)?dropbox\.com)/[^\s<>\"'\u3000\uFF0C\u3002\uFF1B]+|magnet:\?xt=urn:btih:[A-Za-z0-9]+[^\s<>\"']*)"#
@@ -579,11 +595,15 @@ public struct PanResourceSearchService: Sendable {
     ]
 
     public init(
-        session: URLSession = CloudDriveHTTPPool.shared.apiSession,
-        perSourceTimeoutSeconds: TimeInterval = 10
+        session: URLSession = PanResourceSearchService.searchSession,
+        perSourceTimeoutSeconds: TimeInterval = 6,
+        cache: PanSearchResultCache = .shared,
+        healthTracker: PanSourceHealthTracker = .shared
     ) {
         self.session = session
-        self.perSourceTimeoutSeconds = max(3, perSourceTimeoutSeconds)
+        self.perSourceTimeoutSeconds = max(0.01, perSourceTimeoutSeconds)
+        self.cache = cache
+        self.healthTracker = healthTracker
     }
 
     /// Runs a concurrent search across all enabled sources, deduplicates links, tags quality, and ranks results.
@@ -594,97 +614,201 @@ public struct PanResourceSearchService: Sendable {
         loggedInProviders: Set<CloudDriveProvider> = [],
         boostLoggedInProviders: Bool = true
     ) async -> PanAggregatedSearchResponse {
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            return PanAggregatedSearchResponse(query: "", items: [], sourceStatuses: [], elapsedMs: 0)
-        }
-
-        let start = Date()
-
-        // Fast-path: if the user pasted one or more share links directly into the search bar, parse immediately.
-        let pastedHits = Self.extractResultsFromPlainText(
-            trimmed,
-            sourceName: "直接识别链接",
-            query: trimmed,
-            priorityWeight: 100
-        )
-        if !pastedHits.isEmpty && sources.filter(\.isEnabled).isEmpty {
-            let elapsed = Int(Date().timeIntervalSince(start) * 1000)
-            let status = PanSearchSourceStatus(
-                id: "direct-paste",
-                sourceName: "直接识别链接",
-                kind: .customJSONTemplate,
-                resultCount: pastedHits.count,
-                elapsedMs: elapsed
-            )
-            return PanAggregatedSearchResponse(
-                query: trimmed,
-                items: Self.mergeAndRank(
-                    pastedHits,
-                    query: trimmed,
-                    loggedInProviders: loggedInProviders,
-                    boostLoggedIn: boostLoggedInProviders
-                ),
-                sourceStatuses: [status],
-                elapsedMs: elapsed
+        var response = PanAggregatedSearchResponse(query: Self.normalizeQuery(query), items: [], sourceStatuses: [], elapsedMs: 0)
+        for await update in searchStream(
+            query: query, sources: sources, cloudFilter: cloudFilter,
+            loggedInProviders: loggedInProviders, boostLoggedInProviders: boostLoggedInProviders
+        ) {
+            response = PanAggregatedSearchResponse(
+                query: update.query, items: update.items,
+                sourceStatuses: update.sourceStatuses, elapsedMs: update.elapsedMs
             )
         }
+        return response
+    }
 
-        let activeSources = sources.filter(\.isEnabled)
-        var collected: [PanSearchResultItem] = pastedHits
-        var statuses: [PanSearchSourceStatus] = []
+    public static let searchSession: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpMaximumConnectionsPerHost = 16
+        configuration.waitsForConnectivity = false
+        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+        configuration.timeoutIntervalForRequest = 6
+        configuration.timeoutIntervalForResource = 6
+        return URLSession(configuration: configuration)
+    }()
 
-        if !pastedHits.isEmpty {
-            statuses.append(PanSearchSourceStatus(
-                id: "direct-paste",
-                sourceName: "链接识别",
-                kind: .customJSONTemplate,
-                resultCount: pastedHits.count,
-                elapsedMs: 1
+    public static func normalizeQuery(_ query: String) -> String {
+        query.precomposedStringWithCompatibilityMapping
+            .split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+    }
+
+    public static func coreTitleQuery(_ query: String) -> String? {
+        let normalized = normalizeQuery(query)
+        let pattern = #"\s*(?:第[一二三四五六七八九十百0-9]+[季集部]|[Ss][0-9]{1,2}(?:[Ee][0-9]+)?|[Ee][0-9]+|(?:19|20)[0-9]{2})(?:\s|[0-9]|$).*"#
+        let stripped = normalized.replacingOccurrences(of: pattern, with: "", options: .regularExpression)
+        let title = stripped.split(separator: " ").first.map(String.init) ?? ""
+        return title.isEmpty || title == normalized ? nil : title
+    }
+
+    public func searchStream(
+        query: String,
+        sources: [PanSearchSourceConfig],
+        cloudFilter: Set<PanResourceCloudKind> = [],
+        loggedInProviders: Set<CloudDriveProvider> = [],
+        boostLoggedInProviders: Bool = true,
+        forceRefresh: Bool = false
+    ) -> AsyncStream<PanProgressiveSearchUpdate> {
+        AsyncStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
+            let task = Task {
+                await runSearchStream(
+                    query: query, sources: sources, cloudFilter: cloudFilter,
+                    loggedInProviders: loggedInProviders, boostLoggedInProviders: boostLoggedInProviders,
+                    forceRefresh: forceRefresh, continuation: continuation
+                )
+                continuation.finish()
+            }
+            continuation.onTermination = { @Sendable _ in task.cancel() }
+        }
+    }
+
+    private func cacheKey(query: String, sources: [PanSearchSourceConfig], cloudFilter: Set<PanResourceCloudKind>) -> String {
+        // Source configuration and authorization changes must never reuse another configuration's results.
+        struct Identity: Encodable {
+            let query: String
+            let sources: [PanSearchSourceConfig]
+            let clouds: [String]
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        let identity = Identity(query: query.lowercased(), sources: sources.sorted { $0.id < $1.id },
+                                clouds: cloudFilter.map(\.rawValue).sorted())
+        let data = (try? encoder.encode(identity)) ?? Data()
+        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func scheduledSources(_ sources: [PanSearchSourceConfig], forceRefresh: Bool) async -> [PanSearchSourceConfig] {
+        var candidates: [(PanSearchSourceConfig, PanSourceHealthSnapshot)] = []
+        for source in sources where source.isEnabled {
+            candidates.append((source, await healthTracker.snapshot(for: source.id)))
+        }
+        let available = candidates.filter { $0.1.cooldownUntil == nil }
+        let selected = forceRefresh || available.isEmpty ? candidates : available
+        return selected.sorted { lhs, rhs in
+            let leftTier = lhs.0.kind == .telegramChannel ? 1 : 0
+            let rightTier = rhs.0.kind == .telegramChannel ? 1 : 0
+            if leftTier != rightTier { return leftTier < rightTier }
+            if lhs.1.consecutiveFailures != rhs.1.consecutiveFailures {
+                return lhs.1.consecutiveFailures < rhs.1.consecutiveFailures
+            }
+            let leftLatency = lhs.1.ewmaLatencyMs == 0 ? 2000 : lhs.1.ewmaLatencyMs
+            let rightLatency = rhs.1.ewmaLatencyMs == 0 ? 2000 : rhs.1.ewmaLatencyMs
+            if leftLatency != rightLatency { return leftLatency < rightLatency }
+            return lhs.0.priorityWeight > rhs.0.priorityWeight
+        }.map { $0.0 }
+    }
+
+    private func runSearchStream(
+        query: String, sources: [PanSearchSourceConfig], cloudFilter: Set<PanResourceCloudKind>,
+        loggedInProviders: Set<CloudDriveProvider>, boostLoggedInProviders: Bool,
+        forceRefresh: Bool, continuation: AsyncStream<PanProgressiveSearchUpdate>.Continuation
+    ) async {
+        let query = Self.normalizeQuery(query)
+        let clock = ContinuousClock()
+        let start = clock.now
+        let active = sources.filter(\.isEnabled)
+        let key = cacheKey(query: query, sources: active, cloudFilter: cloudFilter)
+        func emit(_ items: [PanSearchResultItem], _ statuses: [PanSearchSourceStatus],
+                  total: Int, cached: Bool = false, finished: Bool = false) {
+            let milliseconds = start.duration(to: clock.now).components
+            let elapsed = Int(milliseconds.seconds * 1000 + milliseconds.attoseconds / 1_000_000_000_000_000)
+            let ranked = Self.mergeAndRank(items, query: query, loggedInProviders: loggedInProviders,
+                                           boostLoggedIn: boostLoggedInProviders)
+            continuation.yield(PanProgressiveSearchUpdate(
+                query: query, items: ranked, sourceStatuses: statuses, completedCount: statuses.count,
+                totalCount: total, elapsedMs: elapsed, fromCache: cached, isFinished: finished
             ))
         }
-
-        await withTaskGroup(of: ([PanSearchResultItem], PanSearchSourceStatus).self) { group in
-            for source in activeSources {
-                group.addTask {
-                    await self.querySingleSource(
-                        source: source,
-                        query: trimmed,
-                        cloudFilter: cloudFilter
+        guard !query.isEmpty else { emit([], [], total: 0, finished: true); return }
+        var cachedResponse: PanAggregatedSearchResponse?
+        if !forceRefresh, let hit = await cache.lookup(key: key) {
+            guard !Task.isCancelled else { return }
+            emit(hit.response.items, hit.response.sourceStatuses,
+                 total: hit.response.sourceStatuses.count, cached: true, finished: hit.isFresh)
+            if hit.isFresh { return }
+            cachedResponse = hit.response
+        }
+        guard !Task.isCancelled else { return }
+        let scheduled = await scheduledSources(active, forceRefresh: forceRefresh)
+        var collected = Self.extractResultsFromPlainText(query, sourceName: "直接识别链接", query: query, priorityWeight: 100)
+            .filter { cloudFilter.isEmpty || cloudFilter.contains($0.cloudKind) }
+        var statuses: [PanSearchSourceStatus] = []
+        if !collected.isEmpty {
+            statuses.append(PanSearchSourceStatus(id: "direct-paste", sourceName: "链接识别",
+                kind: .customJSONTemplate, resultCount: collected.count, elapsedMs: 0))
+        }
+        var total = scheduled.count + statuses.count
+        if cachedResponse == nil || !collected.isEmpty { emit(collected, statuses, total: total) }
+        // Each completion produces at most one snapshot. A one-element buffer coalesces slow UI consumers.
+        for pass in 0..<2 {
+            let searchQuery: String
+            let passSources: [PanSearchSourceConfig]
+            if pass == 0 {
+                searchQuery = query
+                passSources = scheduled
+            } else {
+                guard collected.isEmpty, let core = Self.coreTitleQuery(query) else { break }
+                searchQuery = core
+                passSources = Array((await scheduledSources(active, forceRefresh: forceRefresh)).prefix(8))
+                total += passSources.count
+            }
+            await withTaskGroup(of: ([PanSearchResultItem], PanSearchSourceStatus).self) { group in
+                var next = 0
+                while next < min(12, passSources.count) {
+                    let source = passSources[next]
+                    group.addTask { await querySingleSource(source: source, query: searchQuery, cloudFilter: cloudFilter) }
+                    next += 1
+                }
+                for await (items, status) in group {
+                    guard !Task.isCancelled else { group.cancelAll(); return }
+                    await healthTracker.record(status)
+                    let filtered = items.filter { cloudFilter.isEmpty || cloudFilter.contains($0.cloudKind) }
+                    collected = Self.mergeItems(collected + filtered)
+                    let reported = pass == 0 ? status : PanSearchSourceStatus(
+                        id: status.id + "-recall", sourceName: status.sourceName + " · 扩展检索",
+                        kind: status.kind, resultCount: status.resultCount,
+                        elapsedMs: status.elapsedMs, errorMessage: status.errorMessage
                     )
+                    statuses.append(reported)
+                    emit(collected, statuses, total: total)
+                    if next < passSources.count {
+                        let source = passSources[next]
+                        group.addTask { await querySingleSource(source: source, query: searchQuery, cloudFilter: cloudFilter) }
+                        next += 1
+                    }
                 }
             }
-            for await (items, status) in group {
-                collected.append(contentsOf: items)
-                statuses.append(status)
-            }
+            guard !Task.isCancelled else { return }
         }
-
-        let filtered: [PanSearchResultItem]
-        if cloudFilter.isEmpty {
-            filtered = collected
+        guard !Task.isCancelled else { return }
+        let duration = start.duration(to: clock.now).components
+        let elapsed = Int(duration.seconds * 1000 + duration.attoseconds / 1_000_000_000_000_000)
+        if !collected.isEmpty {
+            await cache.store(key: key, response: PanAggregatedSearchResponse(
+                query: query, items: collected, sourceStatuses: statuses, elapsedMs: elapsed
+            ))
+        }
+        guard !Task.isCancelled else { return }
+        if collected.isEmpty, let cachedResponse {
+            emit(cachedResponse.items, statuses, total: total, cached: true, finished: true)
         } else {
-            filtered = collected.filter { cloudFilter.contains($0.cloudKind) }
+            emit(collected, statuses, total: total, finished: true)
         }
-
-        let ranked = Self.mergeAndRank(
-            filtered,
-            query: trimmed,
-            loggedInProviders: loggedInProviders,
-            boostLoggedIn: boostLoggedInProviders
-        )
-        let elapsed = Int(Date().timeIntervalSince(start) * 1000)
-        return PanAggregatedSearchResponse(
-            query: trimmed,
-            items: ranked,
-            sourceStatuses: statuses.sorted { $0.resultCount > $1.resultCount },
-            elapsedMs: elapsed
-        )
     }
 
     /// Tests connectivity to a PanSou / custom / TG search endpoint and returns a concise human-readable diagnostic.
     public func testSource(_ source: PanSearchSourceConfig, query: String = "三体") async -> PanSearchSourceStatus {
         let (_, status) = await querySingleSource(source: source, query: query, cloudFilter: [])
+        if !Task.isCancelled { await healthTracker.record(status) }
         return status
     }
 
@@ -695,13 +819,19 @@ public struct PanResourceSearchService: Sendable {
     ) async -> [PanSearchSourceStatus] {
         var results: [PanSearchSourceStatus] = []
         await withTaskGroup(of: PanSearchSourceStatus.self) { group in
-            for source in sources {
-                group.addTask {
-                    await self.testSource(source, query: query)
-                }
+            var next = 0
+            for source in sources.prefix(12) {
+                group.addTask { await self.testSource(source, query: query) }
+                next += 1
             }
             for await status in group {
+                guard !Task.isCancelled else { group.cancelAll(); break }
                 results.append(status)
+                if next < sources.count {
+                    let source = sources[next]
+                    group.addTask { await self.testSource(source, query: query) }
+                    next += 1
+                }
             }
         }
         return results.sorted { lhs, rhs in
@@ -767,6 +897,27 @@ public struct PanResourceSearchService: Sendable {
     // MARK: - Single Source Execution
 
     private func querySingleSource(
+        source: PanSearchSourceConfig, query: String, cloudFilter: Set<PanResourceCloudKind>
+    ) async -> ([PanSearchResultItem], PanSearchSourceStatus) {
+        await withTaskGroup(of: ([PanSearchResultItem], PanSearchSourceStatus).self) { group in
+            group.addTask { await executeSource(source: source, query: query, cloudFilter: cloudFilter) }
+            group.addTask {
+                do { try await Task.sleep(for: .seconds(perSourceTimeoutSeconds)) } catch {}
+                return ([], PanSearchSourceStatus(
+                    id: source.id, sourceName: source.name, kind: source.kind, resultCount: 0,
+                    elapsedMs: Int(perSourceTimeoutSeconds * 1000), errorMessage: "请求超时"
+                ))
+            }
+            let first = await group.next()
+            group.cancelAll()
+            return first ?? ([], PanSearchSourceStatus(
+                id: source.id, sourceName: source.name, kind: source.kind,
+                resultCount: 0, elapsedMs: 0, errorMessage: "已取消"
+            ))
+        }
+    }
+
+    private func executeSource(
         source: PanSearchSourceConfig,
         query: String,
         cloudFilter: Set<PanResourceCloudKind>
@@ -851,6 +1002,7 @@ public struct PanResourceSearchService: Sendable {
                 }
             }
         } catch {
+            try Task.checkCancellation()
             // Fall through to GET fallback for PanSou / PanHub deployments exposing GET only.
         }
 
@@ -899,7 +1051,9 @@ public struct PanResourceSearchService: Sendable {
             throw MediaTransportError.invalidInput(reason: "Telegram 频道名为空")
         }
 
-        var comps = URLComponents(string: "https://t.me/s/\(handle)")!
+        guard var comps = URLComponents(string: "https://t.me/s/\(handle)") else {
+            throw MediaTransportError.invalidInput(reason: "无效的 Telegram 频道 URL")
+        }
         comps.queryItems = [URLQueryItem(name: "q", value: query)]
         guard let url = comps.url else {
             throw MediaTransportError.invalidInput(reason: "无效的 Telegram 频道 URL")
@@ -934,7 +1088,8 @@ public struct PanResourceSearchService: Sendable {
         guard !template.isEmpty else {
             throw MediaTransportError.invalidInput(reason: "自定义源地址为空")
         }
-        let encodedQuery = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? query
+        let allowed = CharacterSet.urlQueryAllowed.subtracting(CharacterSet(charactersIn: "&=+#?"))
+        let encodedQuery = query.addingPercentEncoding(withAllowedCharacters: allowed) ?? query
         let finalURLString: String
         if template.contains("{query}") {
             finalURLString = template.replacingOccurrences(of: "{query}", with: encodedQuery)
@@ -1302,7 +1457,7 @@ public struct PanResourceSearchService: Sendable {
         guard !trimmed.isEmpty else { return [] }
 
         let nsRange = NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)
-        let matches = broadLinkRegex.regex.matches(in: trimmed, options: [], range: nsRange)
+        let matches = (broadLinkRegex.regex?.matches(in: trimmed, options: [], range: nsRange) ?? [])
         guard !matches.isEmpty else { return [] }
 
         let headline = inferHeadline(from: trimmed, fallback: query)
@@ -1362,6 +1517,42 @@ public struct PanResourceSearchService: Sendable {
         loggedInProviders: Set<CloudDriveProvider> = [],
         boostLoggedIn: Bool = true
     ) -> [PanSearchResultItem] {
+        let deduplicated = mergeItems(items)
+
+        let scored: [PanSearchResultItem] = deduplicated.map { item in
+            var bonus = 0.0
+            if boostLoggedIn, let provider = item.provider, loggedInProviders.contains(provider) {
+                bonus += 25.0
+            }
+            if item.cloudKind.supportsInAppTransferAndPlay {
+                bonus += 8.0
+            }
+            guard bonus > 0 else { return item }
+            return PanSearchResultItem(
+                id: item.id,
+                title: item.title,
+                shareURL: item.shareURL,
+                extractionCode: item.extractionCode,
+                cloudKind: item.cloudKind,
+                sourceName: item.sourceName,
+                publishedAt: item.publishedAt,
+                qualityTags: item.qualityTags,
+                images: item.images,
+                relevanceScore: item.relevanceScore + bonus
+            )
+        }
+
+        return scored.sorted { lhs, rhs in
+            if lhs.relevanceScore != rhs.relevanceScore {
+                return lhs.relevanceScore > rhs.relevanceScore
+            }
+            let lTime = lhs.publishedAt?.timeIntervalSince1970 ?? 0
+            let rTime = rhs.publishedAt?.timeIntervalSince1970 ?? 0
+            return lTime > rTime
+        }
+    }
+
+    private static func mergeItems(_ items: [PanSearchResultItem]) -> [PanSearchResultItem] {
         var byKey: [String: PanSearchResultItem] = [:]
         for item in items {
             let key = item.id
@@ -1394,37 +1585,7 @@ public struct PanResourceSearchService: Sendable {
             }
         }
 
-        let scored: [PanSearchResultItem] = byKey.values.map { item in
-            var bonus = 0.0
-            if boostLoggedIn, let provider = item.provider, loggedInProviders.contains(provider) {
-                bonus += 25.0
-            }
-            if item.cloudKind.supportsInAppTransferAndPlay {
-                bonus += 8.0
-            }
-            guard bonus > 0 else { return item }
-            return PanSearchResultItem(
-                id: item.id,
-                title: item.title,
-                shareURL: item.shareURL,
-                extractionCode: item.extractionCode,
-                cloudKind: item.cloudKind,
-                sourceName: item.sourceName,
-                publishedAt: item.publishedAt,
-                qualityTags: item.qualityTags,
-                images: item.images,
-                relevanceScore: item.relevanceScore + bonus
-            )
-        }
-
-        return scored.sorted { lhs, rhs in
-            if lhs.relevanceScore != rhs.relevanceScore {
-                return lhs.relevanceScore > rhs.relevanceScore
-            }
-            let lTime = lhs.publishedAt?.timeIntervalSince1970 ?? 0
-            let rTime = rhs.publishedAt?.timeIntervalSince1970 ?? 0
-            return lTime > rTime
-        }
+        return Array(byKey.values)
     }
 
     /// Extracts standard media quality / edition badges from a resource title or snippet.
@@ -1469,7 +1630,7 @@ public struct PanResourceSearchService: Sendable {
 
     private static func extractExtractionCode(from text: String) -> String? {
         let range = NSRange(text.startIndex..<text.endIndex, in: text)
-        guard let match = extractionCodeRegex.regex.firstMatch(in: text, options: [], range: range),
+        guard let match = extractionCodeRegex.regex?.firstMatch(in: text, options: [], range: range),
               match.numberOfRanges > 1,
               let codeRange = Range(match.range(at: 1), in: text) else {
             return nil
@@ -1479,7 +1640,7 @@ public struct PanResourceSearchService: Sendable {
 
     private static func extractTelegramTimestamp(from block: String) -> Date? {
         let range = NSRange(block.startIndex..<block.endIndex, in: block)
-        guard let match = tgDateRegex.regex.firstMatch(in: block, options: [], range: range),
+        guard let match = tgDateRegex.regex?.firstMatch(in: block, options: [], range: range),
               match.numberOfRanges > 1,
               let dateRange = Range(match.range(at: 1), in: block) else {
             return nil
@@ -1521,7 +1682,7 @@ public struct PanResourceSearchService: Sendable {
             .replacingOccurrences(of: "</p>", with: "\n", options: .caseInsensitive)
             .replacingOccurrences(of: "</div>", with: "\n", options: .caseInsensitive)
         let range = NSRange(withNewlines.startIndex..<withNewlines.endIndex, in: withNewlines)
-        let stripped = htmlTagRegex.regex.stringByReplacingMatches(in: withNewlines, options: [], range: range, withTemplate: " ")
+        let stripped = htmlTagRegex.regex?.stringByReplacingMatches(in: withNewlines, options: [], range: range, withTemplate: " ") ?? withNewlines
         return stripped
             .replacingOccurrences(of: "&amp;", with: "&")
             .replacingOccurrences(of: "&lt;", with: "<")

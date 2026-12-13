@@ -1,4 +1,5 @@
 import XCTest
+import Foundation
 import MediaTransportCore
 @testable import MediaTransportCloudDrive
 @testable import MediaTransportLocal
@@ -617,5 +618,310 @@ final class PersonalMediaExtensionsTests: XCTestCase {
         XCTAssertTrue(migrated.sources.contains(where: { $0.id == "user-custom-pansou" }))
         XCTAssertTrue(migrated.sources.contains(where: { $0.id == "web-quark4k-flarum" }))
         XCTAssertFalse(migrated.sources.contains(where: { $0.id == "tg-quark-4k" }))
+    }
+
+    // MARK: - Progressive Pan Search
+
+    private func panCacheResponse() throws -> PanAggregatedSearchResponse {
+        let url = try XCTUnwrap(URL(string: "https://pan.quark.cn/s/cachefixture"))
+        let item = PanSearchResultItem(id: "cachefixture", title: "庆余年", shareURL: url,
+                                       cloudKind: .quark, sourceName: "fixture")
+        return PanAggregatedSearchResponse(query: "庆余年", items: [item], sourceStatuses: [], elapsedMs: 5)
+    }
+
+    func testPanCacheMemoryDiskStaleExpiryAndClear() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let response = try panCacheResponse()
+        let cache = PanSearchResultCache(directory: directory)
+        await cache.store(key: "query/../../庆余年", response: response)
+        let memory = await cache.lookup(key: "query/../../庆余年")
+        XCTAssertTrue(memory?.isFresh == true)
+        XCTAssertEqual(memory?.response.items, response.items)
+        let disk = PanSearchResultCache(directory: directory)
+        let diskHit = await disk.lookup(key: "query/../../庆余年")
+        XCTAssertEqual(diskHit?.response.items, response.items)
+        XCTAssertTrue(diskHit?.isFresh == true)
+        let stale = PanSearchResultCache(directory: directory, freshTTL: -1)
+        let staleHit = await stale.lookup(key: "query/../../庆余年")
+        XCTAssertFalse(try XCTUnwrap(staleHit).isFresh)
+        let expiredMemory = PanSearchResultCache(directory: directory, freshTTL: -1, staleTTL: -1)
+        let diskOnly = await expiredMemory.lookup(key: "query/../../庆余年")
+        XCTAssertNotNil(diskOnly)
+        let expiredDisk = PanSearchResultCache(directory: directory, diskTTL: -1)
+        let expired = await expiredDisk.lookup(key: "query/../../庆余年")
+        XCTAssertNil(expired)
+        await cache.store(key: "second", response: response)
+        await cache.clearAll()
+        let clearedMemory = await cache.lookup(key: "second")
+        let clearedDisk = await PanSearchResultCache(directory: directory).lookup(key: "second")
+        XCTAssertNil(clearedMemory)
+        XCTAssertNil(clearedDisk)
+    }
+
+    func testPanCacheLRUAndDiskLimits() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let memory = PanSearchResultCache(directory: nil)
+        let disk = PanSearchResultCache(directory: directory)
+        let response = try panCacheResponse()
+        for index in 0..<130 {
+            await memory.store(key: "q\(index)", response: response)
+            await disk.store(key: "q\(index)", response: response)
+        }
+        let evicted = await memory.lookup(key: "q0")
+        let retained = await memory.lookup(key: "q129")
+        XCTAssertNil(evicted)
+        XCTAssertNotNil(retained)
+        let files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+        XCTAssertEqual(files.count, 128)
+    }
+
+    func testPanHealthEWMAFailureCooldownAndRecovery() async {
+        let tracker = PanSourceHealthTracker()
+        func status(_ latency: Int, error: String? = nil) -> PanSearchSourceStatus {
+            PanSearchSourceStatus(id: "fixture", sourceName: "fixture", kind: .customJSONTemplate,
+                                  resultCount: error == nil ? 3 : 0, elapsedMs: latency, errorMessage: error)
+        }
+        await tracker.record(status(100))
+        await tracker.record(status(200))
+        let healthy = await tracker.snapshot(for: "fixture")
+        XCTAssertEqual(healthy.ewmaLatencyMs, 130, accuracy: 0.001)
+        XCTAssertEqual(healthy.successCount, 2)
+        XCTAssertEqual(healthy.totalHits, 6)
+        await tracker.record(status(6000, error: "timeout"))
+        let firstFailure = await tracker.isCoolingDown(sourceID: "fixture")
+        XCTAssertFalse(firstFailure)
+        await tracker.record(status(6000, error: "timeout"))
+        let broken = await tracker.snapshot(for: "fixture")
+        XCTAssertEqual(broken.consecutiveFailures, 2)
+        XCTAssertEqual(broken.failureCount, 2)
+        XCTAssertNotNil(broken.cooldownUntil)
+        XCTAssertEqual(broken.cooldownUntil?.timeIntervalSinceNow ?? 0, 180, accuracy: 2)
+        await tracker.record(status(50))
+        let recovered = await tracker.isCoolingDown(sourceID: "fixture")
+        XCTAssertFalse(recovered)
+        await tracker.resetAll()
+        let reset = await tracker.snapshot(for: "fixture")
+        XCTAssertEqual(reset.successCount, 0)
+    }
+
+    func testPanV2MigrationPreservesCustomSourcesAndPreferences() async throws {
+        let suite = "plozz.tests.panv3.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let custom = PanSearchSourceConfig(id: "self-hosted", name: "自建", kind: .panSouAPI,
+                                          endpoint: "https://fixture.invalid", authToken: "fixture-token")
+        var disabled = try XCTUnwrap(PanSearchPreferences.defaultSources.first)
+        disabled.isEnabled = false
+        let legacy = PanSearchPreferences(sources: [custom, disabled], boostLoggedInProviders: false,
+                                          recentKeywords: ["三体"])
+        defaults.set(try JSONEncoder().encode(legacy), forKey: "com.thatcube.plozz.panSearchPreferences.v2")
+        let migrated = await PanSearchConfigStore(suiteName: suite).load()
+        XCTAssertEqual(PanSearchPreferences.defaultSources.count, 28)
+        XCTAssertEqual(migrated.sources.count, 29)
+        XCTAssertEqual(Set(migrated.sources.map(\.id)).count, 29)
+        XCTAssertTrue(migrated.sources.contains(custom))
+        XCTAssertFalse(migrated.boostLoggedInProviders)
+        XCTAssertEqual(migrated.recentKeywords, ["三体"])
+        XCTAssertFalse(try XCTUnwrap(migrated.sources.first { $0.id == disabled.id }).isEnabled)
+        for endpoint in ["TG654TG", "bdwpzhpd", "wp123zy"] {
+            XCTAssertTrue(migrated.sources.contains { $0.endpoint == endpoint })
+        }
+        for id in ["web-quark4k-flarum", "web-squark-api"] {
+            XCTAssertTrue(migrated.sources.contains { $0.id == id })
+        }
+        XCTAssertNotNil(defaults.data(forKey: "com.thatcube.plozz.panSearchPreferences.v3"))
+        let reloaded = await PanSearchConfigStore(suiteName: suite).load()
+        XCTAssertEqual(reloaded, migrated)
+    }
+
+    func testPanV3DoesNotReenableUserDisabledSources() async throws {
+        let suite = "plozz.tests.panv3saved.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var preferences = PanSearchPreferences()
+        preferences.sources[0].isEnabled = false
+        let store = PanSearchConfigStore(suiteName: suite)
+        await store.save(preferences)
+        let reloaded = await PanSearchConfigStore(suiteName: suite).load()
+        XCTAssertEqual(reloaded, preferences)
+        XCTAssertFalse(reloaded.sources[0].isEnabled)
+    }
+
+    func testPanStreamNormalizationRecallCacheAndSourceIsolation() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [PanSearchFixtureURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        let cache = PanSearchResultCache(directory: nil)
+        let tracker = PanSourceHealthTracker()
+        let service = PanResourceSearchService(session: session, cache: cache, healthTracker: tracker)
+        let sources = [
+            PanSearchSourceConfig(id: "fast", name: "fast", kind: .customJSONTemplate,
+                                  endpoint: "https://fixture.invalid/fast?kw={query}"),
+            PanSearchSourceConfig(id: "slow", name: "slow", kind: .customJSONTemplate,
+                                  endpoint: "https://fixture.invalid/slow?kw={query}")
+        ]
+        XCTAssertEqual(PanResourceSearchService.normalizeQuery(" 庆余年　第二季　２０２４ "), "庆余年 第二季 2024")
+        XCTAssertEqual(PanResourceSearchService.coreTitleQuery("庆余年第二季2024"), "庆余年")
+        var updates: [PanProgressiveSearchUpdate] = []
+        for await update in service.searchStream(query: "庆余年　第二季　２０２４", sources: sources) {
+            updates.append(update)
+        }
+        let final = try XCTUnwrap(updates.last)
+        XCTAssertTrue(final.isFinished)
+        XCTAssertFalse(final.fromCache)
+        XCTAssertEqual(final.items.count, 1)
+        XCTAssertEqual(final.completedCount, 4)
+        XCTAssertTrue(updates.contains { !$0.isFinished && $0.completedCount > 0 })
+        XCTAssertTrue(final.sourceStatuses.contains { $0.id.hasSuffix("-recall") })
+        var cached: [PanProgressiveSearchUpdate] = []
+        for await update in service.searchStream(query: "庆余年 第二季 2024", sources: sources) { cached.append(update) }
+        XCTAssertEqual(cached.count, 1)
+        XCTAssertTrue(cached.first?.fromCache == true)
+        XCTAssertTrue(cached.first?.isFinished == true)
+        for await update in service.searchStream(query: "庆余年 第二季 2024", sources: [], cloudFilter: [.baidu]) {
+            XCTAssertTrue(update.items.isEmpty)
+            XCTAssertFalse(update.fromCache)
+        }
+        let response = await service.search(query: "庆余年", sources: sources)
+        XCTAssertEqual(response.items.count, 1)
+        let success = await service.testSource(sources[0])
+        XCTAssertTrue(success.succeeded)
+    }
+
+    func testPanStreamDeliversHitsBeforeSlowSourceAndCancels() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [PanSearchFixtureURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        let service = PanResourceSearchService(session: session, cache: PanSearchResultCache(directory: nil),
+                                                healthTracker: PanSourceHealthTracker())
+        let sources = [
+            PanSearchSourceConfig(id: "fast", name: "fast", kind: .customJSONTemplate,
+                                  endpoint: "https://fixture.invalid/fast?kw={query}"),
+            PanSearchSourceConfig(id: "slow", name: "slow", kind: .customJSONTemplate,
+                                  endpoint: "https://fixture.invalid/slow?kw={query}")
+        ]
+        var sawPartialHits = false
+        for await update in service.searchStream(query: "庆余年", sources: sources) {
+            if update.completedCount == 1 && !update.items.isEmpty && !update.isFinished {
+                sawPartialHits = true
+            }
+        }
+        XCTAssertTrue(sawPartialHits)
+        let consumer = Task {
+            var finished = false
+            for await update in service.searchStream(query: "取消检索", sources: sources, forceRefresh: true) {
+                finished = finished || update.isFinished
+                withUnsafeCurrentTask { $0?.cancel() }
+            }
+            return finished
+        }
+        let finished = await consumer.value
+        XCTAssertFalse(finished)
+    }
+
+    func testPanStreamPerSourceDeadline() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [PanSearchFixtureURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        let service = PanResourceSearchService(session: session, perSourceTimeoutSeconds: 0.01,
+                                                cache: PanSearchResultCache(directory: nil),
+                                                healthTracker: PanSourceHealthTracker())
+        let source = PanSearchSourceConfig(id: "slow", name: "slow", kind: .customJSONTemplate,
+                                          endpoint: "https://fixture.invalid/slow?kw={query}")
+        let status = await service.testSource(source)
+        XCTAssertFalse(status.succeeded)
+        XCTAssertEqual(status.errorMessage, "请求超时")
+    }
+
+    func testPanStreamStaleRevalidationAndForceRefresh() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [PanSearchFixtureURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        let cache = PanSearchResultCache(directory: nil, freshTTL: -1)
+        let service = PanResourceSearchService(session: session, cache: cache, healthTracker: PanSourceHealthTracker())
+        let sources = [PanSearchSourceConfig(id: "fast", name: "fast", kind: .customJSONTemplate,
+                                            endpoint: "https://fixture.invalid/fast?kw={query}")]
+        for await _ in service.searchStream(query: "庆余年", sources: sources) {}
+        var updates: [PanProgressiveSearchUpdate] = []
+        for await update in service.searchStream(query: "庆余年", sources: sources) { updates.append(update) }
+        XCTAssertTrue(updates.first?.fromCache == true)
+        XCTAssertFalse(try XCTUnwrap(updates.first).isFinished)
+        XCTAssertTrue(updates.last?.isFinished == true)
+        XCTAssertFalse(try XCTUnwrap(updates.last).fromCache)
+        for await update in service.searchStream(query: "庆余年", sources: sources, forceRefresh: true) {
+            XCTAssertFalse(update.fromCache)
+        }
+    }
+
+    func testPanStreamCircuitBreakerAndExplicitTestRecovery() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [PanSearchFixtureURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        let tracker = PanSourceHealthTracker()
+        let service = PanResourceSearchService(session: session, cache: PanSearchResultCache(directory: nil), healthTracker: tracker)
+        let failure = PanSearchSourceStatus(id: "broken", sourceName: "broken", kind: .customJSONTemplate,
+                                            resultCount: 0, elapsedMs: 6000, errorMessage: "timeout")
+        await tracker.record(failure)
+        await tracker.record(failure)
+        let sources = [
+            PanSearchSourceConfig(id: "healthy", name: "healthy", kind: .customJSONTemplate,
+                                  endpoint: "https://fixture.invalid/fast?kw={query}"),
+            PanSearchSourceConfig(id: "broken", name: "broken", kind: .customJSONTemplate,
+                                  endpoint: "https://fixture.invalid/fast?kw={query}")
+        ]
+        var final: PanProgressiveSearchUpdate?
+        for await update in service.searchStream(query: "庆余年", sources: sources) { final = update }
+        XCTAssertEqual(final?.totalCount, 1)
+        let tested = await service.testAllSources(sources)
+        XCTAssertEqual(tested.count, 2)
+        let cooled = await tracker.isCoolingDown(sourceID: "broken")
+        XCTAssertFalse(cooled)
+    }
+}
+
+/// Request-derived fixtures avoid global mutable handlers under Swift 6 concurrency.
+private final class PanSearchFixtureURLProtocol: URLProtocol, @unchecked Sendable {
+    private let lock = NSLock()
+    private var pending: Task<Void, Never>?
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        request.url?.host == "fixture.invalid"
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let task = Task { [self] in
+            do {
+                try await Task.sleep(for: request.url?.path == "/slow" ? .milliseconds(80) : .milliseconds(5))
+                try Task.checkCancellation()
+                guard let url = request.url,
+                      let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil,
+                                                     headerFields: ["Content-Type": "application/json"]) else { return }
+                let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?
+                    .first { $0.name == "kw" }?.value
+                let data: Data
+                if query == "庆余年" {
+                    data = Data(#"{"data":[{"title":"庆余年","url":"https://pan.quark.cn/s/fixture"}]}"#.utf8)
+                } else {
+                    data = Data(#"{"data":[]}"#.utf8)
+                }
+                client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: data)
+                client?.urlProtocolDidFinishLoading(self)
+            } catch {}
+        }
+        lock.withLock { pending = task }
+    }
+
+    override func stopLoading() {
+        lock.withLock { pending?.cancel() }
     }
 }

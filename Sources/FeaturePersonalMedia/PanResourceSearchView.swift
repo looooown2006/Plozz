@@ -1,7 +1,7 @@
 import SwiftUI
 import MediaTransportCore
 import MediaTransportCloudDrive
-#if canImport(UIKit)
+#if os(iOS)
 import UIKit
 #endif
 
@@ -19,6 +19,8 @@ public struct PanResourceSearchView: View {
     @State private var onlyLoggedInProviders = false
     @State private var sortMode: PanSearchSortMode = .smart
 
+    @State private var searchTask: Task<Void, Never>?
+    @State private var progressiveUpdate: PanProgressiveSearchUpdate?
     @State private var isSearching = false
     @State private var isTestingSources = false
     @State private var searchGeneration = 0
@@ -118,8 +120,13 @@ public struct PanResourceSearchView: View {
         .task {
             await loadInitialState()
             if !queryText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && searchResponse == nil {
-                await performSearch()
+                startSearch()
             }
+        }
+        .onDisappear {
+            searchTask?.cancel()
+            searchGeneration &+= 1
+            isSearching = false
         }
         .sheet(isPresented: $showingSettings, onDismiss: {
             Task { preferences = await PanSearchConfigStore.shared.load() }
@@ -201,7 +208,7 @@ public struct PanResourceSearchView: View {
                 TextField("片名 / 剧名，或直接粘贴网盘分享链接", text: $queryText)
                     .submitLabel(.search)
                     .onSubmit {
-                        Task { await performSearch() }
+                        startSearch()
                     }
                 if !queryText.isEmpty {
                     Button {
@@ -218,7 +225,7 @@ public struct PanResourceSearchView: View {
             .background(.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
 
             Button {
-                Task { await performSearch() }
+                startSearch()
             } label: {
                 if isSearching {
                     ProgressView()
@@ -231,7 +238,7 @@ public struct PanResourceSearchView: View {
             .buttonStyle(.borderedProminent)
             .tint(PersonalMediaButtonTheme.primaryBlue)
             .foregroundStyle(.white)
-            .disabled(isSearching || queryText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            .disabled(queryText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
@@ -330,7 +337,7 @@ public struct PanResourceSearchView: View {
 
             if let response = searchResponse {
                 sourceSummarySection(response)
-                if displayedItems.isEmpty {
+                if displayedItems.isEmpty && !isSearching {
                     Section {
                         VStack(spacing: 12) {
                             ContentUnavailableView(
@@ -403,14 +410,14 @@ public struct PanResourceSearchView: View {
                 }
             } label: {
                 HStack {
-                    let okCount = response.sourceStatuses.filter(\.succeeded).count
-                    Label(
-                        "已聚合 \(okCount)/\(response.sourceStatuses.count) 个源 · 耗时 \(response.elapsedMs)ms",
-                        systemImage: "network"
-                    )
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    Text(progressText(response))
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
                     Spacer()
+                    if progressiveUpdate?.fromCache == true {
+                        Button("强制刷新") { startSearch(forceRefresh: true) }
+                            .font(.caption)
+                    }
                     Button("配置源") {
                         showingSettings = true
                     }
@@ -418,6 +425,14 @@ public struct PanResourceSearchView: View {
                 }
             }
         }
+    }
+
+    private func progressText(_ response: PanAggregatedSearchResponse) -> String {
+        guard let update = progressiveUpdate else { return "已命中 \(response.items.count) 条" }
+        if update.fromCache { return "缓存秒开 · \(update.elapsedMs)ms" }
+        let seconds = Double(update.elapsedMs) / 1000
+        let phase = update.isFinished ? "搜索完成" : "正在搜索"
+        return "\(phase) \(update.completedCount)/\(update.totalCount) 源 · 已命中 \(update.items.count) 条 · \(seconds.formatted(.number.precision(.fractionLength(1))))s"
     }
 
     private func shortSourceError(_ raw: String) -> String {
@@ -433,6 +448,7 @@ public struct PanResourceSearchView: View {
 
     @ViewBuilder
     private var idleOverviewSections: some View {
+        hotSearchSection
         if !preferences.recentKeywords.isEmpty {
             Section("最近搜索") {
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -440,7 +456,7 @@ public struct PanResourceSearchView: View {
                         ForEach(preferences.recentKeywords, id: \.self) { kw in
                             Button(kw) {
                                 queryText = kw
-                                Task { await performSearch() }
+                                startSearch()
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
@@ -504,12 +520,28 @@ public struct PanResourceSearchView: View {
             Button {
                 if let clip = UIPasteboard.general.string, !clip.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     queryText = clip
-                    Task { await performSearch() }
+                    startSearch()
                 }
             } label: {
                 Label("粘贴剪贴板关键词或分享链接并识别", systemImage: "doc.on.clipboard")
             }
             #endif
+        }
+    }
+
+    private var hotSearchSection: some View {
+        Section("热门搜索") {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack {
+                    ForEach(["流浪地球", "三体", "庆余年", "哪吒", "黑神话", "繁花"], id: \.self) { title in
+                        Button(title) {
+                            queryText = title
+                            startSearch()
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                }
+            }
         }
     }
 
@@ -522,36 +554,51 @@ public struct PanResourceSearchView: View {
         connectedAccounts = await loadedAccounts
     }
 
-    private func performSearch() async {
-        let trimmed = queryText.trimmingCharacters(in: .whitespacesAndNewlines)
+    private func startSearch(forceRefresh: Bool = false) {
+        searchTask?.cancel()
         searchGeneration &+= 1
         let generation = searchGeneration
+        let query = queryText
+        searchTask = Task {
+            await performSearch(query: query, generation: generation, forceRefresh: forceRefresh)
+        }
+    }
+
+    private func performSearch(query: String, generation: Int, forceRefresh: Bool) async {
+        guard !Task.isCancelled, searchGeneration == generation else { return }
+        let trimmed = PanResourceSearchService.normalizeQuery(query)
         guard !trimmed.isEmpty else {
             isSearching = false
             searchResponse = nil
+            progressiveUpdate = nil
             return
         }
         isSearching = true
+        searchResponse = nil
+        progressiveUpdate = nil
         errorMessage = nil
         statusBanner = nil
         defer {
             if searchGeneration == generation { isSearching = false }
         }
-
         await PanSearchConfigStore.shared.recordRecentKeyword(trimmed)
-        guard searchGeneration == generation else { return }
-        preferences = await PanSearchConfigStore.shared.load()
-        connectedAccounts = await CloudDriveAccountStore.shared.accounts()
-        guard searchGeneration == generation else { return }
-
-        let response = await searchService.search(
-            query: trimmed,
-            sources: preferences.sources,
-            loggedInProviders: loggedInProviders,
-            boostLoggedInProviders: preferences.boostLoggedInProviders
-        )
-        guard searchGeneration == generation else { return }
-        searchResponse = response
+        let loaded = await PanSearchConfigStore.shared.load()
+        let accounts = await CloudDriveAccountStore.shared.accounts()
+        guard !Task.isCancelled, searchGeneration == generation else { return }
+        preferences = loaded
+        connectedAccounts = accounts
+        for await update in searchService.searchStream(
+            query: trimmed, sources: loaded.sources,
+            loggedInProviders: Set(accounts.map(\.provider)),
+            boostLoggedInProviders: loaded.boostLoggedInProviders, forceRefresh: forceRefresh
+        ) {
+            guard !Task.isCancelled, searchGeneration == generation else { return }
+            progressiveUpdate = update
+            searchResponse = PanAggregatedSearchResponse(
+                query: update.query, items: update.items,
+                sourceStatuses: update.sourceStatuses, elapsedMs: update.elapsedMs
+            )
+        }
     }
 
     private func runAutoTestAllSources() async {
