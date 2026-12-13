@@ -647,7 +647,14 @@ public struct BaiduPanShareService: Sendable {
 
         // 1. Verify extraction code if present and collect BDCLND cookie.
         if let pwd = parsed.passcode, !pwd.isEmpty {
-            let verifyURL = URL(string: "https://pan.baidu.com/share/verify?surl=\(parsed.surl)&channel=chunlei&web=1&app_id=250528&clienttype=0")!
+            var verifyComponents = URLComponents(string: "https://pan.baidu.com/share/verify")!
+            verifyComponents.queryItems = [
+                URLQueryItem(name: "surl", value: parsed.surl),
+                URLQueryItem(name: "t", value: String(Int(Date().timeIntervalSince1970 * 1_000))),
+                URLQueryItem(name: "channel", value: "chunlei"), URLQueryItem(name: "web", value: "1"),
+                URLQueryItem(name: "app_id", value: "250528"), URLQueryItem(name: "clienttype", value: "0")
+            ]
+            let verifyURL = verifyComponents.url!
             var verifyReq = URLRequest(url: verifyURL)
             verifyReq.httpMethod = "POST"
             verifyReq.timeoutInterval = 15
@@ -659,16 +666,28 @@ public struct BaiduPanShareService: Sendable {
             verifyReq.httpBody = "pwd=\(encodedPwd)&vcode=&vcode_str=".data(using: .utf8)
 
             let (verifyData, verifyResp) = try await session.data(for: verifyReq)
-            if let httpResp = verifyResp as? HTTPURLResponse,
-               let setCookie = httpResp.value(forHTTPHeaderField: "Set-Cookie"),
-               let bdclnd = Self.extractCookiePair(named: "BDCLND", from: setCookie) {
-                cookieHeader = Self.mergeCookie(cookieHeader, adding: bdclnd)
+            if let httpResp = verifyResp as? HTTPURLResponse {
+                let fields = Dictionary(uniqueKeysWithValues: httpResp.allHeaderFields.compactMap { key, value in
+                    guard let key = key as? String else { return nil }
+                    return (key, String(describing: value))
+                })
+                for cookie in HTTPCookie.cookies(withResponseHeaderFields: fields, for: verifyURL) where cookie.name == "BDCLND" {
+                    cookieHeader = Self.mergeCookie(cookieHeader, adding: "BDCLND=\(cookie.value)")
+                }
             }
-            if let verifyJSON = try? JSONSerialization.jsonObject(with: verifyData) as? [String: Any],
-               let errno = (verifyJSON["errno"] as? NSNumber)?.intValue, errno != 0 {
-                throw MediaTransportError.authentication(reason: "百度网盘提取码验证失败 (\(errno))")
+            if let verifyJSON = try? JSONSerialization.jsonObject(with: verifyData) as? [String: Any] {
+                if let randsk = verifyJSON["randsk"] as? String, !randsk.isEmpty {
+                    let safe = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+                    let encoded = randsk.addingPercentEncoding(withAllowedCharacters: safe) ?? randsk
+                    cookieHeader = Self.mergeCookie(cookieHeader, adding: "BDCLND=\(encoded)")
+                }
+                if let errno = (verifyJSON["errno"] as? NSNumber)?.intValue, errno != 0 {
+                    plozzDebugLog("转存", level: "error", "百度提取码验证失败", meta: ["errno": String(errno)])
+                    throw MediaTransportError.authentication(reason: Self.transferErrorMessage(errno))
+                }
             }
         }
+        plozzDebugLog("转存", "百度分享验证完成", meta: ["surl": parsed.surl])
 
         // 2. Fetch share root listing to obtain shareid, uk, and fs_id list.
         var listComps = URLComponents(string: "https://pan.baidu.com/share/list")!
@@ -697,10 +716,27 @@ public struct BaiduPanShareService: Sendable {
             retryPolicy: retryPolicy
         )
         if let errno = (listJSON["errno"] as? NSNumber)?.intValue, errno != 0 {
-            throw MediaTransportError.transport(code: errno)
+            plozzDebugLog("转存", level: "error", "百度分享列表读取失败", meta: ["errno": String(errno)])
+            throw MediaTransportError.protocolViolation(reason: Self.transferErrorMessage(errno))
         }
-        guard let shareID = (listJSON["share_id"] as? NSNumber)?.stringValue ?? (listJSON["share_id"] as? String),
-              let uk = (listJSON["uk"] as? NSNumber)?.stringValue ?? (listJSON["uk"] as? String) else {
+        var shareID = (listJSON["share_id"] as? NSNumber)?.stringValue ?? (listJSON["share_id"] as? String) ?? (listJSON["shareid"] as? NSNumber)?.stringValue ?? (listJSON["shareid"] as? String)
+        var uk = (listJSON["uk"] as? NSNumber)?.stringValue ?? (listJSON["uk"] as? String) ?? (listJSON["share_uk"] as? NSNumber)?.stringValue ?? (listJSON["share_uk"] as? String)
+        if shareID == nil || uk == nil {
+            var pageRequest = URLRequest(url: URL(string: "https://pan.baidu.com/s/1\(parsed.surl)")!)
+            pageRequest.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
+            pageRequest.setValue(Self.webUserAgent, forHTTPHeaderField: "User-Agent")
+            plozzDebugLog("转存", "读取百度分享页元数据")
+            let (pageData, _) = try await session.data(for: pageRequest)
+            let page = String(decoding: pageData, as: UTF8.self)
+            func capture(_ pattern: String) -> String? {
+                guard let regex = try? NSRegularExpression(pattern: pattern), let match = regex.firstMatch(in: page, range: NSRange(page.startIndex..., in: page)), let range = Range(match.range(at: 1), in: page) else { return nil }
+                return String(page[range])
+            }
+            shareID = shareID ?? capture(#""(?:shareid|share_id)"\s*:\s*(\d+)"#)
+            uk = uk ?? capture(#""(?:share_uk|uk)"\s*:\s*"?(\d+)"#)
+        }
+        guard let shareID, let uk else {
+            plozzDebugLog("转存", level: "error", "百度分享元数据缺失")
             throw MediaTransportError.protocolViolation(reason: "Baidu Pan share metadata missing share_id/uk")
         }
         let items = (listJSON["list"] as? [[String: Any]]) ?? []
@@ -712,10 +748,12 @@ public struct BaiduPanShareService: Sendable {
         // 3. Fetch bdstoken.
         let bdstoken = try await fetchBDSToken(cookieHeader: cookieHeader)
 
-        // 4. Ensure destination directory exists.
+        // 4. Ensure destination directory exists (non-fatal if already present or web create returns quirk).
         let destAbsPath = normalizedAbsolutePath(rootPath: rootPath, relativePath: toRelativePath)
-        if !tokens.accessToken.isEmpty {
-            _ = try? await client.ensureFolderPath(relativePath: toRelativePath, rootPath: rootPath, tokens: tokens)
+        do {
+            _ = try await client.ensureFolderPath(relativePath: toRelativePath, rootPath: rootPath, tokens: tokens)
+        } catch {
+            plozzDebugLog("转存", level: "warn", "百度目标目录预处理告警", meta: ["path": destAbsPath, "error": error.localizedDescription])
         }
 
         // 5. Execute share/transfer.
@@ -751,14 +789,27 @@ public struct BaiduPanShareService: Sendable {
             retryPolicy: retryPolicy
         )
         if let errno = (transferJSON["errno"] as? NSNumber)?.intValue, errno != 0 {
-            throw MediaTransportError.transport(code: errno)
+            plozzDebugLog("转存", level: "error", "百度转存失败", meta: ["errno": String(errno), "items": String(fsIDs.count)])
+            throw MediaTransportError.protocolViolation(reason: Self.transferErrorMessage(errno))
         }
+        plozzDebugLog("转存", "百度转存完成", meta: ["items": String(fsIDs.count)])
 
         return BaiduPanShareTransferResult(
             destinationPath: destAbsPath,
             transferredCount: fsIDs.count,
             message: "已转存 \(fsIDs.count) 项到 \(destAbsPath)"
         )
+    }
+
+    private static func transferErrorMessage(_ errno: Int) -> String {
+        switch errno {
+        case 12: return "文件已存在或转存超限"
+        case -9: return "分享链接已失效"
+        case -62, -12: return "提取码错误"
+        case 111: return "登录凭证过期，请重新一键登录"
+        case 2: return "参数错误或需要重新验证提取码"
+        default: return "百度网盘转存失败（错误码：\(errno)）"
+        }
     }
 
     private func fetchBDSToken(cookieHeader: String) async throws -> String {

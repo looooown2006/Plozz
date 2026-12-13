@@ -20,6 +20,20 @@ public enum MediaTransportError: Error, Equatable, Sendable {
     case transport(code: Int)
 }
 
+extension MediaTransportError: LocalizedError {
+    public var errorDescription: String? {
+        switch self {
+        case .invalidInput(let reason), .unsupportedRange(let reason), .authentication(let reason), .trust(let reason), .protocolViolation(let reason), .sourceChanged(let reason): return reason
+        case .unsupportedCapability(let reason): return reason
+        case .permissionDenied: return "没有权限访问该资源"
+        case .timeout: return "连接超时"
+        case .resourceBusy: return "资源正被占用"
+        case .cancelled: return "操作已取消"
+        case .transport(let code): return "传输失败（错误码：\(code)）"
+        }
+    }
+}
+
 extension MediaTransportError: CustomStringConvertible {
     public var description: String {  // l10n:content — developer-facing diagnostic (case-name only; reason text is deliberately excluded, see doc comment above)
         switch self {

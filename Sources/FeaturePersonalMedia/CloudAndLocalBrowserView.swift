@@ -19,6 +19,7 @@ public struct CloudAndLocalBrowserView: View {
     @State private var showingAddStorage = false
     @State private var showingQuarkShareImport = false
     @State private var showingPanSearch = false
+    @State private var showingLiveDebug = false
     @State private var selectedQuickDestinationID: String?
     @State private var quickNavCloudAccount: CloudDriveAccount?
     @State private var quickNavLocalSource: LocalMediaSource?
@@ -84,6 +85,13 @@ public struct CloudAndLocalBrowserView: View {
             ToolbarItem(placement: .primaryAction) {
                 HStack(spacing: 12) {
                     Button {
+                        showingLiveDebug = true
+                    } label: {
+                        Image(systemName: "ladybug.fill")
+                    }
+                    .accessibilityLabel("实时远程调试")
+
+                    Button {
                         showingPanSearch = true
                     } label: {
                         Image(systemName: "magnifyingglass.circle")
@@ -126,6 +134,9 @@ public struct CloudAndLocalBrowserView: View {
             NavigationStack {
                 QuarkPanShareImportSheet()
             }
+        }
+        .sheet(isPresented: $showingLiveDebug) {
+            PlozzLiveDebugSheet()
         }
         .sheet(isPresented: $showingPanSearch) {
             NavigationStack {

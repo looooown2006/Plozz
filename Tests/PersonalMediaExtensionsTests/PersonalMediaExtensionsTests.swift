@@ -502,6 +502,49 @@ final class PersonalMediaExtensionsTests: XCTestCase {
         XCTAssertTrue(quark.qualityTags.contains("60FPS"))
     }
 
+    func testTelegramWidgetOpeningAttributesDoNotLeakIntoTitle() throws {
+        let html = #"<div class="tgme_widget_message_wrap js-widget_message_wrap"><div class="tgme_widget_message_text js-message_text" dir="auto">好想做一次 第一季-第四季 4K 60FPS 全集<br/>百度：https://pan.baidu.com/s/1abc 提取码: yyds</div><time datetime="2026-12-12T06:00:00+00:00"></time></div>"#
+        let item = try XCTUnwrap(PanResourceSearchService.parseTelegramWebHTML(html, sourceName: "TG", query: "好想做一次").first)
+        XCTAssertTrue(item.title.hasPrefix("好想做一次"), item.title)
+        XCTAssertFalse(item.title.contains("js-widget_message_wrap"), item.title)
+        XCTAssertFalse(item.title.contains("\">"), item.title)
+    }
+
+    func testMediaTransportErrorsHaveLocalizedDescriptions() {
+        XCTAssertEqual((MediaTransportError.protocolViolation(reason: "share_id 缺失") as NSError).localizedDescription, "share_id 缺失")
+        XCTAssertEqual((MediaTransportError.transport(code: 7) as NSError).localizedDescription, "传输失败（错误码：7）")
+    }
+
+    func testDebugLoggerFiltersAndRedactsSecrets() async {
+        let store = PlozzDebugLogStore()
+        await store.clear()
+        let url = URL(string: "http://192.168.1.9:8766/ingest")
+        await store.setPushTargetURL(url)
+        let savedPush = await store.currentPushTargetURL()
+        XCTAssertEqual(savedPush, url)
+        await store.setPushTargetURL(nil)
+
+        await store.record(
+            category: "搜盘",
+            message: "BDUSS=secret; __puus=private Bearer abc.def access_token=xyz",
+            meta: ["Cookie": "Cookie: STOKEN=hidden", "source": "TG"]
+        )
+        await store.record(category: "转存", message: "done")
+        let filtered = await store.entries(since: 1, category: "转存")
+        XCTAssertEqual(filtered.count, 1)
+        let all = await store.entries()
+        XCTAssertEqual(all.count, 2)
+        XCTAssertFalse(all[0].message.contains("secret"))
+        XCTAssertFalse(all[0].message.contains("private"))
+        XCTAssertFalse(all[0].message.contains("abc.def"))
+        XCTAssertFalse(all[0].message.contains("xyz"))
+        XCTAssertFalse(all[0].message.contains("$1"))
+        XCTAssertFalse(all[0].meta["Cookie", default: ""].contains("hidden"))
+        XCTAssertFalse(all[0].meta["Cookie", default: ""].contains("$1"))
+        let exported = await store.exportText()
+        XCTAssertTrue(exported.contains("source=TG"))
+    }
+
     func testBaiduPanShareParserAndPlayableEpisodeSorting() throws {
         let parsed = try XCTUnwrap(
             BaiduPanShareService.parseShareLink("分享链接 https://pan.baidu.com/s/1AbCdEfGhIjK 提取码: 9x2z")

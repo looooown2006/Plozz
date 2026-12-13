@@ -139,6 +139,7 @@ public struct CloudShareTransferOrchestrator: Sendable {
         }
 
         let cleanDest = try Self.sanitizeRelativePath(destinationRelativePath)
+        plozzDebugLog("转存", "开始云盘转存", meta: ["provider": targetAccount.provider.rawValue, "dest": cleanDest.isEmpty ? "/" : cleanDest])
 
         switch targetAccount.provider {
         case .quarkPan:
@@ -325,14 +326,17 @@ public struct CloudShareTransferOrchestrator: Sendable {
                 maxDepth: 2
             )
             let sorted = Self.sortPlayableEntries(entries)
+            plozzDebugLog("播放", "百度转存后扫描可播视频", meta: ["count": String(sorted.count), "folder": cleanDest])
             guard let firstEntry = sorted.first else {
-                throw MediaTransportError.transport(code: 404)
+                plozzDebugLog("播放", level: "error", "百度转存目录未发现可播视频", meta: ["folder": cleanDest])
+                throw MediaTransportError.protocolViolation(reason: "转存成功但目录内未找到可播放视频文件")
             }
             let primaryDesc = try await baiduClient.resolveDownload(
                 relativePath: firstEntry.relativePath,
                 rootPath: savedAccount.rootPath,
                 tokens: tokens
             )
+            plozzDebugLog("播放", "百度直链解析完成", meta: ["file": firstEntry.name])
             let primaryMedia = buildPlayableMedia(
                 entryName: firstEntry.name,
                 relativePath: firstEntry.relativePath,

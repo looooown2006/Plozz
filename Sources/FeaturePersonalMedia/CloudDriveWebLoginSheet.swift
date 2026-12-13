@@ -201,6 +201,11 @@ public struct CloudDriveWebLoginSheet: View {
         defer { isFinalizing = false }
 
         do {
+            plozzDebugLog("登录", "开始验证网盘网页凭证", meta: [
+                "provider": provider.rawValue,
+                "hasCookie": String(tokens.extraHeaders["Cookie"]?.isEmpty == false),
+                "hasAccessToken": String(!tokens.accessToken.isEmpty)
+            ])
             let client = CloudDriveClientFactory.makeClient(for: provider)
             let remoteName = try await client.fetchUserDisplayName(tokens: tokens)
             let trimmedDisplay = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -212,10 +217,12 @@ public struct CloudDriveWebLoginSheet: View {
                 rootPath: trimmedRoot.isEmpty ? "/" : trimmedRoot
             )
             try await CloudDriveAccountStore.shared.save(account: account, tokens: tokens)
+            plozzDebugLog("登录", "网盘账号保存成功", meta: ["provider": provider.rawValue, "displayName": account.displayName, "user": remoteName ?? ""])
             statusText = "已连接 \(remoteName ?? account.displayName)"
             onConnected(account)
             dismiss()
         } catch {
+            plozzDebugLog("登录", level: "error", "网盘凭证验证失败", meta: ["provider": provider.rawValue, "error": error.localizedDescription])
             statusText = nil
             errorMessage = "凭证验证失败，请确认已在网页登录成功：\(error.localizedDescription)"
             coordinator.startAutoPolling()

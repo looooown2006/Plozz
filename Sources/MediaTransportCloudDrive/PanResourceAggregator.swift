@@ -713,6 +713,7 @@ public struct PanResourceSearchService: Sendable {
         forceRefresh: Bool, continuation: AsyncStream<PanProgressiveSearchUpdate>.Continuation
     ) async {
         let query = Self.normalizeQuery(query)
+        plozzDebugLog("搜盘", "开始搜索", meta: ["query": query, "enabledSources": String(sources.filter(\.isEnabled).count)])
         let clock = ContinuousClock()
         let start = clock.now
         let active = sources.filter(\.isEnabled)
@@ -771,6 +772,7 @@ public struct PanResourceSearchService: Sendable {
                 for await (items, status) in group {
                     guard !Task.isCancelled else { group.cancelAll(); return }
                     await healthTracker.record(status)
+                    plozzDebugLog("搜盘", level: status.succeeded ? "info" : "error", "来源检索完成", meta: ["source": status.sourceName, "hits": String(status.resultCount), "elapsedMs": String(status.elapsedMs), "error": status.errorMessage ?? ""])
                     let filtered = items.filter { cloudFilter.isEmpty || cloudFilter.contains($0.cloudKind) }
                     collected = Self.mergeItems(collected + filtered)
                     let reported = pass == 0 ? status : PanSearchSourceStatus(
@@ -803,6 +805,7 @@ public struct PanResourceSearchService: Sendable {
         } else {
             emit(collected, statuses, total: total, finished: true)
         }
+        plozzDebugLog("搜盘", "搜索完成", meta: ["results": String(collected.count), "sources": String(statuses.count), "elapsedMs": String(elapsed)])
     }
 
     /// Tests connectivity to a PanSou / custom / TG search endpoint and returns a concise human-readable diagnostic.
@@ -1431,7 +1434,15 @@ public struct PanResourceSearchService: Sendable {
 
         for block in blocks {
             let publishedAt = extractTelegramTimestamp(from: block)
-            let plain = stripHTML(block)
+            let body: String
+            if let bodyStart = block.range(of: "tgme_widget_message_text"),
+               let tagEnd = block[bodyStart.lowerBound...].firstIndex(of: ">"),
+               let bodyEnd = block[block.index(after: tagEnd)...].range(of: "</div>") {
+                body = String(block[block.index(after: tagEnd)..<bodyEnd.lowerBound])
+            } else {
+                body = block
+            }
+            let plain = stripHTML(body)
             guard !plain.isEmpty else { continue }
             let blockItems = extractResultsFromPlainText(
                 plain,
@@ -1675,7 +1686,11 @@ public struct PanResourceSearchService: Sendable {
     }
 
     private static func stripHTML(_ html: String) -> String {
-        let withNewlines = html
+        var source = html
+        if !source.hasPrefix("<"), let orphanEnd = source.firstIndex(of: ">"), source[..<orphanEnd].contains("\"") {
+            source = String(source[source.index(after: orphanEnd)...])
+        }
+        let withNewlines = source
             .replacingOccurrences(of: "<br>", with: "\n", options: .caseInsensitive)
             .replacingOccurrences(of: "<br/>", with: "\n", options: .caseInsensitive)
             .replacingOccurrences(of: "<br />", with: "\n", options: .caseInsensitive)

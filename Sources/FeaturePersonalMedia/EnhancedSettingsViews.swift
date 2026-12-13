@@ -32,6 +32,7 @@ public struct PersonalMediaSettingsHubView: View {
     public var traktConnected: Bool
 
     @State private var activeQuickDestination: QuickDestination?
+    @State private var showingLiveDebug = false
 
     public init(
         prefs: PersonalMediaPreferencesStore = .shared,
@@ -80,6 +81,7 @@ public struct PersonalMediaSettingsHubView: View {
                 EnhancedCacheManagerView(prefs: prefs)
             }
         }
+        .sheet(isPresented: $showingLiveDebug) { PlozzLiveDebugSheet() }
     }
 
     private var quickPreferencesSection: some View {
@@ -159,6 +161,9 @@ public struct PersonalMediaSettingsHubView: View {
 
     private var moreSettingsSection: some View {
         Section("更多") {
+            Button { showingLiveDebug = true } label: {
+                Label("实时远程调试（局域网传日志）", systemImage: "ladybug.fill")
+            }
             NavigationLink {
                 GeneralMediaSettingsView(prefs: prefs)
             } label: {

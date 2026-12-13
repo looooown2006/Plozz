@@ -39,6 +39,7 @@ public struct PanResourceSearchView: View {
     @State private var previewShareItem: PanSearchResultItem?
     @State private var showingSettings = false
     @State private var showingAddStorage = false
+    @State private var showingLiveDebug = false
 
     private let searchService = PanResourceSearchService()
     private let orchestrator = CloudShareTransferOrchestrator()
@@ -91,6 +92,8 @@ public struct PanResourceSearchView: View {
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 HStack(spacing: 12) {
+                    Button { showingLiveDebug = true } label: { Image(systemName: "ladybug.fill") }
+                        .accessibilityLabel("实时远程调试")
                     Menu {
                         ForEach(PanSearchSortMode.allCases) { mode in
                             Button {
@@ -187,6 +190,7 @@ public struct PanResourceSearchView: View {
                 }
             }
         }
+        .sheet(isPresented: $showingLiveDebug) { PlozzLiveDebugSheet() }
         #if os(iOS) || os(tvOS)
         .fullScreenCover(item: $activePlaybackPresentation) { pres in
             DirectMediaPlayerSheet(item: pres.primary, playlist: pres.playlist)
@@ -225,11 +229,19 @@ public struct PanResourceSearchView: View {
             .background(.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
 
             Button {
-                startSearch()
+                if isSearching {
+                    searchTask?.cancel()
+                    searchGeneration += 1
+                    isSearching = false
+                } else {
+                    startSearch()
+                }
             } label: {
                 if isSearching {
-                    ProgressView()
-                        .frame(width: 44)
+                    HStack(spacing: 6) {
+                        ProgressView().tint(.white).controlSize(.small)
+                        Text("取消").fontWeight(.semibold)
+                    }
                 } else {
                     Text("搜索")
                         .fontWeight(.semibold)
@@ -238,7 +250,7 @@ public struct PanResourceSearchView: View {
             .buttonStyle(.borderedProminent)
             .tint(PersonalMediaButtonTheme.primaryBlue)
             .foregroundStyle(.white)
-            .disabled(queryText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            .disabled(!isSearching && queryText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
@@ -313,6 +325,12 @@ public struct PanResourceSearchView: View {
                         .font(.footnote)
                         .foregroundStyle(.red)
                 }
+            }
+
+            if displayedItems.isEmpty, searchResponse != nil,
+               searchResponse?.sourceStatuses.contains(where: { $0.kind == .telegramChannel && !$0.succeeded }) == true {
+                Section { Text("Telegram 频道源需要开启代理（梯子）才能访问，或点右上角添加国内直连的自建 PanSou 接口。")
+                    .font(.footnote).foregroundStyle(.orange) }
             }
 
             if connectedAccounts.isEmpty {
@@ -607,7 +625,13 @@ public struct PanResourceSearchView: View {
         preferences = await PanSearchConfigStore.shared.load()
         testedSourceStatuses = await searchService.testAllSources(preferences.sources, query: "三体")
         let hitCount = testedSourceStatuses.filter { $0.succeeded && $0.resultCount > 0 }.count
-        statusBanner = "源检测完成：\(hitCount)/\(testedSourceStatuses.count) 个源实时返回资源"
+        if hitCount == 0 {
+            statusBanner = nil
+            errorMessage = "0/\(testedSourceStatuses.count) 个源返回资源：Telegram 频道源需要开启代理（梯子）才能访问，或点右上角添加国内直连的自建 PanSou 接口。"
+        } else {
+            errorMessage = nil
+            statusBanner = "源检测完成：\(hitCount)/\(testedSourceStatuses.count) 个源实时返回资源"
+        }
     }
 
     private func handleInstantPlayTap(_ item: PanSearchResultItem) {
