@@ -166,6 +166,7 @@ public final class ABLoopAndClipsStore: ObservableObject {
         if isLoopEnabled {
             currentRepeatCount = 0
             lastTriggerAt = nil
+            lastTriggeredPlaybackTime = nil
         }
     }
 
@@ -215,7 +216,7 @@ public final class ABLoopAndClipsStore: ObservableObject {
         lastTriggeredPlaybackTime = currentTime
 
         currentRepeatCount += 1
-        if let limit = maxRepeats, limit > 0, currentRepeatCount >= limit {
+        if let limit = maxRepeats, limit > 0, currentRepeatCount > limit {
             isLoopEnabled = false
             return nil
         }
