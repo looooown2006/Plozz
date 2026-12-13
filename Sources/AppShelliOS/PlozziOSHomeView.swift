@@ -2120,7 +2120,7 @@ struct PlozziOSHomeHeroCarousel: View {
         .transition(.identity)
         // The title swaps at zero opacity. Fade the column, not its
         // layout: each title's centered badges start in their final positions.
-        .opacity(foregroundVisible ? max(1 - progress * 2, 0) : 0)
+        .opacity(foregroundVisible ? max(1.0 - Double(progress) * 2.0, 0.0) : 0.0)
         .allowsHitTesting(foregroundVisible && swipeTarget == nil)
         // Shared with the loading placeholder — see
         // `PlozziOSHeroForegroundPlacement`.

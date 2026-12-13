@@ -18,6 +18,7 @@ public enum PlozzDeepLinkRoute: Sendable, Equatable {
     case playDirect(url: URL, title: String?, headers: [String: String])
     case addStorage(providerHint: String?)
     case quarkShareSave(shareURL: URL?, passcode: String?)
+    case panSearch(query: String?)
     case wifiTransfer
     case sleepTimer(minutes: Int)
     case oauthCallback(provider: String, code: String?, state: String?, error: String?, rawURL: URL)
@@ -104,6 +105,12 @@ public enum PlozzDeepLinkRouter {
             let rawCode = (queryValue("code") ?? queryValue("pwd"))?.trimmingCharacters(in: .whitespacesAndNewlines)
             let normalizedCode = (rawCode?.isEmpty == false) ? String(rawCode!.prefix(16)) : nil
             return .quarkShareSave(shareURL: parsedShareURL, passcode: normalizedCode)
+
+        case "pansearch", "pan-search", "search-pan":
+            let rawQuery = (queryValue("q") ?? queryValue("kw") ?? queryValue("query"))?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let normalizedQuery = (rawQuery?.isEmpty == false) ? String(rawQuery!.prefix(200)) : nil
+            return .panSearch(query: normalizedQuery)
 
         case "wifi", "wifi-transfer":
             return .wifiTransfer
@@ -208,6 +215,7 @@ public enum PlozzQuickAction: String, CaseIterable, Sendable, Identifiable {
     case continueWatching = "com.thatcube.plozz.action.continueWatching"
     case wifiTransfer = "com.thatcube.plozz.action.wifiTransfer"
     case cloudBrowser = "com.thatcube.plozz.action.cloudBrowser"
+    case panSearch = "com.thatcube.plozz.action.panSearch"
     case search = "com.thatcube.plozz.action.search"
 
     public var id: String { rawValue }
@@ -217,6 +225,7 @@ public enum PlozzQuickAction: String, CaseIterable, Sendable, Identifiable {
         case .continueWatching: "继续观看"
         case .wifiTransfer: "Wi-Fi 传片"
         case .cloudBrowser: "网盘资源库"
+        case .panSearch: "全网搜盘"
         case .search: "搜索媒体"
         }
     }
@@ -226,6 +235,7 @@ public enum PlozzQuickAction: String, CaseIterable, Sendable, Identifiable {
         case .continueWatching: "play.circle.fill"
         case .wifiTransfer: "wifi"
         case .cloudBrowser: "icloud.fill"
+        case .panSearch: "sparkle.magnifyingglass"
         case .search: "magnifyingglass"
         }
     }

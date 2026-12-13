@@ -18,6 +18,7 @@ public struct CloudAndLocalBrowserView: View {
     @State private var fnOSAccounts: [FnOSServerAccount] = []
     @State private var showingAddStorage = false
     @State private var showingQuarkShareImport = false
+    @State private var showingPanSearch = false
     @State private var selectedQuickDestinationID: String?
     @State private var quickNavCloudAccount: CloudDriveAccount?
     @State private var quickNavLocalSource: LocalMediaSource?
@@ -68,6 +69,7 @@ public struct CloudAndLocalBrowserView: View {
             }
 
             List {
+                panResourceSearchSection
                 localSourcesSection
                 cloudDrivesSection
                 fnOSServersSection
@@ -81,6 +83,13 @@ public struct CloudAndLocalBrowserView: View {
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 HStack(spacing: 12) {
+                    Button {
+                        showingPanSearch = true
+                    } label: {
+                        Image(systemName: "magnifyingglass.circle")
+                    }
+                    .accessibilityLabel("全网搜盘")
+
                     Button {
                         showingQuarkShareImport = true
                     } label: {
@@ -118,8 +127,40 @@ public struct CloudAndLocalBrowserView: View {
                 QuarkPanShareImportSheet()
             }
         }
+        .sheet(isPresented: $showingPanSearch) {
+            NavigationStack {
+                PanResourceSearchView()
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("关闭") { showingPanSearch = false }
+                        }
+                    }
+            }
+        }
         .task {
             await reloadSources()
+        }
+    }
+
+    private var panResourceSearchSection: some View {
+        Section {
+            NavigationLink {
+                PanResourceSearchView()
+            } label: {
+                HStack(spacing: 12) {
+                    Image(systemName: "sparkle.magnifyingglass")
+                        .font(.title3)
+                        .foregroundStyle(Color.accentColor)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("全网搜盘")
+                            .font(.subheadline.weight(.semibold))
+                        Text("聚合搜片 · 存到指定目录 · 一键转存直看")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.vertical, 2)
+            }
         }
     }
 

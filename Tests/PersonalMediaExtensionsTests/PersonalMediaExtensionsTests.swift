@@ -412,4 +412,116 @@ final class PersonalMediaExtensionsTests: XCTestCase {
         XCTAssertEqual(decoded.mediaURLString, "https://d.pcs.baidu.com/file/123")
         XCTAssertEqual(decoded.httpHeaders?["User-Agent"], "pan.baidu.com")
     }
+
+    // MARK: - Pan Resource Aggregator & Direct Save / Instant Play
+
+    func testPanSouJSONParsingAndDeduplicationRanking() throws {
+        let jsonStr = """
+        {
+          "code": 0,
+          "message": "ok",
+          "data": {
+            "total": 3,
+            "merged_by_type": {
+              "quark": [
+                {
+                  "url": "https://pan.quark.cn/s/abc123456789?entry=sj",
+                  "password": "",
+                  "note": "流浪地球2 4K HDR REMUX 国语中字",
+                  "datetime": "2026-12-10T10:00:00Z",
+                  "source": "TG_Quark_4K"
+                },
+                {
+                  "url": "https://pan.quark.cn/s/abc123456789",
+                  "password": "qwer",
+                  "note": "流浪地球2 4K 杜比视界",
+                  "datetime": "2026-12-11T10:00:00Z",
+                  "source": "Plugin_A"
+                }
+              ],
+              "baidu": [
+                {
+                  "url": "https://pan.baidu.com/s/1xyz987654321",
+                  "password": "8888",
+                  "note": "流浪地球2 1080P 全集",
+                  "datetime": "2026-12-09T08:00:00Z",
+                  "source": "TG_Baidu"
+                }
+              ]
+            }
+          }
+        }
+        """
+        let data = try XCTUnwrap(jsonStr.data(using: .utf8))
+        let raw = PanResourceSearchService.parsePanSouJSON(
+            data: data,
+            sourceName: "自建PanSou",
+            query: "流浪地球2"
+        )
+        XCTAssertEqual(raw.count, 3)
+
+        let merged = PanResourceSearchService.mergeAndRank(
+            raw,
+            query: "流浪地球2",
+            loggedInProviders: [.quarkPan],
+            boostLoggedIn: true
+        )
+        XCTAssertEqual(merged.count, 2)
+        let top = try XCTUnwrap(merged.first)
+        XCTAssertEqual(top.cloudKind, .quark)
+        XCTAssertEqual(top.extractionCode, "qwer")
+        XCTAssertTrue(top.qualityTags.contains("4K"))
+        XCTAssertTrue(top.qualityTags.contains("杜比视界"))
+        XCTAssertTrue(top.qualityTags.contains("HDR"))
+    }
+
+    func testTelegramChannelHTMLParsingExtractsMultiCloudLinks() throws {
+        let html = """
+        <div class="tgme_widget_message_wrap">
+          <div class="tgme_widget_message_text">
+            三体 4K 60FPS 高码全集<br/>
+            夸克：https://pan.quark.cn/s/santi4k999 提取码：ab12<br/>
+            百度：https://pan.baidu.com/s/1santiBD888 密码: cd34
+          </div>
+          <time datetime="2026-12-12T06:00:00+00:00"></time>
+        </div>
+        """
+        let items = PanResourceSearchService.parseTelegramWebHTML(
+            html,
+            sourceName: "TG · 影视频道",
+            query: "三体"
+        )
+        XCTAssertEqual(items.count, 2)
+        let quark = try XCTUnwrap(items.first(where: { $0.cloudKind == .quark }))
+        let baidu = try XCTUnwrap(items.first(where: { $0.cloudKind == .baidu }))
+        XCTAssertEqual(quark.extractionCode, "ab12")
+        XCTAssertEqual(baidu.extractionCode, "cd34")
+        XCTAssertNotNil(quark.publishedAt)
+        XCTAssertTrue(quark.qualityTags.contains("4K"))
+        XCTAssertTrue(quark.qualityTags.contains("60FPS"))
+    }
+
+    func testBaiduPanShareParserAndPlayableEpisodeSorting() throws {
+        let parsed = try XCTUnwrap(
+            BaiduPanShareService.parseShareLink("分享链接 https://pan.baidu.com/s/1AbCdEfGhIjK 提取码: 9x2z")
+        )
+        XCTAssertEqual(parsed.surl, "AbCdEfGhIjK")
+        XCTAssertEqual(parsed.passcode, "9x2z")
+
+        let oauthOnly = CloudDriveTokens(accessToken: "oauth_token_123")
+        XCTAssertFalse(BaiduPanShareService.hasWebTransferCookies(in: oauthOnly))
+        let cookieTokens = CloudDriveTokens(
+            accessToken: "oauth_token_123",
+            extraHeaders: ["Cookie": "BDUSS=secret_bduss; STOKEN=secret_stoken"]
+        )
+        XCTAssertTrue(BaiduPanShareService.hasWebTransferCookies(in: cookieTokens))
+
+        let ep10 = try RemoteFileEntry(relativePath: "Show/S01E10.mkv", kind: .file, size: 1024)
+        let ep2 = try RemoteFileEntry(relativePath: "Show/S01E02.mkv", kind: .file, size: 1024)
+        let audio = try RemoteFileEntry(relativePath: "Show/01_ost.flac", kind: .file, size: 512)
+        let sorted = CloudShareTransferOrchestrator.sortPlayableEntries([audio, ep10, ep2])
+        XCTAssertEqual(sorted.map(\.name), ["S01E02.mkv", "S01E10.mkv", "01_ost.flac"])
+        XCTAssertTrue(CloudShareTransferOrchestrator.isPlayableMediaFile("movie.mkv"))
+        XCTAssertFalse(CloudShareTransferOrchestrator.isPlayableMediaFile("poster.jpg"))
+    }
 }

@@ -561,7 +561,7 @@ public struct QuarkPanClient: CloudDriveMutableBackendClient, Sendable {
         tokens: CloudDriveTokens
     ) async throws -> RemoteFileEntry {
         let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanName.isEmpty, !cleanName.contains("/") else {
+        guard !cleanName.isEmpty, !cleanName.contains("/"), !cleanName.contains("\\"), !cleanName.contains("\0"), cleanName != ".", cleanName != ".." else {
             throw MediaTransportError.invalidInput(reason: "invalid folder name")
         }
         let ns = CloudDriveCredentialFingerprint.make(for: tokens)
@@ -902,6 +902,74 @@ public struct QuarkPanClient: CloudDriveMutableBackendClient, Sendable {
             namespace: ns,
             tokens: tokens
         )
+    }
+
+    /// Resolves `relativePath` to a Quark `fid`, automatically creating any missing intermediate directories.
+    public func ensureFolderPath(
+        relativePath: String,
+        rootPath: String = "/",
+        tokens: CloudDriveTokens
+    ) async throws -> String {
+        guard !relativePath.contains("\0") else { throw MediaTransportError.invalidInput(reason: "invalid folder path") }
+        let rawSegments = relativePath.split(separator: "/").map(String.init)
+        guard rawSegments.allSatisfy({ $0 != "." && $0 != ".." && !$0.contains("\\") }) else {
+            throw MediaTransportError.invalidInput(reason: "invalid folder path")
+        }
+        let full = normalizedAbsolutePath(rootPath: rootPath, relativePath: relativePath)
+        if full == "/" { return Self.rootFolderID }
+        let ns = CloudDriveCredentialFingerprint.make(for: tokens)
+        if let directHit = await folderTrie.folderID(namespace: ns, absolutePath: full) {
+            return directHit
+        }
+        let segments = full.split(separator: "/").map(String.init)
+        var currentID = Self.rootFolderID
+        var absPrefix = ""
+        for idx in 0..<segments.count {
+            try Task.checkCancellation()
+            let segment = segments[idx]
+            let parentRel = segments.prefix(idx).joined(separator: "/")
+            let nextAbs = absPrefix.isEmpty ? "/\(segment)" : "\(absPrefix)/\(segment)"
+            if let cachedID = await folderTrie.folderID(namespace: ns, absolutePath: nextAbs) {
+                currentID = cachedID
+                absPrefix = nextAbs
+                continue
+            }
+            let children = try await listByFolderID(
+                currentID,
+                baseRelativePath: parentRel,
+                parentAbsolutePath: absPrefix.isEmpty ? "/" : absPrefix,
+                namespace: ns,
+                tokens: tokens
+            )
+            if let match = children.first(where: { $0.kind == .directory && $0.name == segment }),
+               let nextID = match.stableFileID, !nextID.isEmpty {
+                await folderTrie.set(folderID: nextID, namespace: ns, absolutePath: nextAbs)
+                currentID = nextID
+                absPrefix = nextAbs
+            } else {
+                let created = try await createFolder(
+                    name: segment,
+                    parentRelativePath: parentRel,
+                    rootPath: "/",
+                    tokens: tokens
+                )
+                if let fid = created.stableFileID, !fid.isEmpty {
+                    await folderTrie.set(folderID: fid, namespace: ns, absolutePath: nextAbs)
+                    currentID = fid
+                    absPrefix = nextAbs
+                } else {
+                    let resolved = try await resolveDirectoryID(
+                        relativePath: segments.prefix(idx + 1).joined(separator: "/"),
+                        rootPath: "/",
+                        namespace: ns,
+                        tokens: tokens
+                    )
+                    currentID = resolved
+                    absPrefix = nextAbs
+                }
+            }
+        }
+        return currentID
     }
 
     private func resolveDirectoryID(

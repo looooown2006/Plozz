@@ -333,6 +333,350 @@ public struct BaiduPanClient: CloudDriveBackendClient, Sendable {
         }
         return now.addingTimeInterval(6 * 3600)
     }
+
+    /// Creates a directory on Baidu Pan via Open API `xpan/file?method=create` (`isdir=1`).
+    public func createFolder(
+        name: String,
+        parentRelativePath: String,
+        rootPath: String,
+        tokens: CloudDriveTokens
+    ) async throws -> RemoteFileEntry {
+        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanName.isEmpty, !cleanName.contains("/"), !cleanName.contains("\\"), !cleanName.contains("\0"), cleanName != ".", cleanName != ".." else {
+            throw MediaTransportError.invalidInput(reason: "invalid folder name")
+        }
+        let parentRel = parentRelativePath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let newRel = parentRel.isEmpty ? cleanName : "\(parentRel)/\(cleanName)"
+        let absPath = normalizedAbsolutePath(rootPath: rootPath, relativePath: newRel)
+
+        var comps = URLComponents(string: "https://pan.baidu.com/rest/2.0/xpan/file")!
+        comps.queryItems = [
+            URLQueryItem(name: "method", value: "create"),
+            URLQueryItem(name: "access_token", value: tokens.accessToken)
+        ]
+        var request = URLRequest(url: comps.url!)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 15
+        request.setValue("application/x-www-form-urlencoded; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        for (key, value) in tokens.extraHeaders {
+            request.setValue(value, forHTTPHeaderField: key)
+        }
+        if request.value(forHTTPHeaderField: "User-Agent")?.isEmpty != false {
+            request.setValue(Self.requiredUserAgent, forHTTPHeaderField: "User-Agent")
+        }
+        if request.value(forHTTPHeaderField: "Referer")?.isEmpty != false {
+            request.setValue(Self.defaultReferer, forHTTPHeaderField: "Referer")
+        }
+        var bodyComponents = URLComponents()
+        bodyComponents.queryItems = [
+            URLQueryItem(name: "path", value: absPath),
+            URLQueryItem(name: "size", value: "0"),
+            URLQueryItem(name: "isdir", value: "1"),
+            URLQueryItem(name: "rtype", value: "0")
+        ]
+        request.httpBody = bodyComponents.percentEncodedQuery?.data(using: .utf8)
+
+        let (json, _) = try await CloudDriveHTTPExecutor.performJSON(
+            request: request,
+            session: session,
+            providerName: "Baidu Pan",
+            retryPolicy: retryPolicy
+        )
+        // errno -8 means directory already exists; treat as success.
+        if let errno = (json["errno"] as? NSNumber)?.intValue, errno != 0, errno != -8 {
+            try checkBaiduErrno(json)
+        }
+        let fsID = (json["fs_id"] as? NSNumber).map { String($0.uint64Value) }
+        return try RemoteFileEntry(
+            relativePath: newRel,
+            kind: .directory,
+            modifiedAt: Date(),
+            stableFileID: fsID
+        )
+    }
+
+    /// Ensures nested directory segments exist on Baidu Pan, creating missing levels in order.
+    public func ensureFolderPath(
+        relativePath: String,
+        rootPath: String = "/",
+        tokens: CloudDriveTokens
+    ) async throws -> String {
+        guard !relativePath.contains("\0") else { throw MediaTransportError.invalidInput(reason: "invalid folder path") }
+        let rawSegments = relativePath.split(separator: "/").map(String.init)
+        guard rawSegments.allSatisfy({ $0 != "." && $0 != ".." && !$0.contains("\\") }) else {
+            throw MediaTransportError.invalidInput(reason: "invalid folder path")
+        }
+        let full = normalizedAbsolutePath(rootPath: rootPath, relativePath: relativePath)
+        guard full != "/" else { return "/" }
+        let segments = full.split(separator: "/").map(String.init)
+        var built = ""
+        for segment in segments {
+            try Task.checkCancellation()
+            _ = try await createFolder(
+                name: segment,
+                parentRelativePath: built,
+                rootPath: "/",
+                tokens: tokens
+            )
+            built = built.isEmpty ? segment : "\(built)/\(segment)"
+        }
+        return full
+    }
+}
+
+// MARK: - Baidu Pan Share Transfer Service
+
+/// Parsed Baidu Pan share link (`pan.baidu.com/s/1xxx` or `pan.baidu.com/share/init?surl=xxx`).
+public struct BaiduPanParsedShare: Codable, Hashable, Sendable {
+    public let surl: String
+    public let passcode: String?
+    public let normalizedURL: URL
+
+    public init(surl: String, passcode: String? = nil, normalizedURL: URL) {
+        self.surl = surl
+        self.passcode = passcode
+        self.normalizedURL = normalizedURL
+    }
+}
+
+/// Result of a Baidu Pan share transfer operation.
+public struct BaiduPanShareTransferResult: Codable, Hashable, Sendable {
+    public let destinationPath: String
+    public let transferredCount: Int
+    public let message: String?
+
+    public init(destinationPath: String, transferredCount: Int, message: String? = nil) {
+        self.destinationPath = destinationPath
+        self.transferredCount = transferredCount
+        self.message = message
+    }
+}
+
+/// Share-link parser and Cookie-session transfer service for Baidu Pan (`pan.baidu.com`).
+public struct BaiduPanShareService: Sendable {
+    private let session: URLSession
+    private let retryPolicy: CloudDriveRetryPolicy
+    private let client: BaiduPanClient
+
+    public init(
+        session: URLSession = CloudDriveHTTPPool.shared.apiSession,
+        retryPolicy: CloudDriveRetryPolicy = .default,
+        client: BaiduPanClient = BaiduPanClient()
+    ) {
+        self.session = session
+        self.retryPolicy = retryPolicy
+        self.client = client
+    }
+
+    /// Parses a Baidu Pan share URL and optional extraction code.
+    public static func parseShareLink(_ rawInput: String) -> BaiduPanParsedShare? {
+        guard let parsed = ShareLinkImportParser.parse(rawInput),
+              parsed.provider == .baiduPan,
+              let shareID = parsed.shareID, !shareID.isEmpty else {
+            return nil
+        }
+        let cleanSurl = shareID.hasPrefix("1") && shareID.count > 10 ? String(shareID.dropFirst()) : shareID
+        return BaiduPanParsedShare(
+            surl: cleanSurl,
+            passcode: parsed.extractionCode,
+            normalizedURL: parsed.normalizedURL
+        )
+    }
+
+    /// Indicates whether `tokens` contains web-session cookies (`BDUSS`/`STOKEN`) required for silent share transfer.
+    public static func hasWebTransferCookies(in tokens: CloudDriveTokens) -> Bool {
+        let cookie = extractCookieHeader(from: tokens).uppercased()
+        return cookie.contains("BDUSS=")
+    }
+
+    /// Transfers all root entries of a Baidu Pan share link into `toRelativePath` when web cookies are present.
+    public func transferShare(
+        shareInput: String,
+        toRelativePath: String,
+        rootPath: String = "/",
+        tokens: CloudDriveTokens
+    ) async throws -> BaiduPanShareTransferResult {
+        guard let parsed = Self.parseShareLink(shareInput) else {
+            throw MediaTransportError.invalidInput(reason: "unrecognized Baidu Pan share link")
+        }
+        var cookieHeader = Self.extractCookieHeader(from: tokens)
+        guard cookieHeader.uppercased().contains("BDUSS=") else {
+            throw MediaTransportError.authentication(reason: "百度网盘静默转存需要账号包含 Cookie（BDUSS/STOKEN），当前仅 OAuth 凭证")
+        }
+
+        // 1. Verify extraction code if present and collect BDCLND cookie.
+        if let pwd = parsed.passcode, !pwd.isEmpty {
+            let verifyURL = URL(string: "https://pan.baidu.com/share/verify?surl=\(parsed.surl)&channel=chunlei&web=1&app_id=250528&clienttype=0")!
+            var verifyReq = URLRequest(url: verifyURL)
+            verifyReq.httpMethod = "POST"
+            verifyReq.timeoutInterval = 15
+            verifyReq.setValue("application/x-www-form-urlencoded; charset=UTF-8", forHTTPHeaderField: "Content-Type")
+            verifyReq.setValue("https://pan.baidu.com/share/init?surl=\(parsed.surl)", forHTTPHeaderField: "Referer")
+            verifyReq.setValue(Self.webUserAgent, forHTTPHeaderField: "User-Agent")
+            verifyReq.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
+            let encodedPwd = pwd.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? pwd
+            verifyReq.httpBody = "pwd=\(encodedPwd)&vcode=&vcode_str=".data(using: .utf8)
+
+            let (verifyData, verifyResp) = try await session.data(for: verifyReq)
+            if let httpResp = verifyResp as? HTTPURLResponse,
+               let setCookie = httpResp.value(forHTTPHeaderField: "Set-Cookie"),
+               let bdclnd = Self.extractCookiePair(named: "BDCLND", from: setCookie) {
+                cookieHeader = Self.mergeCookie(cookieHeader, adding: bdclnd)
+            }
+            if let verifyJSON = try? JSONSerialization.jsonObject(with: verifyData) as? [String: Any],
+               let errno = (verifyJSON["errno"] as? NSNumber)?.intValue, errno != 0 {
+                throw MediaTransportError.authentication(reason: "百度网盘提取码验证失败 (\(errno))")
+            }
+        }
+
+        // 2. Fetch share root listing to obtain shareid, uk, and fs_id list.
+        var listComps = URLComponents(string: "https://pan.baidu.com/share/list")!
+        listComps.queryItems = [
+            URLQueryItem(name: "shorturl", value: parsed.surl),
+            URLQueryItem(name: "root", value: "1"),
+            URLQueryItem(name: "page", value: "1"),
+            URLQueryItem(name: "num", value: "100"),
+            URLQueryItem(name: "order", value: "name"),
+            URLQueryItem(name: "web", value: "1"),
+            URLQueryItem(name: "app_id", value: "250528"),
+            URLQueryItem(name: "channel", value: "chunlei"),
+            URLQueryItem(name: "clienttype", value: "0")
+        ]
+        var listReq = URLRequest(url: listComps.url!)
+        listReq.httpMethod = "GET"
+        listReq.timeoutInterval = 15
+        listReq.setValue("https://pan.baidu.com/s/1\(parsed.surl)", forHTTPHeaderField: "Referer")
+        listReq.setValue(Self.webUserAgent, forHTTPHeaderField: "User-Agent")
+        listReq.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
+
+        let (listJSON, _) = try await CloudDriveHTTPExecutor.performJSON(
+            request: listReq,
+            session: session,
+            providerName: "Baidu Pan Share",
+            retryPolicy: retryPolicy
+        )
+        if let errno = (listJSON["errno"] as? NSNumber)?.intValue, errno != 0 {
+            throw MediaTransportError.transport(code: errno)
+        }
+        guard let shareID = (listJSON["share_id"] as? NSNumber)?.stringValue ?? (listJSON["share_id"] as? String),
+              let uk = (listJSON["uk"] as? NSNumber)?.stringValue ?? (listJSON["uk"] as? String) else {
+            throw MediaTransportError.protocolViolation(reason: "Baidu Pan share metadata missing share_id/uk")
+        }
+        let items = (listJSON["list"] as? [[String: Any]]) ?? []
+        let fsIDs: [UInt64] = items.compactMap { ($0["fs_id"] as? NSNumber)?.uint64Value }
+        guard !fsIDs.isEmpty else {
+            throw MediaTransportError.transport(code: 404)
+        }
+
+        // 3. Fetch bdstoken.
+        let bdstoken = try await fetchBDSToken(cookieHeader: cookieHeader)
+
+        // 4. Ensure destination directory exists.
+        let destAbsPath = normalizedAbsolutePath(rootPath: rootPath, relativePath: toRelativePath)
+        if !tokens.accessToken.isEmpty {
+            _ = try? await client.ensureFolderPath(relativePath: toRelativePath, rootPath: rootPath, tokens: tokens)
+        }
+
+        // 5. Execute share/transfer.
+        var transferComps = URLComponents(string: "https://pan.baidu.com/share/transfer")!
+        transferComps.queryItems = [
+            URLQueryItem(name: "shareid", value: shareID),
+            URLQueryItem(name: "from", value: uk),
+            URLQueryItem(name: "ondup", value: "newcopy"),
+            URLQueryItem(name: "async", value: "1"),
+            URLQueryItem(name: "channel", value: "chunlei"),
+            URLQueryItem(name: "web", value: "1"),
+            URLQueryItem(name: "app_id", value: "250528"),
+            URLQueryItem(name: "bdstoken", value: bdstoken),
+            URLQueryItem(name: "clienttype", value: "0")
+        ]
+        var transferReq = URLRequest(url: transferComps.url!)
+        transferReq.httpMethod = "POST"
+        transferReq.timeoutInterval = 20
+        transferReq.setValue("application/x-www-form-urlencoded; charset=UTF-8", forHTTPHeaderField: "Content-Type")
+        transferReq.setValue("https://pan.baidu.com/s/1\(parsed.surl)", forHTTPHeaderField: "Referer")
+        transferReq.setValue(Self.webUserAgent, forHTTPHeaderField: "User-Agent")
+        transferReq.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
+
+        let fsidArrayStr = "[" + fsIDs.map(String.init).joined(separator: ",") + "]"
+        let encodedFSIDs = fsidArrayStr.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? fsidArrayStr
+        let encodedPath = destAbsPath.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? destAbsPath
+        transferReq.httpBody = "fsidlist=\(encodedFSIDs)&path=\(encodedPath)".data(using: .utf8)
+
+        let (transferJSON, _) = try await CloudDriveHTTPExecutor.performJSON(
+            request: transferReq,
+            session: session,
+            providerName: "Baidu Pan Transfer",
+            retryPolicy: retryPolicy
+        )
+        if let errno = (transferJSON["errno"] as? NSNumber)?.intValue, errno != 0 {
+            throw MediaTransportError.transport(code: errno)
+        }
+
+        return BaiduPanShareTransferResult(
+            destinationPath: destAbsPath,
+            transferredCount: fsIDs.count,
+            message: "已转存 \(fsIDs.count) 项到 \(destAbsPath)"
+        )
+    }
+
+    private func fetchBDSToken(cookieHeader: String) async throws -> String {
+        let url = URL(string: "https://pan.baidu.com/api/gettemplatevariable?fields=%5B%22bdstoken%22%5D")!
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.timeoutInterval = 15
+        req.setValue("https://pan.baidu.com/disk/home", forHTTPHeaderField: "Referer")
+        req.setValue(Self.webUserAgent, forHTTPHeaderField: "User-Agent")
+        req.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
+        let (json, _) = try await CloudDriveHTTPExecutor.performJSON(
+            request: req,
+            session: session,
+            providerName: "Baidu Pan Token",
+            retryPolicy: retryPolicy
+        )
+        if let result = json["result"] as? [String: Any],
+           let token = result["bdstoken"] as? String, !token.isEmpty {
+            return token
+        }
+        return ""
+    }
+
+    private static let webUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+
+    private static func extractCookieHeader(from tokens: CloudDriveTokens) -> String {
+        if let c = tokens.extraHeaders["Cookie"] ?? tokens.extraHeaders["cookie"], !c.isEmpty {
+            return c
+        }
+        if tokens.accessToken.uppercased().contains("BDUSS=") {
+            return tokens.accessToken
+        }
+        return ""
+    }
+
+    private static func extractCookiePair(named name: String, from setCookieHeader: String) -> String? {
+        let parts = setCookieHeader.components(separatedBy: ";")
+        for part in parts {
+            let trimmed = part.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.hasPrefix("\(name)=") {
+                return trimmed
+            }
+            if let range = trimmed.range(of: "\(name)=") {
+                let candidate = String(trimmed[range.lowerBound...])
+                return candidate.components(separatedBy: ",").first?.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        return nil
+    }
+
+    private static func mergeCookie(_ existing: String, adding pair: String) -> String {
+        let key = pair.split(separator: "=", maxSplits: 1).first.map(String.init) ?? ""
+        var segments = existing
+            .split(separator: ";")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && (key.isEmpty || !$0.hasPrefix("\(key)=")) }
+        segments.append(pair)
+        return segments.joined(separator: "; ")
+    }
 }
 
 func normalizedAbsolutePath(rootPath: String, relativePath: String) -> String {

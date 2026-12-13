@@ -56,6 +56,8 @@ public struct PlozziOSRootView: View {
     @State private var directPlayItem: DirectPlaybackItem?
     @State private var showingWiFiTransfer = false
     @State private var showingPersonalAddStorage = false
+    @State private var showingPanSearchSheet = false
+    @State private var panSearchInitialQuery = ""
     @State private var requestedPersonalTab: PlozziOSDestination?
     @State private var homeViewModelBox = LazyViewState<HomeViewModel>()
     @State private var contentRefreshCoordinator = ContentRefreshCoordinator(profile: .iOS)
@@ -234,6 +236,16 @@ public struct PlozziOSRootView: View {
         .sheet(isPresented: $showingWiFiTransfer) {
             NavigationStack {
                 WiFiTransferSheetView()
+            }
+        }
+        .sheet(isPresented: $showingPanSearchSheet) {
+            NavigationStack {
+                PanResourceSearchView(initialQuery: panSearchInitialQuery)
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("关闭") { showingPanSearchSheet = false }
+                        }
+                    }
             }
         }
         .sheet(isPresented: $showingPersonalAddStorage) {
@@ -1216,6 +1228,9 @@ public struct PlozziOSRootView: View {
             let label: LocalizedStringResource = shareURL == nil
                 ? "已打开夸克转存入口" : "已识别夸克分享链接\(suffix)"
             appModel.transientStatusPresenter.present(icon: "cloud.bolt.fill", text: label)
+        case let .panSearch(query):
+            panSearchInitialQuery = query ?? ""
+            showingPanSearchSheet = true
         case .wifiTransfer:
             showingWiFiTransfer = true
         case let .sleepTimer(minutes):
@@ -1260,6 +1275,9 @@ public struct PlozziOSRootView: View {
             showingWiFiTransfer = true
         case .cloudBrowser:
             requestedPersonalTab = .cloudLibrary
+        case .panSearch:
+            panSearchInitialQuery = ""
+            showingPanSearchSheet = true
         case .search:
             requestedPersonalTab = .search
         }

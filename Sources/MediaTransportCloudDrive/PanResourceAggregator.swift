@@ -1,0 +1,1419 @@
+import Foundation
+import MediaTransportCore
+
+// MARK: - Cloud Resource Kind
+
+/// Normalized cloud-drive / link kind returned by PanSou, PanHub, PanSeek, Telegram channels, and custom search APIs.
+public enum PanResourceCloudKind: String, Codable, CaseIterable, Hashable, Identifiable, Sendable {
+    case quark = "quark"
+    case baidu = "baidu"
+    case cloud123 = "123"
+    case aliyun = "aliyun"
+    case uc = "uc"
+    case xunlei = "xunlei"
+    case tianyi = "tianyi"
+    case mobile = "mobile"
+    case p115 = "115"
+    case pikpak = "pikpak"
+    case googleDrive = "google_drive"
+    case oneDrive = "onedrive"
+    case dropbox = "dropbox"
+    case magnet = "magnet"
+    case ed2k = "ed2k"
+    case other = "others"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .quark: return "夸克网盘"
+        case .baidu: return "百度网盘"
+        case .cloud123: return "123 云盘"
+        case .aliyun: return "阿里云盘"
+        case .uc: return "UC 网盘"
+        case .xunlei: return "迅雷云盘"
+        case .tianyi: return "天翼云盘"
+        case .mobile: return "移动云盘"
+        case .p115: return "115 网盘"
+        case .pikpak: return "PikPak"
+        case .googleDrive: return "Google Drive"
+        case .oneDrive: return "OneDrive"
+        case .dropbox: return "Dropbox"
+        case .magnet: return "磁力链接"
+        case .ed2k: return "电驴链接"
+        case .other: return "其他网盘"
+        }
+    }
+
+    public var shortLabel: String {
+        switch self {
+        case .quark: return "夸克"
+        case .baidu: return "百度"
+        case .cloud123: return "123"
+        case .aliyun: return "阿里"
+        case .uc: return "UC"
+        case .xunlei: return "迅雷"
+        case .tianyi: return "天翼"
+        case .mobile: return "移动"
+        case .p115: return "115"
+        case .pikpak: return "PikPak"
+        case .googleDrive: return "GDrive"
+        case .oneDrive: return "OneDrive"
+        case .dropbox: return "Dropbox"
+        case .magnet: return "磁力"
+        case .ed2k: return "电驴"
+        case .other: return "其他"
+        }
+    }
+
+    public var systemImage: String {
+        switch self {
+        case .quark: return "cloud.bolt.fill"
+        case .baidu: return "cloud.fill"
+        case .cloud123: return "externaldrive.badge.icloud"
+        case .aliyun: return "icloud.and.arrow.down.fill"
+        case .uc: return "globe"
+        case .xunlei: return "bolt.fill"
+        case .tianyi: return "cloud.sun.fill"
+        case .mobile: return "antenna.radiowaves.left.and.right"
+        case .p115: return "tray.full.fill"
+        case .pikpak: return "sparkles"
+        case .googleDrive: return "triangle.fill"
+        case .oneDrive: return "icloud.fill"
+        case .dropbox: return "shippingbox.fill"
+        case .magnet: return "link"
+        case .ed2k: return "arrow.down.doc.fill"
+        case .other: return "link.circle.fill"
+        }
+    }
+
+    /// Corresponding Plozz direct-streaming `CloudDriveProvider`, if connected cloud playback is natively supported.
+    public var plozzProvider: CloudDriveProvider? {
+        switch self {
+        case .quark: return .quarkPan
+        case .baidu: return .baiduPan
+        case .cloud123: return .cloud123
+        case .googleDrive: return .googleDrive
+        case .oneDrive: return .oneDrive
+        case .dropbox: return .dropbox
+        default: return nil
+        }
+    }
+
+    /// Indicates whether Plozz can perform native in-app share transfer + direct streaming without leaving the app.
+    public var supportsInAppTransferAndPlay: Bool {
+        self == .quark || self == .baidu
+    }
+
+    /// Maps a PanSou `cloud_types` key or raw provider string to a `PanResourceCloudKind`.
+    public static func fromPanSouKey(_ raw: String) -> PanResourceCloudKind {
+        let key = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch key {
+        case "quark", "quark_pan", "夸克", "夸克网盘": return .quark
+        case "baidu", "baidu_pan", "百度", "百度网盘": return .baidu
+        case "123", "123pan", "cloud_123", "123云盘": return .cloud123
+        case "aliyun", "alipan", "ali", "阿里", "阿里云盘": return .aliyun
+        case "uc", "uc网盘": return .uc
+        case "xunlei", "迅雷", "迅雷云盘": return .xunlei
+        case "tianyi", "cloud189", "189", "天翼", "天翼云盘": return .tianyi
+        case "mobile", "139", "移动", "移动云盘": return .mobile
+        case "115", "115pan", "115网盘": return .p115
+        case "pikpak": return .pikpak
+        case "google_drive", "gdrive", "google": return .googleDrive
+        case "onedrive": return .oneDrive
+        case "dropbox": return .dropbox
+        case "magnet", "磁力": return .magnet
+        case "ed2k", "电驴": return .ed2k
+        default: return .other
+        }
+    }
+
+    /// Infers cloud kind from a share URL host or scheme.
+    public static func infer(from url: URL) -> PanResourceCloudKind {
+        let scheme = (url.scheme ?? "").lowercased()
+        if scheme == "magnet" { return .magnet }
+        if scheme == "ed2k" { return .ed2k }
+        let host = (url.host ?? "").lowercased()
+        if host.contains("quark.cn") { return .quark }
+        if host.contains("baidu.com") { return .baidu }
+        if host.contains("123pan.") || host.contains("123684.") || host.contains("123865.") || host.contains("123912.") {
+            return .cloud123
+        }
+        if host.contains("alipan.com") || host.contains("aliyundrive.com") { return .aliyun }
+        if host.contains("drive.uc.cn") || host.contains("uc.cn") { return .uc }
+        if host.contains("pan.xunlei.com") || host.contains("xunlei.com") { return .xunlei }
+        if host.contains("cloud.189.cn") { return .tianyi }
+        if host.contains("caiyun.139.com") || host.contains("yun.139.com") { return .mobile }
+        if host.contains("115.com") || host.contains("115cdn.com") || host.contains("anxia.com") { return .p115 }
+        if host.contains("mypikpak.com") || host.contains("pikpak") { return .pikpak }
+        if host.contains("drive.google.com") { return .googleDrive }
+        if host.contains("1drv.ms") || host.contains("onedrive.live.com") || host.contains("sharepoint.com") {
+            return .oneDrive
+        }
+        if host.contains("dropbox.com") { return .dropbox }
+        return .other
+    }
+}
+
+// MARK: - Search Sources & Config
+
+/// Supported backend source protocols inside Plozz's built-in resource search.
+public enum PanSearchSourceKind: String, Codable, CaseIterable, Hashable, Identifiable, Sendable {
+    case panSouAPI = "pansou_api"
+    case telegramChannel = "telegram_channel"
+    case customJSONTemplate = "custom_json"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .panSouAPI: return "PanSou / PanHub 接口"
+        case .telegramChannel: return "Telegram 公开频道直搜"
+        case .customJSONTemplate: return "自定义搜盘模板"
+        }
+    }
+}
+
+/// Configurable search source entry persisted in `PanSearchConfigStore`.
+public struct PanSearchSourceConfig: Codable, Hashable, Identifiable, Sendable {
+    public let id: String
+    public var name: String
+    public var kind: PanSearchSourceKind
+    /// Base URL for PanSou (e.g. `https://pansou.example.com`), channel handle for Telegram (e.g. `Quark_Movies`),
+    /// or URL template with `{query}` for custom JSON/HTML search endpoints.
+    public var endpoint: String
+    public var authToken: String?
+    public var isEnabled: Bool
+    public var priorityWeight: Int
+
+    public init(
+        id: String = UUID().uuidString,
+        name: String,
+        kind: PanSearchSourceKind,
+        endpoint: String,
+        authToken: String? = nil,
+        isEnabled: Bool = true,
+        priorityWeight: Int = 50
+    ) {
+        self.id = id
+        self.name = name
+        self.kind = kind
+        self.endpoint = endpoint
+        self.authToken = authToken
+        self.isEnabled = isEnabled
+        self.priorityWeight = priorityWeight
+    }
+}
+
+/// User-configurable search sources, per-cloud default save folders, and quick-play preferences.
+public struct PanSearchPreferences: Codable, Hashable, Sendable {
+    public var sources: [PanSearchSourceConfig]
+    /// Per-provider (`CloudDriveProvider.rawValue`) default relative save folder path.
+    public var defaultSaveFolders: [String: String]
+    /// Temporary / instant-play folder path used by "一键转存并直接看".
+    public var instantPlayFolderPath: String
+    /// Favorite destination folder paths shown as quick chips in the folder picker.
+    public var favoriteFolderPaths: [String]
+    /// Prefer results matching currently signed-in cloud drives during smart ranking.
+    public var boostLoggedInProviders: Bool
+    /// Recent search history keywords (most recent first).
+    public var recentKeywords: [String]
+
+    public init(
+        sources: [PanSearchSourceConfig] = PanSearchPreferences.defaultSources,
+        defaultSaveFolders: [String: String] = PanSearchPreferences.defaultProviderSaveFolders,
+        instantPlayFolderPath: String = "Plozz/搜盘即看",
+        favoriteFolderPaths: [String] = ["Plozz/搜盘转存", "Plozz/电影", "Plozz/剧集", "Plozz/动漫"],
+        boostLoggedInProviders: Bool = true,
+        recentKeywords: [String] = []
+    ) {
+        self.sources = sources
+        self.defaultSaveFolders = defaultSaveFolders
+        self.instantPlayFolderPath = instantPlayFolderPath
+        self.favoriteFolderPaths = favoriteFolderPaths
+        self.boostLoggedInProviders = boostLoggedInProviders
+        self.recentKeywords = recentKeywords
+    }
+
+    public func defaultSavePath(for provider: CloudDriveProvider) -> String {
+        let configured = defaultSaveFolders[provider.rawValue]?
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        if let configured, !configured.isEmpty {
+            return configured
+        }
+        return "Plozz/搜盘转存"
+    }
+
+    public static let defaultProviderSaveFolders: [String: String] = [
+        CloudDriveProvider.quarkPan.rawValue: "Plozz/搜盘转存",
+        CloudDriveProvider.baiduPan.rawValue: "Plozz/搜盘转存",
+        CloudDriveProvider.cloud123.rawValue: "Plozz/搜盘转存"
+    ]
+
+    public static let defaultSources: [PanSearchSourceConfig] = [
+        PanSearchSourceConfig(
+            id: "tg-quark-movies",
+            name: "TG · 夸克影视频道",
+            kind: .telegramChannel,
+            endpoint: "Quark_Movies",
+            isEnabled: true,
+            priorityWeight: 85
+        ),
+        PanSearchSourceConfig(
+            id: "tg-quark-4k",
+            name: "TG · 4K 蓝光原盘分享",
+            kind: .telegramChannel,
+            endpoint: "Aliyundrive_Share_Channel",
+            isEnabled: true,
+            priorityWeight: 80
+        ),
+        PanSearchSourceConfig(
+            id: "tg-baidu-share",
+            name: "TG · 百度网盘影视资源",
+            kind: .telegramChannel,
+            endpoint: "BaiduCloudDisk",
+            isEnabled: true,
+            priorityWeight: 78
+        ),
+        PanSearchSourceConfig(
+            id: "tg-pan123-share",
+            name: "TG · 123/多网盘分享",
+            kind: .telegramChannel,
+            endpoint: "share123pan",
+            isEnabled: true,
+            priorityWeight: 72
+        ),
+        PanSearchSourceConfig(
+            id: "tg-yyets-share",
+            name: "TG · 美剧字幕资源",
+            kind: .telegramChannel,
+            endpoint: "yyets_share",
+            isEnabled: true,
+            priorityWeight: 74
+        )
+    ]
+}
+
+/// Persistent actor store for `PanSearchPreferences`.
+public actor PanSearchConfigStore {
+    public static let shared = PanSearchConfigStore()
+
+    private let defaultsKey = "com.thatcube.plozz.panSearchPreferences.v1"
+    private let suiteName: String?
+    private var cached: PanSearchPreferences?
+
+    public init(suiteName: String? = nil) {
+        self.suiteName = suiteName
+    }
+
+    private func defaults() -> UserDefaults {
+        if let suiteName, let suite = UserDefaults(suiteName: suiteName) {
+            return suite
+        }
+        return .standard
+    }
+
+    public func load() -> PanSearchPreferences {
+        if let cached { return cached }
+        if let data = defaults().data(forKey: defaultsKey),
+           let decoded = try? JSONDecoder().decode(PanSearchPreferences.self, from: data) {
+            cached = decoded
+            return decoded
+        }
+        let initial = PanSearchPreferences()
+        cached = initial
+        return initial
+    }
+
+    public func save(_ prefs: PanSearchPreferences) {
+        cached = prefs
+        if let data = try? JSONEncoder().encode(prefs) {
+            defaults().set(data, forKey: defaultsKey)
+        }
+    }
+
+    public func recordRecentKeyword(_ keyword: String) {
+        let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        var prefs = load()
+        prefs.recentKeywords.removeAll { $0.caseInsensitiveCompare(trimmed) == .orderedSame }
+        prefs.recentKeywords.insert(trimmed, at: 0)
+        if prefs.recentKeywords.count > 16 {
+            prefs.recentKeywords = Array(prefs.recentKeywords.prefix(16))
+        }
+        save(prefs)
+    }
+
+    public func addFavoriteFolder(_ path: String) {
+        let clean = path.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        guard !clean.isEmpty else { return }
+        var prefs = load()
+        if !prefs.favoriteFolderPaths.contains(clean) {
+            prefs.favoriteFolderPaths.insert(clean, at: 0)
+            if prefs.favoriteFolderPaths.count > 12 {
+                prefs.favoriteFolderPaths = Array(prefs.favoriteFolderPaths.prefix(12))
+            }
+            save(prefs)
+        }
+    }
+
+    public func setDefaultSaveFolder(_ path: String, for provider: CloudDriveProvider) {
+        let clean = path.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        var prefs = load()
+        prefs.defaultSaveFolders[provider.rawValue] = clean.isEmpty ? "Plozz/搜盘转存" : clean
+        save(prefs)
+    }
+}
+
+// MARK: - Search Result Models
+
+/// Link verification state for a cloud-drive share result.
+public enum PanResourceLiveness: Hashable, Sendable {
+    case unknown
+    case checking
+    case alive(itemCount: Int?, resolvedTitle: String?)
+    case needsExtractionCode
+    case expired
+    case failed(String)
+
+    public var badgeText: String? {
+        switch self {
+        case .unknown: return nil
+        case .checking: return "检测中…"
+        case .alive(let count, _):
+            if let count, count > 0 { return "有效 · \(count)项" }
+            return "链接有效"
+        case .needsExtractionCode: return "需要提取码"
+        case .expired: return "已失效"
+        case .failed: return "待验证"
+        }
+    }
+}
+
+/// Sort options for aggregated search results.
+public enum PanSearchSortMode: String, CaseIterable, Identifiable, Sendable {
+    case smart = "智能排序"
+    case newest = "最新优先"
+    case quality = "画质优先"
+
+    public var id: String { rawValue }
+}
+
+/// Single deduplicated cloud-drive search hit ready for display, saving, or instant play.
+public struct PanSearchResultItem: Identifiable, Hashable, Sendable {
+    public let id: String
+    public let title: String
+    public let shareURL: URL
+    public let extractionCode: String?
+    public let cloudKind: PanResourceCloudKind
+    public let sourceName: String
+    public let publishedAt: Date?
+    public let qualityTags: [String]
+    public let images: [URL]
+    public let relevanceScore: Double
+
+    public var provider: CloudDriveProvider? { cloudKind.plozzProvider }
+
+    /// Full share input text combining URL and extraction code for parsers / clipboard.
+    public var shareInputWithCode: String {
+        if let code = extractionCode, !code.isEmpty {
+            return "\(shareURL.absoluteString) 提取码: \(code)"
+        }
+        return shareURL.absoluteString
+    }
+
+    public init(
+        id: String,
+        title: String,
+        shareURL: URL,
+        extractionCode: String? = nil,
+        cloudKind: PanResourceCloudKind,
+        sourceName: String,
+        publishedAt: Date? = nil,
+        qualityTags: [String] = [],
+        images: [URL] = [],
+        relevanceScore: Double = 0
+    ) {
+        self.id = id
+        self.title = title
+        self.shareURL = shareURL
+        self.extractionCode = extractionCode
+        self.cloudKind = cloudKind
+        self.sourceName = sourceName
+        self.publishedAt = publishedAt
+        self.qualityTags = qualityTags
+        self.images = images
+        self.relevanceScore = relevanceScore
+    }
+}
+
+/// Per-source execution status returned alongside aggregated results.
+public struct PanSearchSourceStatus: Identifiable, Hashable, Sendable {
+    public let id: String
+    public let sourceName: String
+    public let kind: PanSearchSourceKind
+    public let resultCount: Int
+    public let elapsedMs: Int
+    public let errorMessage: String?
+
+    public var succeeded: Bool { errorMessage == nil }
+
+    public init(
+        id: String,
+        sourceName: String,
+        kind: PanSearchSourceKind,
+        resultCount: Int,
+        elapsedMs: Int,
+        errorMessage: String? = nil
+    ) {
+        self.id = id
+        self.sourceName = sourceName
+        self.kind = kind
+        self.resultCount = resultCount
+        self.elapsedMs = elapsedMs
+        self.errorMessage = errorMessage
+    }
+}
+
+/// Complete aggregated search response across all enabled sources.
+public struct PanAggregatedSearchResponse: Sendable {
+    public let query: String
+    public let items: [PanSearchResultItem]
+    public let sourceStatuses: [PanSearchSourceStatus]
+    public let elapsedMs: Int
+
+    public init(
+        query: String,
+        items: [PanSearchResultItem],
+        sourceStatuses: [PanSearchSourceStatus],
+        elapsedMs: Int
+    ) {
+        self.query = query
+        self.items = items
+        self.sourceStatuses = sourceStatuses
+        self.elapsedMs = elapsedMs
+    }
+}
+
+// MARK: - Regex Helper
+
+private final class PanRegexBox: @unchecked Sendable {
+    let regex: NSRegularExpression
+    init(_ pattern: String, options: NSRegularExpression.Options = [.caseInsensitive]) {
+        self.regex = try! NSRegularExpression(pattern: pattern, options: options)
+    }
+}
+
+// MARK: - Aggregated Search Engine
+
+/// Concurrent multi-source cloud-drive resource search engine supporting:
+/// 1. `fish2018/pansou` (`/api/search` POST + GET) & PanHub / PanSeek JSON adapters
+/// 2. Zero-server public Telegram Web Channel search (`https://t.me/s/<channel>?q=<kw>`)
+/// 3. Custom `{query}` JSON/HTML template endpoints
+/// 4. Direct clipboard/text share extraction when user pastes share links directly into the search bar
+public struct PanResourceSearchService: Sendable {
+    private let session: URLSession
+    private let perSourceTimeoutSeconds: TimeInterval
+
+    private static let broadLinkRegex = PanRegexBox(
+        #"(?:https?://(?:pan\.quark\.cn|drive\.quark\.cn|pan\.baidu\.com|yun\.baidu\.com|(?:www\.)?(?:123pan|123684|123865|123912)\.[a-z]+|(?:www\.)?(?:alipan|aliyundrive)\.com|drive\.uc\.cn|pan\.xunlei\.com|cloud\.189\.cn|(?:caiyun|yun)\.139\.com|(?:115|115cdn|anxia)\.com|mypikpak\.com|drive\.google\.com|1drv\.ms|onedrive\.live\.com|(?:www\.)?dropbox\.com)/[^\s<>\"'\u{3000}\u{FF0C}\u{3002}\u{FF1B}]+|magnet:\?xt=urn:btih:[A-Za-z0-9]+[^\s<>\"']*)"#
+    )
+    private static let extractionCodeRegex = PanRegexBox(
+        #"(?:提取码|密码|访问码|口令|提取|pwd|code)\s*[:：=]?\s*([A-Za-z0-9]{4,8})"#
+    )
+    private static let htmlTagRegex = PanRegexBox(#"<[^>]+>"#)
+    private static let tgMessageSplitMarker = "tgme_widget_message_wrap"
+    private static let tgDateRegex = PanRegexBox(#"datetime=\"([^\"]+)\""#)
+    private static let trailingPunctuation: Set<Character> = [
+        ")", "]", "}", ",", ".", ";", "，", "。", "！", "」", "】", "）", "》", "”", "’", "\"", "'"
+    ]
+
+    public init(
+        session: URLSession = CloudDriveHTTPPool.shared.apiSession,
+        perSourceTimeoutSeconds: TimeInterval = 10
+    ) {
+        self.session = session
+        self.perSourceTimeoutSeconds = max(3, perSourceTimeoutSeconds)
+    }
+
+    /// Runs a concurrent search across all enabled sources, deduplicates links, tags quality, and ranks results.
+    public func search(
+        query: String,
+        sources: [PanSearchSourceConfig],
+        cloudFilter: Set<PanResourceCloudKind> = [],
+        loggedInProviders: Set<CloudDriveProvider> = [],
+        boostLoggedInProviders: Bool = true
+    ) async -> PanAggregatedSearchResponse {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return PanAggregatedSearchResponse(query: "", items: [], sourceStatuses: [], elapsedMs: 0)
+        }
+
+        let start = Date()
+
+        // Fast-path: if the user pasted one or more share links directly into the search bar, parse immediately.
+        let pastedHits = Self.extractResultsFromPlainText(
+            trimmed,
+            sourceName: "直接识别链接",
+            query: trimmed,
+            priorityWeight: 100
+        )
+        if !pastedHits.isEmpty && sources.filter(\.isEnabled).isEmpty {
+            let elapsed = Int(Date().timeIntervalSince(start) * 1000)
+            let status = PanSearchSourceStatus(
+                id: "direct-paste",
+                sourceName: "直接识别链接",
+                kind: .customJSONTemplate,
+                resultCount: pastedHits.count,
+                elapsedMs: elapsed
+            )
+            return PanAggregatedSearchResponse(
+                query: trimmed,
+                items: Self.mergeAndRank(
+                    pastedHits,
+                    query: trimmed,
+                    loggedInProviders: loggedInProviders,
+                    boostLoggedIn: boostLoggedInProviders
+                ),
+                sourceStatuses: [status],
+                elapsedMs: elapsed
+            )
+        }
+
+        let activeSources = sources.filter(\.isEnabled)
+        var collected: [PanSearchResultItem] = pastedHits
+        var statuses: [PanSearchSourceStatus] = []
+
+        if !pastedHits.isEmpty {
+            statuses.append(PanSearchSourceStatus(
+                id: "direct-paste",
+                sourceName: "链接识别",
+                kind: .customJSONTemplate,
+                resultCount: pastedHits.count,
+                elapsedMs: 1
+            ))
+        }
+
+        await withTaskGroup(of: ([PanSearchResultItem], PanSearchSourceStatus).self) { group in
+            for source in activeSources {
+                group.addTask {
+                    await self.querySingleSource(
+                        source: source,
+                        query: trimmed,
+                        cloudFilter: cloudFilter
+                    )
+                }
+            }
+            for await (items, status) in group {
+                collected.append(contentsOf: items)
+                statuses.append(status)
+            }
+        }
+
+        let filtered: [PanSearchResultItem]
+        if cloudFilter.isEmpty {
+            filtered = collected
+        } else {
+            filtered = collected.filter { cloudFilter.contains($0.cloudKind) }
+        }
+
+        let ranked = Self.mergeAndRank(
+            filtered,
+            query: trimmed,
+            loggedInProviders: loggedInProviders,
+            boostLoggedIn: boostLoggedInProviders
+        )
+        let elapsed = Int(Date().timeIntervalSince(start) * 1000)
+        return PanAggregatedSearchResponse(
+            query: trimmed,
+            items: ranked,
+            sourceStatuses: statuses.sorted { $0.resultCount > $1.resultCount },
+            elapsedMs: elapsed
+        )
+    }
+
+    /// Tests connectivity to a PanSou / custom search endpoint and returns a concise human-readable diagnostic.
+    public func testSource(_ source: PanSearchSourceConfig) async -> PanSearchSourceStatus {
+        let (_, status) = await querySingleSource(source: source, query: "流浪地球", cloudFilter: [])
+        return status
+    }
+
+    /// Probes whether a share link is still alive (uses Quark native share-token check when Quark account is connected).
+    public func checkLiveness(
+        for item: PanSearchResultItem,
+        quarkTokens: CloudDriveTokens? = nil
+    ) async -> PanResourceLiveness {
+        switch item.cloudKind {
+        case .quark:
+            if let parsed = QuarkPanShareService.parseShareLink(item.shareInputWithCode),
+               let tokens = quarkTokens {
+                let service = QuarkPanShareService(session: session)
+                do {
+                    let shareSession = try await service.fetchShareToken(
+                        pwdID: parsed.pwdID,
+                        passcode: parsed.passcode ?? item.extractionCode,
+                        tokens: tokens
+                    )
+                    let files = try? await service.listSharedFiles(
+                        pwdID: parsed.pwdID,
+                        stoken: shareSession.stoken,
+                        page: 1,
+                        pageSize: 50,
+                        tokens: tokens
+                    )
+                    return .alive(itemCount: files?.count, resolvedTitle: shareSession.title)
+                } catch let error as MediaTransportError {
+                    let msg = error.localizedDescription.lowercased()
+                    if msg.contains("41008") || msg.contains("passcode") || msg.contains("密码") || msg.contains("提取码") {
+                        return .needsExtractionCode
+                    }
+                    if msg.contains("41004") || msg.contains("41010") || msg.contains("404") || msg.contains("失效") || msg.contains("取消") {
+                        return .expired
+                    }
+                    return .failed(error.localizedDescription)
+                } catch {
+                    return .failed(error.localizedDescription)
+                }
+            }
+            return await probeHTTPPageLiveness(url: item.shareURL, deadMarkers: ["分享已失效", "不存在", "已取消", "违规"])
+
+        case .baidu:
+            return await probeHTTPPageLiveness(
+                url: item.shareURL,
+                deadMarkers: ["分享的文件已经被取消", "此链接分享内容可能因为涉及侵权", "页面不存在", "已过期", "share-error"]
+            )
+
+        case .magnet, .ed2k:
+            return .alive(itemCount: nil, resolvedTitle: nil)
+
+        default:
+            return await probeHTTPPageLiveness(url: item.shareURL, deadMarkers: ["已失效", "不存在", "已取消", "404"])
+        }
+    }
+
+    // MARK: - Single Source Execution
+
+    private func querySingleSource(
+        source: PanSearchSourceConfig,
+        query: String,
+        cloudFilter: Set<PanResourceCloudKind>
+    ) async -> ([PanSearchResultItem], PanSearchSourceStatus) {
+        let start = Date()
+        do {
+            let items: [PanSearchResultItem]
+            switch source.kind {
+            case .panSouAPI:
+                items = try await queryPanSouAPI(source: source, query: query, cloudFilter: cloudFilter)
+            case .telegramChannel:
+                items = try await queryTelegramChannel(source: source, query: query)
+            case .customJSONTemplate:
+                items = try await queryCustomTemplate(source: source, query: query)
+            }
+            let elapsed = Int(Date().timeIntervalSince(start) * 1000)
+            return (items, PanSearchSourceStatus(
+                id: source.id,
+                sourceName: source.name,
+                kind: source.kind,
+                resultCount: items.count,
+                elapsedMs: elapsed
+            ))
+        } catch {
+            let elapsed = Int(Date().timeIntervalSince(start) * 1000)
+            return ([], PanSearchSourceStatus(
+                id: source.id,
+                sourceName: source.name,
+                kind: source.kind,
+                resultCount: 0,
+                elapsedMs: elapsed,
+                errorMessage: error.localizedDescription
+            ))
+        }
+    }
+
+    private func queryPanSouAPI(
+        source: PanSearchSourceConfig,
+        query: String,
+        cloudFilter: Set<PanResourceCloudKind>
+    ) async throws -> [PanSearchResultItem] {
+        let cleanBase = source.endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !cleanBase.isEmpty else {
+            throw MediaTransportError.invalidInput(reason: "PanSou 地址为空")
+        }
+        let endpointString: String
+        if cleanBase.lowercased().hasSuffix("/api/search") {
+            endpointString = cleanBase
+        } else {
+            endpointString = cleanBase + "/api/search"
+        }
+        guard let url = URL(string: endpointString) else {
+            throw MediaTransportError.invalidInput(reason: "无效的 PanSou 地址")
+        }
+
+        // Standard fish2018/pansou POST /api/search request.
+        var payload: [String: Any] = [
+            "kw": query,
+            "res": "merge"
+        ]
+        if !cloudFilter.isEmpty {
+            payload["cloud_types"] = cloudFilter.map(\.rawValue)
+        }
+        var postReq = URLRequest(url: url)
+        postReq.httpMethod = "POST"
+        postReq.timeoutInterval = perSourceTimeoutSeconds
+        postReq.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        postReq.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let token = source.authToken?.trimmingCharacters(in: .whitespacesAndNewlines), !token.isEmpty {
+            postReq.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            postReq.setValue(token, forHTTPHeaderField: "X-API-Key")
+        }
+        postReq.httpBody = try JSONSerialization.data(withJSONObject: payload)
+
+        do {
+            let (data, resp) = try await session.data(for: postReq)
+            if let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) {
+                let parsed = Self.parsePanSouJSON(data: data, sourceName: source.name, query: query, priorityWeight: source.priorityWeight)
+                if !parsed.isEmpty {
+                    return parsed
+                }
+            }
+        } catch {
+            // Fall through to GET fallback for PanSou / PanHub deployments exposing GET only.
+        }
+
+        guard var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            throw MediaTransportError.invalidInput(reason: "无法构造 PanSou 查询地址")
+        }
+        var items = [
+            URLQueryItem(name: "kw", value: query),
+            URLQueryItem(name: "res", value: "merge")
+        ]
+        if !cloudFilter.isEmpty {
+            items.append(URLQueryItem(name: "cloud_types", value: cloudFilter.map(\.rawValue).joined(separator: ",")))
+        }
+        comps.queryItems = items
+        guard let getURL = comps.url else {
+            throw MediaTransportError.invalidInput(reason: "无法构造 PanSou GET URL")
+        }
+        var getReq = URLRequest(url: getURL)
+        getReq.httpMethod = "GET"
+        getReq.timeoutInterval = perSourceTimeoutSeconds
+        getReq.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let token = source.authToken?.trimmingCharacters(in: .whitespacesAndNewlines), !token.isEmpty {
+            getReq.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            getReq.setValue(token, forHTTPHeaderField: "X-API-Key")
+        }
+        let (data, resp) = try await session.data(for: getReq)
+        if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            throw MediaTransportError.transport(code: http.statusCode)
+        }
+        return Self.parsePanSouJSON(data: data, sourceName: source.name, query: query, priorityWeight: source.priorityWeight)
+    }
+
+    private func queryTelegramChannel(
+        source: PanSearchSourceConfig,
+        query: String
+    ) async throws -> [PanSearchResultItem] {
+        var handle = source.endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        if handle.hasPrefix("@") { handle.removeFirst() }
+        if let range = handle.range(of: "t.me/s/") {
+            handle = String(handle[range.upperBound...])
+        } else if let range = handle.range(of: "t.me/") {
+            handle = String(handle[range.upperBound...])
+        }
+        handle = handle.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        guard !handle.isEmpty else {
+            throw MediaTransportError.invalidInput(reason: "Telegram 频道名为空")
+        }
+
+        var comps = URLComponents(string: "https://t.me/s/\(handle)")!
+        comps.queryItems = [URLQueryItem(name: "q", value: query)]
+        guard let url = comps.url else {
+            throw MediaTransportError.invalidInput(reason: "无效的 Telegram 频道 URL")
+        }
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.timeoutInterval = perSourceTimeoutSeconds
+        req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1", forHTTPHeaderField: "User-Agent")
+        req.setValue("zh-CN,zh;q=0.9,en;q=0.8", forHTTPHeaderField: "Accept-Language")
+
+        let (data, resp) = try await session.data(for: req)
+        if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            throw MediaTransportError.transport(code: http.statusCode)
+        }
+        guard let html = String(data: data, encoding: .utf8) else {
+            return []
+        }
+        return Self.parseTelegramWebHTML(
+            html,
+            sourceName: source.name,
+            query: query,
+            priorityWeight: source.priorityWeight
+        )
+    }
+
+    private func queryCustomTemplate(
+        source: PanSearchSourceConfig,
+        query: String
+    ) async throws -> [PanSearchResultItem] {
+        let template = source.endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !template.isEmpty else {
+            throw MediaTransportError.invalidInput(reason: "自定义源地址为空")
+        }
+        let encodedQuery = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? query
+        let finalURLString: String
+        if template.contains("{query}") {
+            finalURLString = template.replacingOccurrences(of: "{query}", with: encodedQuery)
+        } else if template.contains("?") {
+            finalURLString = "\(template)&kw=\(encodedQuery)"
+        } else {
+            finalURLString = "\(template)?kw=\(encodedQuery)"
+        }
+        guard let url = URL(string: finalURLString) else {
+            throw MediaTransportError.invalidInput(reason: "无效的自定义源 URL")
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.timeoutInterval = perSourceTimeoutSeconds
+        req.setValue("application/json, text/html;q=0.9", forHTTPHeaderField: "Accept")
+        if let token = source.authToken?.trimmingCharacters(in: .whitespacesAndNewlines), !token.isEmpty {
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        let (data, resp) = try await session.data(for: req)
+        if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            throw MediaTransportError.transport(code: http.statusCode)
+        }
+        let jsonResults = Self.parsePanSouJSON(
+            data: data,
+            sourceName: source.name,
+            query: query,
+            priorityWeight: source.priorityWeight
+        )
+        if !jsonResults.isEmpty {
+            return jsonResults
+        }
+        if let rawText = String(data: data, encoding: .utf8) {
+            return Self.extractResultsFromPlainText(
+                Self.stripHTML(rawText),
+                sourceName: source.name,
+                query: query,
+                priorityWeight: source.priorityWeight
+            )
+        }
+        return []
+    }
+
+    private func probeHTTPPageLiveness(url: URL, deadMarkers: [String]) async -> PanResourceLiveness {
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.timeoutInterval = 8
+        req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1", forHTTPHeaderField: "User-Agent")
+        do {
+            let (data, resp) = try await session.data(for: req)
+            if let http = resp as? HTTPURLResponse {
+                if http.statusCode == 404 || http.statusCode == 410 {
+                    return .expired
+                }
+                let text = String(data: data.prefix(65_536), encoding: .utf8) ?? ""
+                for marker in deadMarkers where text.contains(marker) {
+                    return .expired
+                }
+                if (200...399).contains(http.statusCode) {
+                    return .alive(itemCount: nil, resolvedTitle: nil)
+                }
+                return .failed("HTTP \(http.statusCode)")
+            }
+            return .unknown
+        } catch {
+            return .failed(error.localizedDescription)
+        }
+    }
+
+    // MARK: - Parsers (Pure & Unit-Testable)
+
+    /// Parses PanSou (`fish2018/pansou`), PanHub, PanSeek, and generic JSON list payloads into `PanSearchResultItem`s.
+    public static func parsePanSouJSON(
+        data: Data,
+        sourceName: String,
+        query: String,
+        priorityWeight: Int = 60
+    ) -> [PanSearchResultItem] {
+        guard let root = try? JSONSerialization.jsonObject(with: data) else { return [] }
+        var out: [PanSearchResultItem] = []
+
+        if let dict = root as? [String: Any] {
+            let dataObj = (dict["data"] as? [String: Any]) ?? dict
+
+            // 1. Standard fish2018/pansou `merged_by_type` dictionary.
+            if let merged = dataObj["merged_by_type"] as? [String: Any] {
+                for (cloudKey, rawEntries) in merged {
+                    let kindFromKey = PanResourceCloudKind.fromPanSouKey(cloudKey)
+                    guard let entries = rawEntries as? [[String: Any]] else { continue }
+                    for entry in entries {
+                        if let item = buildItemFromJSONObject(
+                            entry,
+                            hintKind: kindFromKey,
+                            defaultSource: sourceName,
+                            query: query,
+                            priorityWeight: priorityWeight
+                        ) {
+                            out.append(item)
+                        }
+                    }
+                }
+            }
+
+            // 2. Flat list schemas (`results`, `list`, `items`, `data` array).
+            let listKeys = ["results", "list", "items", "records"]
+            for key in listKeys {
+                if let array = dataObj[key] as? [[String: Any]] {
+                    for entry in array {
+                        if let item = buildItemFromJSONObject(
+                            entry,
+                            hintKind: nil,
+                            defaultSource: sourceName,
+                            query: query,
+                            priorityWeight: priorityWeight
+                        ) {
+                            out.append(item)
+                        }
+                    }
+                }
+            }
+
+            if let dataArray = dict["data"] as? [[String: Any]] {
+                for entry in dataArray {
+                    if let item = buildItemFromJSONObject(
+                        entry,
+                        hintKind: nil,
+                        defaultSource: sourceName,
+                        query: query,
+                        priorityWeight: priorityWeight
+                    ) {
+                        out.append(item)
+                    }
+                }
+            }
+        } else if let topArray = root as? [[String: Any]] {
+            for entry in topArray {
+                if let item = buildItemFromJSONObject(
+                    entry,
+                    hintKind: nil,
+                    defaultSource: sourceName,
+                    query: query,
+                    priorityWeight: priorityWeight
+                ) {
+                    out.append(item)
+                }
+            }
+        }
+
+        return out
+    }
+
+    private static func buildItemFromJSONObject(
+        _ entry: [String: Any],
+        hintKind: PanResourceCloudKind?,
+        defaultSource: String,
+        query: String,
+        priorityWeight: Int
+    ) -> PanSearchResultItem? {
+        let rawURLStr = (entry["url"] as? String)
+            ?? (entry["link"] as? String)
+            ?? (entry["share_url"] as? String)
+            ?? (entry["href"] as? String)
+        guard let urlStr = rawURLStr?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let url = URL(string: urlStr) else {
+            return nil
+        }
+
+        let explicitKind = (entry["type"] as? String) ?? (entry["cloud_type"] as? String) ?? (entry["disk_type"] as? String)
+        let inferred = PanResourceCloudKind.infer(from: url)
+        let cloudKind: PanResourceCloudKind
+        if inferred != .other {
+            cloudKind = inferred
+        } else if let explicitKind {
+            cloudKind = PanResourceCloudKind.fromPanSouKey(explicitKind)
+        } else {
+            cloudKind = hintKind ?? .other
+        }
+
+        let rawTitle = (entry["note"] as? String)
+            ?? (entry["title"] as? String)
+            ?? (entry["name"] as? String)
+            ?? (entry["content"] as? String)
+            ?? url.lastPathComponent
+        let cleanTitle = normalizeTitle(rawTitle, fallback: "\(cloudKind.displayName) 资源")
+
+        let rawCode = (entry["password"] as? String)
+            ?? (entry["pwd"] as? String)
+            ?? (entry["code"] as? String)
+            ?? (entry["passcode"] as? String)
+            ?? extractExtractionCode(from: rawTitle)
+        let code = rawCode?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalCode = (code?.isEmpty == false) ? code : nil
+
+        let entrySource = (entry["source"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedSource = (entrySource?.isEmpty == false) ? "\(defaultSource) · \(entrySource!)" : defaultSource
+
+        let publishedAt = parseFlexibleDate(entry["datetime"] ?? entry["time"] ?? entry["created_at"] ?? entry["updated_at"])
+        let rawImages = (entry["images"] as? [String]) ?? []
+        let imageURLs = rawImages.compactMap { URL(string: $0) }
+        let tags = extractQualityTags(from: cleanTitle)
+        let score = computeScore(
+            title: cleanTitle,
+            query: query,
+            tags: tags,
+            publishedAt: publishedAt,
+            priorityWeight: priorityWeight
+        )
+
+        return PanSearchResultItem(
+            id: canonicalURLKey(for: url),
+            title: cleanTitle,
+            shareURL: url,
+            extractionCode: finalCode,
+            cloudKind: cloudKind,
+            sourceName: resolvedSource,
+            publishedAt: publishedAt,
+            qualityTags: tags,
+            images: imageURLs,
+            relevanceScore: score
+        )
+    }
+
+    /// Parses public Telegram Web channel HTML (`https://t.me/s/<channel>?q=<kw>`) into structured cloud-drive items.
+    public static func parseTelegramWebHTML(
+        _ html: String,
+        sourceName: String,
+        query: String,
+        priorityWeight: Int = 75
+    ) -> [PanSearchResultItem] {
+        guard html.contains(tgMessageSplitMarker) else { return [] }
+        let blocks = html.components(separatedBy: tgMessageSplitMarker).dropFirst()
+        var results: [PanSearchResultItem] = []
+
+        for block in blocks {
+            let publishedAt = extractTelegramTimestamp(from: block)
+            let plain = stripHTML(block)
+            guard !plain.isEmpty else { continue }
+            let blockItems = extractResultsFromPlainText(
+                plain,
+                sourceName: sourceName,
+                query: query,
+                publishedAt: publishedAt,
+                priorityWeight: priorityWeight
+            )
+            results.append(contentsOf: blockItems)
+        }
+        return results
+    }
+
+    /// Extracts all recognized cloud-drive / magnet share links & extraction codes from plain text.
+    public static func extractResultsFromPlainText(
+        _ text: String,
+        sourceName: String,
+        query: String,
+        publishedAt: Date? = nil,
+        priorityWeight: Int = 70
+    ) -> [PanSearchResultItem] {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+
+        let nsRange = NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)
+        let matches = broadLinkRegex.regex.matches(in: trimmed, options: [], range: nsRange)
+        guard !matches.isEmpty else { return [] }
+
+        let headline = inferHeadline(from: trimmed, fallback: query)
+        let globalCode = extractExtractionCode(from: trimmed)
+        var items: [PanSearchResultItem] = []
+
+        for match in matches {
+            guard let swiftRange = Range(match.range, in: trimmed) else { continue }
+            var rawURL = String(trimmed[swiftRange])
+            while let last = rawURL.last, trailingPunctuation.contains(last) {
+                rawURL.removeLast()
+            }
+            guard let url = URL(string: rawURL) else { continue }
+            let cloudKind = PanResourceCloudKind.infer(from: url)
+
+            // Look for extraction code in the URL query or within 48 chars after the link.
+            let urlCode = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?
+                .first(where: { $0.name.lowercased() == "pwd" || $0.name.lowercased() == "code" })?.value
+            let tailStart = swiftRange.upperBound
+            let tailEnd = trimmed.index(
+                tailStart,
+                offsetBy: min(48, trimmed.distance(from: tailStart, to: trimmed.endIndex))
+            )
+            let localCode = urlCode ?? extractExtractionCode(from: String(trimmed[tailStart..<tailEnd])) ?? globalCode
+            let cleanCode = localCode?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let finalCode = (cleanCode?.isEmpty == false) ? cleanCode : nil
+
+            let tags = extractQualityTags(from: headline + " " + trimmed.prefix(240))
+            let score = computeScore(
+                title: headline,
+                query: query,
+                tags: tags,
+                publishedAt: publishedAt,
+                priorityWeight: priorityWeight
+            )
+
+            items.append(PanSearchResultItem(
+                id: canonicalURLKey(for: url),
+                title: headline,
+                shareURL: url,
+                extractionCode: finalCode,
+                cloudKind: cloudKind,
+                sourceName: sourceName,
+                publishedAt: publishedAt,
+                qualityTags: tags,
+                images: [],
+                relevanceScore: score
+            ))
+        }
+        return items
+    }
+
+    /// Deduplicates by canonical URL, merges missing extraction codes / tags, applies logged-in boost, and sorts.
+    public static func mergeAndRank(
+        _ items: [PanSearchResultItem],
+        query: String,
+        loggedInProviders: Set<CloudDriveProvider> = [],
+        boostLoggedIn: Bool = true
+    ) -> [PanSearchResultItem] {
+        var byKey: [String: PanSearchResultItem] = [:]
+        for item in items {
+            let key = item.id
+            if let existing = byKey[key] {
+                let mergedCode = existing.extractionCode ?? item.extractionCode
+                let mergedDate: Date?
+                switch (existing.publishedAt, item.publishedAt) {
+                case let (a?, b?): mergedDate = max(a, b)
+                case let (a?, nil): mergedDate = a
+                case let (nil, b?): mergedDate = b
+                case (nil, nil): mergedDate = nil
+                }
+                let mergedTags = Array(Set(existing.qualityTags + item.qualityTags)).sorted()
+                let bestTitle = existing.title.count >= item.title.count ? existing.title : item.title
+                let bestScore = max(existing.relevanceScore, item.relevanceScore) + 4.0
+                byKey[key] = PanSearchResultItem(
+                    id: key,
+                    title: bestTitle,
+                    shareURL: existing.shareURL,
+                    extractionCode: mergedCode,
+                    cloudKind: existing.cloudKind != .other ? existing.cloudKind : item.cloudKind,
+                    sourceName: existing.sourceName,
+                    publishedAt: mergedDate,
+                    qualityTags: mergedTags,
+                    images: existing.images.isEmpty ? item.images : existing.images,
+                    relevanceScore: bestScore
+                )
+            } else {
+                byKey[key] = item
+            }
+        }
+
+        let scored: [PanSearchResultItem] = byKey.values.map { item in
+            var bonus = 0.0
+            if boostLoggedIn, let provider = item.provider, loggedInProviders.contains(provider) {
+                bonus += 25.0
+            }
+            if item.cloudKind.supportsInAppTransferAndPlay {
+                bonus += 8.0
+            }
+            guard bonus > 0 else { return item }
+            return PanSearchResultItem(
+                id: item.id,
+                title: item.title,
+                shareURL: item.shareURL,
+                extractionCode: item.extractionCode,
+                cloudKind: item.cloudKind,
+                sourceName: item.sourceName,
+                publishedAt: item.publishedAt,
+                qualityTags: item.qualityTags,
+                images: item.images,
+                relevanceScore: item.relevanceScore + bonus
+            )
+        }
+
+        return scored.sorted { lhs, rhs in
+            if lhs.relevanceScore != rhs.relevanceScore {
+                return lhs.relevanceScore > rhs.relevanceScore
+            }
+            let lTime = lhs.publishedAt?.timeIntervalSince1970 ?? 0
+            let rTime = rhs.publishedAt?.timeIntervalSince1970 ?? 0
+            return lTime > rTime
+        }
+    }
+
+    /// Extracts standard media quality / edition badges from a resource title or snippet.
+    public static func extractQualityTags(from text: String) -> [String] {
+        let upper = text.uppercased()
+        var tags: [String] = []
+        if upper.contains("4K") || upper.contains("2160P") || upper.contains("UHD") { tags.append("4K") }
+        else if upper.contains("1080P") || upper.contains("FHD") { tags.append("1080P") }
+        if upper.contains("REMUX") { tags.append("REMUX") }
+        if upper.contains("杜比") || upper.contains("DV") || upper.contains("DOLBY") { tags.append("杜比视界") }
+        if upper.contains("HDR") { tags.append("HDR") }
+        if upper.contains("60FPS") || upper.contains("60帧") || upper.contains("高帧") { tags.append("60FPS") }
+        if upper.contains("高码") || upper.contains("蓝光") || upper.contains("BLURAY") { tags.append("高码") }
+        if text.contains("国粤") || text.contains("双语") || text.contains("国语") { tags.append("国语/双语") }
+        if text.contains("中字") || text.contains("特效字幕") || text.contains("内封") { tags.append("中字") }
+        if text.contains("全集") || text.contains("合集") || text.contains("完结") { tags.append("全集") }
+        return tags
+    }
+
+    /// Canonical deduplication key stripping tracking query params while preserving share identity.
+    public static func canonicalURLKey(for url: URL) -> String {
+        let scheme = (url.scheme ?? "").lowercased()
+        if scheme == "magnet" {
+            if let range = url.absoluteString.range(of: "btih:", options: .caseInsensitive) {
+                let hash = url.absoluteString[range.upperBound...].prefix(40).lowercased()
+                return "magnet:\(hash)"
+            }
+            return url.absoluteString.lowercased()
+        }
+        guard let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let host = comps.host?.lowercased() else {
+            return url.absoluteString.lowercased()
+        }
+        let cleanPath = comps.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        if let surl = comps.queryItems?.first(where: { $0.name.lowercased() == "surl" })?.value, !surl.isEmpty {
+            return "\(host)/s/\(surl)"
+        }
+        return "\(host)/\(cleanPath)"
+    }
+
+    // MARK: - Text & Date Helpers
+
+    private static func extractExtractionCode(from text: String) -> String? {
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        guard let match = extractionCodeRegex.regex.firstMatch(in: text, options: [], range: range),
+              match.numberOfRanges > 1,
+              let codeRange = Range(match.range(at: 1), in: text) else {
+            return nil
+        }
+        return String(text[codeRange])
+    }
+
+    private static func extractTelegramTimestamp(from block: String) -> Date? {
+        let range = NSRange(block.startIndex..<block.endIndex, in: block)
+        guard let match = tgDateRegex.regex.firstMatch(in: block, options: [], range: range),
+              match.numberOfRanges > 1,
+              let dateRange = Range(match.range(at: 1), in: block) else {
+            return nil
+        }
+        return parseFlexibleDate(String(block[dateRange]))
+    }
+
+    private static func parseFlexibleDate(_ raw: Any?) -> Date? {
+        if let num = raw as? NSNumber {
+            let val = num.doubleValue
+            if val > 1_000_000_000_000 { return Date(timeIntervalSince1970: val / 1000.0) }
+            if val > 1_000_000_000 { return Date(timeIntervalSince1970: val) }
+            return nil
+        }
+        guard let str = (raw as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !str.isEmpty else {
+            return nil
+        }
+        let isoFrac = ISO8601DateFormatter()
+        isoFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let d = isoFrac.date(from: str) { return d }
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime]
+        if let d = iso.date(from: str) { return d }
+
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        for fmt in ["yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd HH:mm", "yyyy-MM-dd"] {
+            df.dateFormat = fmt
+            if let d = df.date(from: str) { return d }
+        }
+        return nil
+    }
+
+    private static func stripHTML(_ html: String) -> String {
+        let withNewlines = html
+            .replacingOccurrences(of: "<br>", with: "\n", options: .caseInsensitive)
+            .replacingOccurrences(of: "<br/>", with: "\n", options: .caseInsensitive)
+            .replacingOccurrences(of: "<br />", with: "\n", options: .caseInsensitive)
+            .replacingOccurrences(of: "</p>", with: "\n", options: .caseInsensitive)
+            .replacingOccurrences(of: "</div>", with: "\n", options: .caseInsensitive)
+        let range = NSRange(withNewlines.startIndex..<withNewlines.endIndex, in: withNewlines)
+        let stripped = htmlTagRegex.regex.stringByReplacingMatches(in: withNewlines, options: [], range: range, withTemplate: " ")
+        return stripped
+            .replacingOccurrences(of: "&amp;", with: "&")
+            .replacingOccurrences(of: "&lt;", with: "<")
+            .replacingOccurrences(of: "&gt;", with: ">")
+            .replacingOccurrences(of: "&quot;", with: "\"")
+            .replacingOccurrences(of: "&#39;", with: "'")
+            .replacingOccurrences(of: "&nbsp;", with: " ")
+    }
+
+    private static func inferHeadline(from plainText: String, fallback: String) -> String {
+        let lines = plainText
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { line in
+                !line.isEmpty
+                    && !line.lowercased().hasPrefix("http://")
+                    && !line.lowercased().hasPrefix("https://")
+                    && !line.lowercased().hasPrefix("magnet:")
+                    && !line.hasPrefix("链接")
+                    && !line.hasPrefix("提取码")
+            }
+        if let first = lines.first {
+            return normalizeTitle(first, fallback: fallback)
+        }
+        return normalizeTitle(fallback, fallback: "网盘资源")
+    }
+
+    private static func normalizeTitle(_ raw: String, fallback: String) -> String {
+        let collapsed = raw
+            .replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .split(whereSeparator: { $0.isWhitespace })
+            .joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !collapsed.isEmpty else { return fallback }
+        if collapsed.count > 96 {
+            return String(collapsed.prefix(96)) + "…"
+        }
+        return collapsed
+    }
+
+    private static func computeScore(
+        title: String,
+        query: String,
+        tags: [String],
+        publishedAt: Date?,
+        priorityWeight: Int
+    ) -> Double {
+        var score = Double(priorityWeight) * 0.4
+        let lowerTitle = title.lowercased()
+        let lowerQuery = query.lowercased()
+        if lowerTitle.contains(lowerQuery) {
+            score += 40.0
+        } else {
+            let tokens = lowerQuery.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+            let matched = tokens.filter { !$0.isEmpty && lowerTitle.contains($0) }.count
+            if !tokens.isEmpty {
+                score += 28.0 * (Double(matched) / Double(tokens.count))
+            }
+        }
+        if tags.contains("4K") { score += 12.0 }
+        else if tags.contains("1080P") { score += 6.0 }
+        if tags.contains("杜比视界") || tags.contains("HDR") { score += 5.0 }
+        if tags.contains("REMUX") || tags.contains("高码") { score += 4.0 }
+        if tags.contains("全集") { score += 4.0 }
+
+        if let publishedAt {
+            let ageDays = max(0, Date().timeIntervalSince(publishedAt) / 86_400.0)
+            if ageDays <= 7 { score += 14.0 }
+            else if ageDays <= 30 { score += 9.0 }
+            else if ageDays <= 180 { score += 4.0 }
+        }
+        return score
+    }
+}

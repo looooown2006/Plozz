@@ -4072,8 +4072,8 @@ struct PlozziOSHomeSidebarOverlapProbe: UIViewControllerRepresentable {
                 geometryModel?.recordCoveredWidth(max(0, contentFrame.minX))
             }
             let available: Bool
-            if #available(iOS 27.0, *) {
-                available = tabs.sidebar.isAvailable
+            if #available(iOS 18.0, *) {
+                available = tabs.traitCollection.horizontalSizeClass == .regular
             } else {
                 available = true
             }

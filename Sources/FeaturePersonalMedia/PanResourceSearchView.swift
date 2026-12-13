@@ -1,0 +1,1043 @@
+import SwiftUI
+import MediaTransportCore
+import MediaTransportCloudDrive
+#if canImport(UIKit)
+import UIKit
+#endif
+
+/// Built-in aggregated cloud-drive resource search ("全网搜盘 · 一键转存 · 搜出来直接看").
+/// Connects PanSou/PanHub APIs, public Telegram channels, and custom search templates directly inside Plozz,
+/// letting users save to any chosen cloud folder or one-tap save & stream immediately in `DirectMediaPlayerSheet`.
+public struct PanResourceSearchView: View {
+    public var initialQuery: String
+
+    @Environment(\.openURL) private var openURL
+    @State private var queryText: String
+    @State private var preferences = PanSearchPreferences()
+    @State private var connectedAccounts: [CloudDriveAccount] = []
+    @State private var selectedCloudFilter: PanResourceCloudKind?
+    @State private var onlyLoggedInProviders = false
+    @State private var sortMode: PanSearchSortMode = .smart
+
+    @State private var isSearching = false
+    @State private var searchGeneration = 0
+    @State private var searchResponse: PanAggregatedSearchResponse?
+    @State private var livenessMap: [String: PanResourceLiveness] = [:]
+    @State private var busyItemID: String?
+    @State private var statusBanner: String?
+    @State private var lastSavedPlayableItem: DirectPlaybackItem?
+    @State private var lastSavedPlaylist: [DirectPlaybackItem] = []
+    @State private var errorMessage: String?
+
+    @State private var activePlaybackPresentation: PanPlaybackPresentation?
+    @State private var folderPickerItem: PanSearchResultItem?
+    @State private var previewShareItem: PanSearchResultItem?
+    @State private var showingSettings = false
+    @State private var showingAddStorage = false
+
+    private let searchService = PanResourceSearchService()
+    private let orchestrator = CloudShareTransferOrchestrator()
+
+    private static let quickFilterKinds: [PanResourceCloudKind] = [
+        .quark, .baidu, .cloud123, .aliyun, .uc, .xunlei, .magnet
+    ]
+
+    public init(initialQuery: String = "") {
+        self.initialQuery = initialQuery
+        _queryText = State(initialValue: initialQuery)
+    }
+
+    private var loggedInProviders: Set<CloudDriveProvider> {
+        Set(connectedAccounts.map(\.provider))
+    }
+
+    private var displayedItems: [PanSearchResultItem] {
+        guard let response = searchResponse else { return [] }
+        var filtered = response.items
+        if let kind = selectedCloudFilter {
+            filtered = filtered.filter { $0.cloudKind == kind }
+        }
+        if onlyLoggedInProviders {
+            filtered = filtered.filter { item in
+                guard let provider = item.provider else { return false }
+                return loggedInProviders.contains(provider)
+            }
+        }
+        switch sortMode {
+        case .smart:
+            return filtered
+        case .newest:
+            return filtered.sorted { ($0.publishedAt ?? .distantPast) > ($1.publishedAt ?? .distantPast) }
+        case .quality:
+            return filtered.sorted { qualityRank($0) > qualityRank($1) }
+        }
+    }
+
+    public var body: some View {
+        VStack(spacing: 0) {
+            searchInputBar
+            filterStrip
+            contentArea
+        }
+        .navigationTitle("全网搜盘")
+        #if os(iOS)
+        .navigationBarTitleDisplayMode(.inline)
+        #endif
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                HStack(spacing: 12) {
+                    Menu {
+                        ForEach(PanSearchSortMode.allCases) { mode in
+                            Button {
+                                sortMode = mode
+                            } label: {
+                                if sortMode == mode {
+                                    Label(mode.rawValue, systemImage: "checkmark")
+                                } else {
+                                    Text(mode.rawValue)
+                                }
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "arrow.up.arrow.down")
+                    }
+                    .accessibilityLabel("排序方式")
+
+                    Button {
+                        showingSettings = true
+                    } label: {
+                        Image(systemName: "slider.horizontal.3")
+                    }
+                    .accessibilityLabel("搜盘源与保存设置")
+                }
+            }
+        }
+        .task {
+            await loadInitialState()
+            if !queryText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && searchResponse == nil {
+                await performSearch()
+            }
+        }
+        .sheet(isPresented: $showingSettings, onDismiss: {
+            Task { preferences = await PanSearchConfigStore.shared.load() }
+        }) {
+            NavigationStack {
+                PanSearchSettingsSheet()
+            }
+        }
+        .sheet(isPresented: $showingAddStorage, onDismiss: {
+            Task { connectedAccounts = await CloudDriveAccountStore.shared.accounts() }
+        }) {
+            NavigationStack {
+                AddNetworkStorageView()
+            }
+        }
+        .sheet(item: $folderPickerItem) { item in
+            NavigationStack {
+                CloudFolderPickerSheet(
+                    item: item,
+                    accounts: matchingAccounts(for: item),
+                    defaultFolderPath: defaultFolderPath(for: item),
+                    favoriteFolders: preferences.favoriteFolderPaths
+                ) { account, chosenPath, playImmediately in
+                    Task {
+                        if playImmediately {
+                            await instantSaveAndPlay(item: item, account: account, destinationPath: chosenPath)
+                        } else {
+                            await saveToSpecificFolder(item: item, account: account, destinationPath: chosenPath)
+                        }
+                    }
+                }
+            }
+        }
+        .sheet(item: $previewShareItem) { item in
+            NavigationStack {
+                PanSharePreviewSheet(
+                    item: item,
+                    accounts: matchingAccounts(for: item),
+                    defaultFolderPath: defaultFolderPath(for: item)
+                ) { account, chosenPath, selectedQuarkItems, playImmediately in
+                    Task {
+                        if playImmediately {
+                            await instantSaveAndPlay(
+                                item: item,
+                                account: account,
+                                destinationPath: chosenPath,
+                                selectedQuarkItems: selectedQuarkItems
+                            )
+                        } else {
+                            await saveToSpecificFolder(
+                                item: item,
+                                account: account,
+                                destinationPath: chosenPath,
+                                selectedQuarkItems: selectedQuarkItems
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        #if os(iOS) || os(tvOS)
+        .fullScreenCover(item: $activePlaybackPresentation) { pres in
+            DirectMediaPlayerSheet(item: pres.primary, playlist: pres.playlist)
+        }
+        #else
+        .sheet(item: $activePlaybackPresentation) { pres in
+            DirectMediaPlayerSheet(item: pres.primary, playlist: pres.playlist)
+        }
+        #endif
+    }
+
+    // MARK: - Subviews
+
+    private var searchInputBar: some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(.secondary)
+                TextField("片名 / 剧名，或直接粘贴网盘分享链接", text: $queryText)
+                    .submitLabel(.search)
+                    .onSubmit {
+                        Task { await performSearch() }
+                    }
+                if !queryText.isEmpty {
+                    Button {
+                        queryText = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+            Button {
+                Task { await performSearch() }
+            } label: {
+                if isSearching {
+                    ProgressView()
+                        .frame(width: 44)
+                } else {
+                    Text("搜索")
+                        .fontWeight(.semibold)
+                }
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(isSearching || queryText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+    }
+
+    private var filterStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                filterChip(title: "全部", isSelected: selectedCloudFilter == nil) {
+                    selectedCloudFilter = nil
+                }
+                ForEach(Self.quickFilterKinds) { kind in
+                    filterChip(title: kind.shortLabel, isSelected: selectedCloudFilter == kind) {
+                        selectedCloudFilter = (selectedCloudFilter == kind) ? nil : kind
+                    }
+                }
+                if !connectedAccounts.isEmpty {
+                    filterChip(title: "仅看已登录", isSelected: onlyLoggedInProviders) {
+                        onlyLoggedInProviders.toggle()
+                    }
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.bottom, 8)
+        }
+    }
+
+    private func filterChip(title: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.caption.weight(isSelected ? .semibold : .regular))
+                .padding(.horizontal, 11)
+                .padding(.vertical, 6)
+                .background(
+                    isSelected ? Color.accentColor : Color.secondary.opacity(0.14),
+                    in: Capsule()
+                )
+                .foregroundStyle(isSelected ? Color.white : Color.primary)
+        }
+        .buttonStyle(.plain)
+    }
+
+    @ViewBuilder
+    private var contentArea: some View {
+        List {
+            if let statusBanner {
+                Section {
+                    HStack(spacing: 10) {
+                        Label(statusBanner, systemImage: "checkmark.circle.fill")
+                            .font(.footnote)
+                            .foregroundStyle(.green)
+                        Spacer()
+                        if let playable = lastSavedPlayableItem {
+                            Button("立即播放") {
+                                activePlaybackPresentation = PanPlaybackPresentation(
+                                    primary: playable,
+                                    playlist: lastSavedPlaylist
+                                )
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                        }
+                    }
+                }
+            }
+
+            if let errorMessage {
+                Section {
+                    Text(errorMessage)
+                        .font(.footnote)
+                        .foregroundStyle(.red)
+                }
+            }
+
+            if connectedAccounts.isEmpty {
+                Section {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("尚未登录网盘")
+                                .font(.subheadline.weight(.semibold))
+                            Text("登录夸克或百度网盘后，可一键转存到指定目录并直接播放")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button("去登录") {
+                            showingAddStorage = true
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+            }
+
+            if let response = searchResponse {
+                sourceSummarySection(response)
+                if displayedItems.isEmpty {
+                    Section {
+                        ContentUnavailableView(
+                            "暂无匹配资源",
+                            systemImage: "magnifyingglass",
+                            description: Text("可切换网盘筛选，或在右上角添加自建 PanSou 接口 / 更多频道。")
+                        )
+                    }
+                } else {
+                    Section("搜索结果（\(displayedItems.count)）") {
+                        ForEach(displayedItems) { item in
+                            PanResourceResultRow(
+                                item: item,
+                                isProviderConnected: isConnected(item),
+                                liveness: livenessMap[item.id] ?? .unknown,
+                                isBusy: busyItemID == item.id,
+                                onInstantPlay: { handleInstantPlayTap(item) },
+                                onSaveToFolder: { handleSaveToFolderTap(item) },
+                                onPreviewFiles: item.cloudKind == .quark && isConnected(item) ? {
+                                    previewShareItem = item
+                                } : nil,
+                                onCheckLiveness: { Task { await probeLiveness(for: item) } },
+                                onCopyLink: { copyToClipboard(item.shareInputWithCode, banner: "已复制链接与提取码") },
+                                onOpenExternal: { openExternalShare(item) }
+                            )
+                        }
+                    }
+                }
+            } else {
+                idleOverviewSections
+            }
+        }
+    }
+
+    private func sourceSummarySection(_ response: PanAggregatedSearchResponse) -> some View {
+        Section {
+            HStack {
+                let okCount = response.sourceStatuses.filter(\.succeeded).count
+                Label(
+                    "已聚合 \(okCount)/\(response.sourceStatuses.count) 个源 · 耗时 \(response.elapsedMs)ms",
+                    systemImage: "network"
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                Spacer()
+                Button("配置源") {
+                    showingSettings = true
+                }
+                .font(.caption)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var idleOverviewSections: some View {
+        if !preferences.recentKeywords.isEmpty {
+            Section("最近搜索") {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(preferences.recentKeywords, id: \.self) { kw in
+                            Button(kw) {
+                                queryText = kw
+                                Task { await performSearch() }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
+        }
+
+        Section("当前搜盘源") {
+            let enabledCount = preferences.sources.filter(\.isEnabled).count
+            let panSouCount = preferences.sources.filter { $0.isEnabled && $0.kind == .panSouAPI }.count
+            let tgCount = preferences.sources.filter { $0.isEnabled && $0.kind == .telegramChannel }.count
+            HStack {
+                Label("已启用 \(enabledCount) 个源（PanSou \(panSouCount) · TG频道 \(tgCount)）", systemImage: "antenna.radiowaves.left.and.right")
+                    .font(.footnote)
+                Spacer()
+                Button("管理") { showingSettings = true }
+                    .font(.footnote)
+            }
+            #if os(iOS)
+            Button {
+                if let clip = UIPasteboard.general.string, !clip.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    queryText = clip
+                    Task { await performSearch() }
+                }
+            } label: {
+                Label("粘贴剪贴板关键词或分享链接并识别", systemImage: "doc.on.clipboard")
+            }
+            #endif
+        }
+    }
+
+    // MARK: - Actions
+
+    private func loadInitialState() async {
+        async let loadedPrefs = PanSearchConfigStore.shared.load()
+        async let loadedAccounts = CloudDriveAccountStore.shared.accounts()
+        preferences = await loadedPrefs
+        connectedAccounts = await loadedAccounts
+    }
+
+    private func performSearch() async {
+        let trimmed = queryText.trimmingCharacters(in: .whitespacesAndNewlines)
+        searchGeneration &+= 1
+        let generation = searchGeneration
+        guard !trimmed.isEmpty else {
+            isSearching = false
+            searchResponse = nil
+            return
+        }
+        isSearching = true
+        errorMessage = nil
+        statusBanner = nil
+        defer {
+            if searchGeneration == generation { isSearching = false }
+        }
+
+        await PanSearchConfigStore.shared.recordRecentKeyword(trimmed)
+        guard searchGeneration == generation else { return }
+        preferences = await PanSearchConfigStore.shared.load()
+        connectedAccounts = await CloudDriveAccountStore.shared.accounts()
+        guard searchGeneration == generation else { return }
+
+        let response = await searchService.search(
+            query: trimmed,
+            sources: preferences.sources,
+            loggedInProviders: loggedInProviders,
+            boostLoggedInProviders: preferences.boostLoggedInProviders
+        )
+        guard searchGeneration == generation else { return }
+        searchResponse = response
+    }
+
+    private func handleInstantPlayTap(_ item: PanSearchResultItem) {
+        if let account = preferredAccount(for: item), item.cloudKind.supportsInAppTransferAndPlay {
+            let folder = buildInstantPlayDestination(for: item)
+            Task {
+                await instantSaveAndPlay(item: item, account: account, destinationPath: folder)
+            }
+        } else if item.provider != nil && matchingAccounts(for: item).isEmpty {
+            showingAddStorage = true
+        } else {
+            openExternalShare(item)
+        }
+    }
+
+    private func handleSaveToFolderTap(_ item: PanSearchResultItem) {
+        let accounts = matchingAccounts(for: item)
+        if !accounts.isEmpty && item.cloudKind.supportsInAppTransferAndPlay {
+            folderPickerItem = item
+        } else if item.provider != nil && accounts.isEmpty {
+            errorMessage = "请先登录\(item.cloudKind.displayName)，再保存到指定目录"
+            showingAddStorage = true
+        } else {
+            openExternalShare(item)
+        }
+    }
+
+    private func saveToSpecificFolder(
+        item: PanSearchResultItem,
+        account: CloudDriveAccount,
+        destinationPath: String,
+        selectedQuarkItems: [QuarkPanShareFileItem]? = nil
+    ) async {
+        busyItemID = item.id
+        errorMessage = nil
+        statusBanner = nil
+        lastSavedPlayableItem = nil
+        lastSavedPlaylist = []
+        defer { busyItemID = nil }
+
+        do {
+            let outcome = try await orchestrator.saveToFolder(
+                shareURL: item.shareURL,
+                extractionCode: item.extractionCode,
+                cloudKind: item.cloudKind,
+                account: account,
+                destinationRelativePath: destinationPath,
+                selectedQuarkItems: selectedQuarkItems
+            )
+            switch outcome {
+            case let .saved(_, savedAccount, folderPath, savedCount, _):
+                statusBanner = "已保存 \(savedCount) 项到 \(savedAccount.displayName) \(folderPath)"
+                await PanSearchConfigStore.shared.addFavoriteFolder(destinationPath)
+                preferences = await PanSearchConfigStore.shared.load()
+            case let .requiresExternalOpen(_, shareURL, code, reason):
+                if let code, !code.isEmpty {
+                    copyToClipboard(code, banner: nil)
+                }
+                errorMessage = reason
+                openURL(shareURL)
+            }
+        } catch {
+            errorMessage = "保存失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func instantSaveAndPlay(
+        item: PanSearchResultItem,
+        account: CloudDriveAccount,
+        destinationPath: String,
+        selectedQuarkItems: [QuarkPanShareFileItem]? = nil
+    ) async {
+        busyItemID = item.id
+        errorMessage = nil
+        statusBanner = nil
+        defer { busyItemID = nil }
+
+        do {
+            let result = try await orchestrator.saveAndPrepareInstantPlay(
+                shareURL: item.shareURL,
+                extractionCode: item.extractionCode,
+                cloudKind: item.cloudKind,
+                account: account,
+                destinationRelativePath: destinationPath,
+                selectedQuarkItems: selectedQuarkItems
+            )
+            let primary = convertToDirectPlaybackItem(result.primaryMedia)
+            let playlist = result.playlist.map(convertToDirectPlaybackItem)
+            lastSavedPlayableItem = primary
+            lastSavedPlaylist = playlist
+            statusBanner = "已转存至 \(result.primaryMedia.savedFolderPath)，正在起播 \(primary.title)"
+            activePlaybackPresentation = PanPlaybackPresentation(primary: primary, playlist: playlist)
+        } catch {
+            errorMessage = "一键转存并播放失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func probeLiveness(for item: PanSearchResultItem) async {
+        livenessMap[item.id] = .checking
+        var quarkTokens: CloudDriveTokens?
+        if item.cloudKind == .quark, let qAcc = connectedAccounts.first(where: { $0.provider == .quarkPan }) {
+            quarkTokens = await CloudDriveAccountStore.shared.tokens(for: qAcc.id)
+        }
+        let state = await searchService.checkLiveness(for: item, quarkTokens: quarkTokens)
+        livenessMap[item.id] = state
+    }
+
+    private func convertToDirectPlaybackItem(_ media: CloudSharePlayableMedia) -> DirectPlaybackItem {
+        let resumePosition = PersonalMediaRecordsStore.shared.historyEntry(for: media.id)?.positionSeconds ?? 0
+        return DirectPlaybackItem(
+            id: media.id,
+            title: media.title,
+            fileName: media.fileName,
+            url: media.streamURL,
+            startPosition: resumePosition,
+            httpHeaders: media.httpHeaders,
+            sourceName: media.accountDisplayName,
+            sourceKind: media.provider.rawValue,
+            byteSize: media.byteSize
+        )
+    }
+
+    private func buildInstantPlayDestination(for item: PanSearchResultItem) -> String {
+        let base = preferences.instantPlayFolderPath.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        let root = base.isEmpty ? "Plozz/搜盘即看" : base
+        let sanitized = item.title
+            .replacingOccurrences(of: "/", with: " ")
+            .replacingOccurrences(of: "\\", with: " ")
+            .replacingOccurrences(of: ":", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let folderName = String(sanitized.prefix(28)).trimmingCharacters(in: .whitespacesAndNewlines)
+        return folderName.isEmpty ? root : "\(root)/\(folderName)"
+    }
+
+    private func matchingAccounts(for item: PanSearchResultItem) -> [CloudDriveAccount] {
+        guard let provider = item.provider else { return [] }
+        return connectedAccounts.filter { $0.provider == provider }
+    }
+
+    private func preferredAccount(for item: PanSearchResultItem) -> CloudDriveAccount? {
+        matchingAccounts(for: item).first
+    }
+
+    private func isConnected(_ item: PanSearchResultItem) -> Bool {
+        guard let provider = item.provider else { return false }
+        return loggedInProviders.contains(provider)
+    }
+
+    private func defaultFolderPath(for item: PanSearchResultItem) -> String {
+        if let provider = item.provider {
+            return preferences.defaultSavePath(for: provider)
+        }
+        return "Plozz/搜盘转存"
+    }
+
+    private func openExternalShare(_ item: PanSearchResultItem) {
+        if let code = item.extractionCode, !code.isEmpty {
+            copyToClipboard(code, banner: "已复制提取码 \(code)，正在打开链接")
+        }
+        guard Self.isAllowedExternalURL(item.shareURL) else {
+            errorMessage = "分享链接地址无效"
+            return
+        }
+        openURL(item.shareURL)
+    }
+
+    private func copyToClipboard(_ text: String, banner: String?) {
+        #if os(iOS)
+        UIPasteboard.general.string = text
+        #endif
+        if let banner {
+            statusBanner = banner
+        }
+    }
+
+    private static func isAllowedExternalURL(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http",
+              let host = url.host?.lowercased(), !host.isEmpty,
+              host != "localhost", !host.hasSuffix(".localhost"),
+              !host.contains(":"), !host.hasSuffix("."), !host.hasPrefix("."),
+              !host.contains("%") else { return false }
+        let octets = host.split(separator: ".")
+        if octets.count == 4, let first = Int(octets[0]), let second = Int(octets[1]),
+           octets.allSatisfy({ Int($0).map { (0...255).contains($0) } ?? false }) {
+            if first == 0 || first == 10 || first == 127 || first >= 224 { return false }
+            if first == 169 && second == 254 { return false }
+            if first == 172 && (16...31).contains(second) { return false }
+            if first == 192 && second == 168 { return false }
+        }
+        return true
+    }
+
+    private func qualityRank(_ item: PanSearchResultItem) -> Int {
+        var score = 0
+        if item.qualityTags.contains("4K") { score += 40 }
+        else if item.qualityTags.contains("1080P") { score += 20 }
+        if item.qualityTags.contains("REMUX") { score += 15 }
+        if item.qualityTags.contains("杜比视界") { score += 12 }
+        if item.qualityTags.contains("HDR") { score += 10 }
+        if item.qualityTags.contains("60FPS") { score += 8 }
+        if item.qualityTags.contains("高码") { score += 6 }
+        return score
+    }
+}
+
+private struct PanPlaybackPresentation: Identifiable {
+    let id = UUID()
+    let primary: DirectPlaybackItem
+    let playlist: [DirectPlaybackItem]
+}
+
+// MARK: - Result Row
+
+private struct PanResourceResultRow: View {
+    let item: PanSearchResultItem
+    let isProviderConnected: Bool
+    let liveness: PanResourceLiveness
+    let isBusy: Bool
+    let onInstantPlay: () -> Void
+    let onSaveToFolder: () -> Void
+    let onPreviewFiles: (() -> Void)?
+    let onCheckLiveness: () -> Void
+    let onCopyLink: () -> Void
+    let onOpenExternal: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            headerLine
+            tagsLine
+            metaLine
+            actionButtonsLine
+        }
+        .padding(.vertical, 4)
+    }
+
+    private var headerLine: some View {
+        HStack(alignment: .top, spacing: 8) {
+            Text(item.cloudKind.shortLabel)
+                .font(.caption2.weight(.bold))
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(badgeColor.opacity(0.16), in: Capsule())
+                .foregroundStyle(badgeColor)
+
+            Text(item.title)
+                .font(.subheadline.weight(.medium))
+                .lineLimit(2)
+                .foregroundStyle(.primary)
+
+            Spacer(minLength: 4)
+
+            if isBusy {
+                ProgressView()
+                    .controlSize(.small)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var tagsLine: some View {
+        if !item.qualityTags.isEmpty || item.extractionCode != nil || liveness.badgeText != nil {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(item.qualityTags, id: \.self) { tag in
+                        Text(tag)
+                            .font(.caption2.weight(.medium))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.secondary.opacity(0.14), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                    }
+                    if let code = item.extractionCode, !code.isEmpty {
+                        Text("码: \(code)")
+                            .font(.caption2.monospaced().weight(.semibold))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.orange.opacity(0.15), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                            .foregroundStyle(.orange)
+                    }
+                    if let liveText = liveness.badgeText {
+                        Text(liveText)
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(livenessColor.opacity(0.16), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                            .foregroundStyle(livenessColor)
+                    }
+                }
+            }
+        }
+    }
+
+    private var metaLine: some View {
+        HStack(spacing: 8) {
+            Text(item.sourceName)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            if let date = item.publishedAt {
+                Text("·")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                Text(date, style: .relative)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button("验活", action: onCheckLiveness)
+                .font(.caption2)
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private var actionButtonsLine: some View {
+        HStack(spacing: 8) {
+            if item.cloudKind.supportsInAppTransferAndPlay && isProviderConnected {
+                Button {
+                    onInstantPlay()
+                } label: {
+                    Label("转存并播放", systemImage: "play.fill")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(isBusy)
+
+                Button {
+                    onSaveToFolder()
+                } label: {
+                    Label("存到目录", systemImage: "folder.badge.plus")
+                        .font(.caption)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(isBusy)
+
+                if let onPreviewFiles {
+                    Button {
+                        onPreviewFiles()
+                    } label: {
+                        Label("选集", systemImage: "list.bullet")
+                            .font(.caption)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(isBusy)
+                }
+            } else {
+                Button {
+                    onOpenExternal()
+                } label: {
+                    Label("打开链接", systemImage: "arrow.up.right.square")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+
+                Button {
+                    onCopyLink()
+                } label: {
+                    Label("复制", systemImage: "doc.on.doc")
+                        .font(.caption)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+
+            Spacer()
+
+            Menu {
+                Button("复制链接与提取码", action: onCopyLink)
+                Button("外部浏览器/App 打开", action: onOpenExternal)
+                Button("检测链接是否有效", action: onCheckLiveness)
+            } label: {
+                Image(systemName: "ellipsis.circle")
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    private var badgeColor: Color {
+        switch item.cloudKind {
+        case .quark: return .indigo
+        case .baidu: return .blue
+        case .cloud123: return .teal
+        case .aliyun: return .orange
+        case .uc: return .purple
+        case .xunlei: return .cyan
+        case .magnet, .ed2k: return .pink
+        default: return .secondary
+        }
+    }
+
+    private var livenessColor: Color {
+        switch liveness {
+        case .alive: return .green
+        case .expired: return .red
+        case .needsExtractionCode: return .orange
+        default: return .secondary
+        }
+    }
+}
+
+// MARK: - Quark Share File Preview & Episode Picker Sheet
+
+public struct PanSharePreviewSheet: View {
+    public let item: PanSearchResultItem
+    public let accounts: [CloudDriveAccount]
+    public let defaultFolderPath: String
+    public var onConfirm: (CloudDriveAccount, String, [QuarkPanShareFileItem], Bool) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var selectedAccountID: String
+    @State private var targetFolderPath: String
+    @State private var shareFiles: [QuarkPanShareFileItem] = []
+    @State private var selectedFIDs: Set<String> = []
+    @State private var isLoading = false
+    @State private var errorMessage: String?
+
+    public init(
+        item: PanSearchResultItem,
+        accounts: [CloudDriveAccount],
+        defaultFolderPath: String,
+        onConfirm: @escaping (CloudDriveAccount, String, [QuarkPanShareFileItem], Bool) -> Void
+    ) {
+        self.item = item
+        self.accounts = accounts
+        self.defaultFolderPath = defaultFolderPath
+        self.onConfirm = onConfirm
+        _selectedAccountID = State(initialValue: accounts.first?.id ?? "")
+        _targetFolderPath = State(initialValue: defaultFolderPath)
+    }
+
+    private var selectedAccount: CloudDriveAccount? {
+        accounts.first { $0.id == selectedAccountID } ?? accounts.first
+    }
+
+    private var selectedItems: [QuarkPanShareFileItem] {
+        shareFiles.filter { selectedFIDs.contains($0.fid) }
+    }
+
+    public var body: some View {
+        List {
+            Section("保存目标") {
+                if accounts.count > 1 {
+                    Picker("账号", selection: $selectedAccountID) {
+                        ForEach(accounts) { acc in
+                            Text(acc.displayName).tag(acc.id)
+                        }
+                    }
+                }
+                TextField("目标目录（如 Plozz/剧集）", text: $targetFolderPath)
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    #endif
+                    .autocorrectionDisabled()
+            }
+
+            if let errorMessage {
+                Section {
+                    Text(errorMessage)
+                        .font(.footnote)
+                        .foregroundStyle(.red)
+                }
+            }
+
+            Section {
+                if isLoading {
+                    HStack {
+                        Spacer()
+                        ProgressView("正在读取分享目录…")
+                        Spacer()
+                    }
+                } else {
+                    ForEach(shareFiles) { entry in
+                        Button {
+                            if selectedFIDs.contains(entry.fid) {
+                                selectedFIDs.remove(entry.fid)
+                            } else {
+                                selectedFIDs.insert(entry.fid)
+                            }
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: selectedFIDs.contains(entry.fid) ? "checkmark.circle.fill" : "circle")
+                                    .foregroundStyle(selectedFIDs.contains(entry.fid) ? Color.accentColor : .secondary)
+                                Image(systemName: entry.isDirectory ? "folder.fill" : "film")
+                                    .foregroundStyle(.blue)
+                                Text(entry.fileName)
+                                    .lineLimit(1)
+                                    .foregroundStyle(.primary)
+                                Spacer()
+                                if entry.sizeBytes > 0 {
+                                    Text(ByteCountFormatter.string(fromByteCount: entry.sizeBytes, countStyle: .file))
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            } header: {
+                HStack {
+                    Text("分享内容（已选 \(selectedFIDs.count)/\(shareFiles.count)）")
+                    Spacer()
+                    if !shareFiles.isEmpty {
+                        Button(selectedFIDs.count == shareFiles.count ? "全不选" : "全选") {
+                            if selectedFIDs.count == shareFiles.count {
+                                selectedFIDs.removeAll()
+                            } else {
+                                selectedFIDs = Set(shareFiles.map(\.fid))
+                            }
+                        }
+                        .font(.caption)
+                    }
+                }
+            }
+        }
+        .navigationTitle("预览选集")
+        #if os(iOS)
+        .navigationBarTitleDisplayMode(.inline)
+        #endif
+        .toolbar {
+            ToolbarItem(placement: .cancellationAction) {
+                Button("取消") { dismiss() }
+            }
+            ToolbarItem(placement: .primaryAction) {
+                HStack(spacing: 8) {
+                    Button("仅保存") {
+                        guard let acc = selectedAccount else { return }
+                        onConfirm(acc, targetFolderPath, selectedItems, false)
+                        dismiss()
+                    }
+                    .disabled(selectedItems.isEmpty || selectedAccount == nil)
+
+                    Button("保存并播放") {
+                        guard let acc = selectedAccount else { return }
+                        onConfirm(acc, targetFolderPath, selectedItems, true)
+                        dismiss()
+                    }
+                    .fontWeight(.semibold)
+                    .disabled(selectedItems.isEmpty || selectedAccount == nil)
+                }
+            }
+        }
+        .task {
+            await loadShareContents()
+        }
+    }
+
+    private func loadShareContents() async {
+        guard let account = selectedAccount,
+              let tokens = await CloudDriveAccountStore.shared.tokens(for: account.id),
+              let parsed = QuarkPanShareService.parseShareLink(item.shareInputWithCode) else {
+            errorMessage = "无法解析分享链接或账号凭证缺失"
+            return
+        }
+        isLoading = true
+        errorMessage = nil
+        defer { isLoading = false }
+        let service = QuarkPanShareService()
+        do {
+            let session = try await service.fetchShareToken(
+                pwdID: parsed.pwdID,
+                passcode: parsed.passcode ?? item.extractionCode,
+                tokens: tokens
+            )
+            let files = try await service.listSharedFiles(
+                pwdID: parsed.pwdID,
+                stoken: session.stoken,
+                page: 1,
+                pageSize: 100,
+                tokens: tokens
+            )
+            shareFiles = files
+            selectedFIDs = Set(files.map(\.fid))
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+}
