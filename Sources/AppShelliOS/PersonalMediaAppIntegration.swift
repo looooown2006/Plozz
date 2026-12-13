@@ -1139,6 +1139,8 @@ public struct PlozziOSPlayerToolsSheet: View {
                         quickNoteSaved = true
                     }
                     .buttonStyle(.borderedProminent)
+                    .tint(PersonalMediaButtonTheme.primaryBlue)
+                    .foregroundStyle(.white)
                     .disabled(quickNoteText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
                 if quickNoteSaved {

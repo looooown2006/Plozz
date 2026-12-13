@@ -6,6 +6,8 @@ import FeatureAuthCore
 import FeatureAuth
 import FeatureDiscoveryCore
 import FeatureLiveTV
+import FeaturePersonalMedia
+import MediaTransportCloudDrive
 import ProviderPlex
 import ProviderSilo
 import SwiftUI
@@ -23,6 +25,8 @@ struct AddServerView: View {
     @State private var isValidating = false
     @State private var showsEmbyConnect = false
     @State private var validationTask: Task<Void, Never>?
+    @State private var directCloudProvider: CloudDriveProvider?
+    @State private var showAddNetworkStorage = false
 
     let appModel: PlozziOSAppModel
     private let initialProvider: ProviderKind?
@@ -66,6 +70,7 @@ struct AddServerView: View {
                 connectionContent(for: initialProvider)
             } else {
                 ServerOnboardingPage(provider: nil, title: Text(SettingsCopy.addSource)) {
+                    cloudDriveSourceSection
                     ServerProviderChoices { selected in
                         validationTask?.cancel()
                         isValidating = false
@@ -83,6 +88,31 @@ struct AddServerView: View {
                 .navigationDestination(item: $chosenProvider) { selected in
                     connectionContent(for: selected)
                 }
+                .sheet(item: $directCloudProvider) { provider in
+                    NavigationStack {
+                        CloudDriveSignInSheet(provider: provider) { _ in
+                            dismiss()
+                        }
+                    }
+                }
+                .sheet(isPresented: $showAddNetworkStorage) {
+                    NavigationStack {
+                        AddNetworkStorageView(
+                            onSelectNativeShare: {
+                                showAddNetworkStorage = false
+                                chosenProvider = .mediaShare
+                            },
+                            onSelectNativeServer: {
+                                showAddNetworkStorage = false
+                            }
+                        )
+                        .toolbar {
+                            ToolbarItem(placement: .cancellationAction) {
+                                Button("完成") { showAddNetworkStorage = false }
+                            }
+                        }
+                    }
+                }
             }
         }
         .onChange(of: appModel.profiles.activeProfileID) {
@@ -93,6 +123,67 @@ struct AddServerView: View {
             palette: palette
         )
         .offlineStatusOverlay(appModel: appModel, palette: palette)
+    }
+
+    private var cloudDriveSourceSection: some View {
+        SettingsSectionGroup("网盘与个人存储") {
+            cloudSourceRow(
+                title: "夸克网盘",
+                subtitle: "一键登录 / 扫码 · 转存直看",
+                systemImage: "cloud.bolt.fill"
+            ) {
+                directCloudProvider = .quarkPan
+            }
+            cloudSourceRow(
+                title: "百度网盘",
+                subtitle: "网页一键登录 · 免 AppKey",
+                systemImage: "cloud.fill"
+            ) {
+                directCloudProvider = .baiduPan
+            }
+            cloudSourceRow(
+                title: "123 云盘",
+                subtitle: "网页一键登录 · 直连播放",
+                systemImage: "externaldrive.badge.icloud"
+            ) {
+                directCloudProvider = .cloud123
+            }
+            cloudSourceRow(
+                title: "更多网盘 / 本机 / 飞牛",
+                subtitle: "光鸭 · OneDrive · GDrive · Dropbox · Wi-Fi 传片",
+                systemImage: "folder.badge.plus"
+            ) {
+                showAddNetworkStorage = true
+            }
+        }
+    }
+
+    private func cloudSourceRow(
+        title: String,
+        subtitle: String,
+        systemImage: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 14) {
+                Image(systemName: systemImage)
+                    .font(.title3)
+                    .foregroundStyle(ThemePalette.brandBlue)
+                    .frame(width: 36, height: 36)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.headline)
+                    Text(subtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 8)
+                Image(systemName: "chevron.forward")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .frame(minHeight: 44)
+        }
     }
 
     @ViewBuilder

@@ -282,6 +282,8 @@ public struct DanmakuQuickPanelView: View {
                 submitLocalComment()
             }
             .buttonStyle(.borderedProminent)
+            .tint(.blue)
+            .foregroundStyle(.white)
             .disabled(composeText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
     }

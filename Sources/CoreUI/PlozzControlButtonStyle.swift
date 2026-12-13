@@ -37,7 +37,10 @@ struct PlozzGlassPillButtonModifier: ViewModifier {
             // Native Liquid Glass — identical to the player controls. The
             // prominent variant marks the selected pill with the app tint.
             if isSelected {
-                content.buttonStyle(.glassProminent)
+                content
+                    .buttonStyle(.glassProminent)
+                    .tint(ThemePalette.brandBlue)
+                    .foregroundStyle(.white)
             } else {
                 content.buttonStyle(.glass)
             }

@@ -43,13 +43,19 @@ private struct PlayerGlassButtonModifier: ViewModifier {
                 content.buttonStyle(PlayerFrostedButtonStyle(prominent: prominent))
             } else if #available(iOS 26.0, tvOS 26.0, *) {
                 if prominent {
-                    content.buttonStyle(.glassProminent)
+                    content
+                        .buttonStyle(.glassProminent)
+                        .tint(ThemePalette.brandBlue)
+                        .foregroundStyle(.white)
                 } else {
                     content.buttonStyle(.glass)
                 }
             } else {
                 if prominent {
-                    content.buttonStyle(.borderedProminent)
+                    content
+                        .buttonStyle(.borderedProminent)
+                        .tint(ThemePalette.brandBlue)
+                        .foregroundStyle(.white)
                 } else {
                     content.buttonStyle(.bordered)
                 }

@@ -126,9 +126,10 @@ private struct NativeActionButtonModifier: ViewModifier {
     @ViewBuilder
     private func primary(_ content: Content) -> some View {
         #if os(iOS)
-        // Native prominent buttons assume white ink even when the theme's tint is white.
-        let button = content.tint(palette.accent)
-            .foregroundStyle(isEnabled ? palette.onAccent : palette.secondaryText)
+        // Use high-contrast brand blue + white ink so prominent buttons never turn white-on-white
+        // under dark monochrome themes or iOS 26 Liquid Glass.
+        let button = content.tint(ThemePalette.brandBlue)
+            .foregroundStyle(isEnabled ? Color.white : palette.secondaryText)
         #else
         let button = content
         #endif

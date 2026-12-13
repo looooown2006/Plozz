@@ -250,46 +250,75 @@ public struct PanSearchPreferences: Codable, Hashable, Sendable {
         CloudDriveProvider.cloud123.rawValue: "Plozz/搜盘转存"
     ]
 
+    /// Legacy broken v1 channel IDs replaced during automatic v2 migration.
+    public static let deprecatedV1SourceIDs: Set<String> = [
+        "tg-quark-4k", "tg-baidu-share", "tg-pan123-share", "tg-yyets-share"
+    ]
+
     public static let defaultSources: [PanSearchSourceConfig] = [
+        PanSearchSourceConfig(
+            id: "web-quark4k-flarum",
+            name: "直连 · 夸克 4K 社区（免代理）",
+            kind: .customJSONTemplate,
+            endpoint: "https://quark4k.com/api/discussions?filter[q]={query}&include=firstPost&page[limit]=20",
+            isEnabled: true,
+            priorityWeight: 95
+        ),
+        PanSearchSourceConfig(
+            id: "web-squark-api",
+            name: "直连 · 热门夸克接口（免代理）",
+            kind: .customJSONTemplate,
+            endpoint: "https://squark.cc.cd/api/search?kw={query}",
+            isEnabled: true,
+            priorityWeight: 90
+        ),
+        PanSearchSourceConfig(
+            id: "tg-aliyun-4k-movies",
+            name: "TG · 4K 影视三盘（夸克/百度/阿里）",
+            kind: .telegramChannel,
+            endpoint: "Aliyun_4K_Movies",
+            isEnabled: true,
+            priorityWeight: 92
+        ),
+        PanSearchSourceConfig(
+            id: "tg-bdwpzhpd",
+            name: "TG · 百度网盘资源综合",
+            kind: .telegramChannel,
+            endpoint: "bdwpzhpd",
+            isEnabled: true,
+            priorityWeight: 88
+        ),
         PanSearchSourceConfig(
             id: "tg-quark-movies",
             name: "TG · 夸克影视频道",
             kind: .telegramChannel,
             endpoint: "Quark_Movies",
             isEnabled: true,
-            priorityWeight: 85
+            priorityWeight: 86
         ),
         PanSearchSourceConfig(
-            id: "tg-quark-4k",
-            name: "TG · 4K 蓝光原盘分享",
+            id: "tg-q66share",
+            name: "TG · Q66 多盘精选",
             kind: .telegramChannel,
-            endpoint: "Aliyundrive_Share_Channel",
+            endpoint: "Q66Share",
             isEnabled: true,
             priorityWeight: 80
         ),
         PanSearchSourceConfig(
-            id: "tg-baidu-share",
-            name: "TG · 百度网盘影视资源",
+            id: "tg-quarkfree",
+            name: "TG · QuarkFree 夸克资源",
             kind: .telegramChannel,
-            endpoint: "BaiduCloudDisk",
+            endpoint: "QuarkFree",
             isEnabled: true,
             priorityWeight: 78
         ),
         PanSearchSourceConfig(
-            id: "tg-pan123-share",
-            name: "TG · 123/多网盘分享",
+            id: "tg-panjclub",
+            name: "TG · PanjClub 网盘分享",
             kind: .telegramChannel,
-            endpoint: "share123pan",
+            endpoint: "PanjClub",
             isEnabled: true,
-            priorityWeight: 72
-        ),
-        PanSearchSourceConfig(
-            id: "tg-yyets-share",
-            name: "TG · 美剧字幕资源",
-            kind: .telegramChannel,
-            endpoint: "yyets_share",
-            isEnabled: true,
-            priorityWeight: 74
+            priorityWeight: 75
         )
     ]
 }
@@ -298,7 +327,8 @@ public struct PanSearchPreferences: Codable, Hashable, Sendable {
 public actor PanSearchConfigStore {
     public static let shared = PanSearchConfigStore()
 
-    private let defaultsKey = "com.thatcube.plozz.panSearchPreferences.v1"
+    private let defaultsKey = "com.thatcube.plozz.panSearchPreferences.v2"
+    private let legacyV1Key = "com.thatcube.plozz.panSearchPreferences.v1"
     private let suiteName: String?
     private var cached: PanSearchPreferences?
 
@@ -315,14 +345,34 @@ public actor PanSearchConfigStore {
 
     public func load() -> PanSearchPreferences {
         if let cached { return cached }
-        if let data = defaults().data(forKey: defaultsKey),
+        let store = defaults()
+        if let data = store.data(forKey: defaultsKey),
            let decoded = try? JSONDecoder().decode(PanSearchPreferences.self, from: data) {
             cached = decoded
             return decoded
         }
+        // Migrate v1 installs automatically: drop dead v1 default channels, keep any user-added custom sources,
+        // and prepend the live-verified v2 default sources.
+        if let legacyData = store.data(forKey: legacyV1Key),
+           var migrated = try? JSONDecoder().decode(PanSearchPreferences.self, from: legacyData) {
+            let v2IDs = Set(PanSearchPreferences.defaultSources.map(\.id))
+            let customSources = migrated.sources.filter { src in
+                !PanSearchPreferences.deprecatedV1SourceIDs.contains(src.id) && !v2IDs.contains(src.id)
+            }
+            migrated.sources = customSources + PanSearchPreferences.defaultSources
+            save(migrated)
+            return migrated
+        }
         let initial = PanSearchPreferences()
         cached = initial
         return initial
+    }
+
+    public func resetToVerifiedDefaults() -> PanSearchPreferences {
+        var current = load()
+        current.sources = PanSearchPreferences.defaultSources
+        save(current)
+        return current
     }
 
     public func save(_ prefs: PanSearchPreferences) {
@@ -632,10 +682,33 @@ public struct PanResourceSearchService: Sendable {
         )
     }
 
-    /// Tests connectivity to a PanSou / custom search endpoint and returns a concise human-readable diagnostic.
-    public func testSource(_ source: PanSearchSourceConfig) async -> PanSearchSourceStatus {
-        let (_, status) = await querySingleSource(source: source, query: "流浪地球", cloudFilter: [])
+    /// Tests connectivity to a PanSou / custom / TG search endpoint and returns a concise human-readable diagnostic.
+    public func testSource(_ source: PanSearchSourceConfig, query: String = "三体") async -> PanSearchSourceStatus {
+        let (_, status) = await querySingleSource(source: source, query: query, cloudFilter: [])
         return status
+    }
+
+    /// Concurrently tests ALL configured sources against `query` and returns per-source reachability, latency, and hit counts.
+    public func testAllSources(
+        _ sources: [PanSearchSourceConfig],
+        query: String = "三体"
+    ) async -> [PanSearchSourceStatus] {
+        var results: [PanSearchSourceStatus] = []
+        await withTaskGroup(of: PanSearchSourceStatus.self) { group in
+            for source in sources {
+                group.addTask {
+                    await self.testSource(source, query: query)
+                }
+            }
+            for await status in group {
+                results.append(status)
+            }
+        }
+        return results.sorted { lhs, rhs in
+            if lhs.succeeded != rhs.succeeded { return lhs.succeeded }
+            if lhs.resultCount != rhs.resultCount { return lhs.resultCount > rhs.resultCount }
+            return lhs.elapsedMs < rhs.elapsedMs
+        }
     }
 
     /// Probes whether a share link is still alive (uses Quark native share-token check when Quark account is connected).
@@ -983,6 +1056,19 @@ public struct PanResourceSearchService: Sendable {
             }
 
             if let dataArray = dict["data"] as? [[String: Any]] {
+                // 3. Flarum JSON:API (`data[].type == "discussions"` + `included[].type == "posts"`).
+                if let included = dict["included"] as? [[String: Any]] {
+                    let flarumItems = parseFlarumDiscussions(
+                        discussions: dataArray,
+                        included: included,
+                        sourceName: sourceName,
+                        query: query,
+                        priorityWeight: priorityWeight
+                    )
+                    if !flarumItems.isEmpty {
+                        out.append(contentsOf: flarumItems)
+                    }
+                }
                 for entry in dataArray {
                     if let item = buildItemFromJSONObject(
                         entry,
@@ -992,6 +1078,14 @@ public struct PanResourceSearchService: Sendable {
                         priorityWeight: priorityWeight
                     ) {
                         out.append(item)
+                    } else {
+                        // 4. Nested `links` array or embedded share URLs inside `content` (e.g. squark / PanSou v2).
+                        out.append(contentsOf: extractNestedOrContentItems(
+                            from: entry,
+                            sourceName: sourceName,
+                            query: query,
+                            priorityWeight: priorityWeight
+                        ))
                     }
                 }
             }
@@ -1081,6 +1175,92 @@ public struct PanResourceSearchService: Sendable {
             images: imageURLs,
             relevanceScore: score
         )
+    }
+
+    private static func parseFlarumDiscussions(
+        discussions: [[String: Any]],
+        included: [[String: Any]],
+        sourceName: String,
+        query: String,
+        priorityWeight: Int
+    ) -> [PanSearchResultItem] {
+        var postsByID: [String: [String: Any]] = [:]
+        for item in included {
+            guard (item["type"] as? String) == "posts",
+                  let id = item["id"] as? String else { continue }
+            postsByID[id] = item
+        }
+        guard !postsByID.isEmpty else { return [] }
+
+        var out: [PanSearchResultItem] = []
+        for disc in discussions {
+            guard (disc["type"] as? String) == "discussions",
+                  let attrs = disc["attributes"] as? [String: Any],
+                  let title = attrs["title"] as? String,
+                  let rels = disc["relationships"] as? [String: Any],
+                  let firstPost = rels["firstPost"] as? [String: Any],
+                  let fpData = firstPost["data"] as? [String: Any],
+                  let postID = fpData["id"] as? String,
+                  let post = postsByID[postID],
+                  let postAttrs = post["attributes"] as? [String: Any],
+                  let html = (postAttrs["contentHtml"] as? String) ?? (postAttrs["content"] as? String) else {
+                continue
+            }
+            let publishedAt = parseFlexibleDate(attrs["createdAt"] ?? postAttrs["createdAt"])
+            let plain = title + "\n" + stripHTML(html)
+            let hits = extractResultsFromPlainText(
+                plain,
+                sourceName: sourceName,
+                query: query,
+                publishedAt: publishedAt,
+                priorityWeight: priorityWeight
+            )
+            out.append(contentsOf: hits)
+        }
+        return out
+    }
+
+    private static func extractNestedOrContentItems(
+        from entry: [String: Any],
+        sourceName: String,
+        query: String,
+        priorityWeight: Int
+    ) -> [PanSearchResultItem] {
+        let title = (entry["title"] as? String) ?? (entry["name"] as? String) ?? query
+        let publishedAt = parseFlexibleDate(entry["datetime"] ?? entry["time"] ?? entry["created_at"] ?? entry["updated_at"])
+        var out: [PanSearchResultItem] = []
+
+        if let links = entry["links"] as? [[String: Any]] {
+            for linkObj in links {
+                var merged = linkObj
+                if merged["title"] == nil && merged["note"] == nil {
+                    merged["title"] = title
+                }
+                if merged["datetime"] == nil, let dt = entry["datetime"] ?? entry["created_at"] {
+                    merged["datetime"] = dt
+                }
+                if let item = buildItemFromJSONObject(
+                    merged,
+                    hintKind: nil,
+                    defaultSource: sourceName,
+                    query: query,
+                    priorityWeight: priorityWeight
+                ) {
+                    out.append(item)
+                }
+            }
+        }
+        if out.isEmpty, let content = entry["content"] as? String, !content.isEmpty {
+            let plain = title + "\n" + stripHTML(content)
+            out.append(contentsOf: extractResultsFromPlainText(
+                plain,
+                sourceName: sourceName,
+                query: query,
+                publishedAt: publishedAt,
+                priorityWeight: priorityWeight
+            ))
+        }
+        return out
     }
 
     /// Parses public Telegram Web channel HTML (`https://t.me/s/<channel>?q=<kw>`) into structured cloud-drive items.

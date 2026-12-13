@@ -542,4 +542,80 @@ final class PersonalMediaExtensionsTests: XCTestCase {
         let pan123OpenAPI = CloudDriveTokens(accessToken: "openapi_token")
         XCTAssertFalse(Cloud123Client.isWebSessionAuth(pan123OpenAPI))
     }
+
+    func testFlarumQuark4KAndSquarkNestedJSONParsingAndV1Migration() async throws {
+        let flarumJSON = """
+        {
+          "data": [
+            {
+              "type": "discussions",
+              "id": "42",
+              "attributes": {
+                "title": "三体 4K 杜比视界 全集",
+                "createdAt": "2026-12-10T08:00:00+00:00"
+              },
+              "relationships": {
+                "firstPost": { "data": { "type": "posts", "id": "1001" } }
+              }
+            }
+          ],
+          "included": [
+            {
+              "type": "posts",
+              "id": "1001",
+              "attributes": {
+                "contentHtml": "<p>夸克网盘：<a href=\\"https://pan.quark.cn/s/451eea52759b\\">https://pan.quark.cn/s/451eea52759b</a> 提取码：ab88</p>"
+              }
+            }
+          ]
+        }
+        """
+        let flarumData = try XCTUnwrap(flarumJSON.data(using: .utf8))
+        let flarumItems = PanResourceSearchService.parsePanSouJSON(
+            data: flarumData,
+            sourceName: "直连 · 夸克 4K 社区",
+            query: "三体"
+        )
+        XCTAssertEqual(flarumItems.count, 1)
+        XCTAssertEqual(flarumItems.first?.cloudKind, .quark)
+        XCTAssertEqual(flarumItems.first?.extractionCode, "ab88")
+
+        let squarkJSON = """
+        {
+          "code": 200,
+          "data": [
+            {
+              "title": "哪吒之魔童闹海 4K",
+              "links": [
+                { "type": "quark", "url": "https://pan.quark.cn/s/nezha4k999", "password": "6666" }
+              ]
+            }
+          ]
+        }
+        """
+        let squarkData = try XCTUnwrap(squarkJSON.data(using: .utf8))
+        let squarkItems = PanResourceSearchService.parsePanSouJSON(
+            data: squarkData,
+            sourceName: "直连 · 热门夸克接口",
+            query: "哪吒"
+        )
+        XCTAssertEqual(squarkItems.count, 1)
+        XCTAssertEqual(squarkItems.first?.extractionCode, "6666")
+        XCTAssertTrue(squarkItems.first?.title.contains("哪吒") == true)
+
+        // Verify v1 -> v2 migration drops dead default channels while keeping user custom sources.
+        let suite = "plozz.tests.panmigrate.\(UUID().uuidString)"
+        let ud = UserDefaults(suiteName: suite)!
+        defer { ud.removePersistentDomain(forName: suite) }
+        let legacy = PanSearchPreferences(sources: [
+            PanSearchSourceConfig(id: "user-custom-pansou", name: "自建", kind: .panSouAPI, endpoint: "https://my.pansou.local"),
+            PanSearchSourceConfig(id: "tg-quark-4k", name: "old dead", kind: .telegramChannel, endpoint: "Aliyundrive_Share_Channel")
+        ])
+        ud.set(try JSONEncoder().encode(legacy), forKey: "com.thatcube.plozz.panSearchPreferences.v1")
+        let store = PanSearchConfigStore(suiteName: suite)
+        let migrated = await store.load()
+        XCTAssertTrue(migrated.sources.contains(where: { $0.id == "user-custom-pansou" }))
+        XCTAssertTrue(migrated.sources.contains(where: { $0.id == "web-quark4k-flarum" }))
+        XCTAssertFalse(migrated.sources.contains(where: { $0.id == "tg-quark-4k" }))
+    }
 }

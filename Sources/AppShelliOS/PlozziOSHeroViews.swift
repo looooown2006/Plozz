@@ -3149,7 +3149,7 @@ struct PlozziOSHeroActionButtonStyle: PrimitiveButtonStyle {
                 .font(.headline.weight(.semibold))
                 .lineLimit(nil)
                 .fixedSize(horizontal: false, vertical: true)
-                .foregroundStyle(kind == .primary ? palette.backgroundBase : palette.primaryText)
+                .foregroundStyle(kind == .primary ? Color.white : palette.primaryText)
                 // Keep the native icon slot stable even for short glyphs such as ellipsis.
                 .frame(width: circular ? 18 : nil, height: circular ? 18 : nil)
         }
@@ -3158,7 +3158,7 @@ struct PlozziOSHeroActionButtonStyle: PrimitiveButtonStyle {
         if kind == .primary {
             button
                 .buttonStyle(.glassProminent)
-                .tint(palette.primaryText)
+                .tint(ThemePalette.brandBlue)
         } else {
             button.buttonStyle(.glass)
         }

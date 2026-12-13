@@ -20,8 +20,11 @@ public struct PanResourceSearchView: View {
     @State private var sortMode: PanSearchSortMode = .smart
 
     @State private var isSearching = false
+    @State private var isTestingSources = false
     @State private var searchGeneration = 0
     @State private var searchResponse: PanAggregatedSearchResponse?
+    @State private var testedSourceStatuses: [PanSearchSourceStatus] = []
+    @State private var showSourceDiagnostics = false
     @State private var livenessMap: [String: PanResourceLiveness] = [:]
     @State private var busyItemID: String?
     @State private var statusBanner: String?
@@ -329,11 +332,24 @@ public struct PanResourceSearchView: View {
                 sourceSummarySection(response)
                 if displayedItems.isEmpty {
                     Section {
-                        ContentUnavailableView(
-                            "暂无匹配资源",
-                            systemImage: "magnifyingglass",
-                            description: Text("可切换网盘筛选，或在右上角添加自建 PanSou 接口 / 更多频道。")
-                        )
+                        VStack(spacing: 12) {
+                            ContentUnavailableView(
+                                "暂无匹配资源",
+                                systemImage: "magnifyingglass",
+                                description: Text("可点下方「一键测全所有源」检查当前网络可用源，或在右上角添加自建 PanSou 接口。")
+                            )
+                            Button {
+                                Task { await runAutoTestAllSources() }
+                            } label: {
+                                Label(isTestingSources ? "正在测试所有源…" : "一键测全所有源", systemImage: "stethoscope")
+                                    .font(.subheadline.weight(.semibold))
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(PersonalMediaButtonTheme.primaryBlue)
+                            .foregroundStyle(.white)
+                            .disabled(isTestingSources)
+                        }
+                        .padding(.vertical, 8)
                     }
                 } else {
                     Section("搜索结果（\(displayedItems.count)）") {
@@ -363,21 +379,56 @@ public struct PanResourceSearchView: View {
 
     private func sourceSummarySection(_ response: PanAggregatedSearchResponse) -> some View {
         Section {
-            HStack {
-                let okCount = response.sourceStatuses.filter(\.succeeded).count
-                Label(
-                    "已聚合 \(okCount)/\(response.sourceStatuses.count) 个源 · 耗时 \(response.elapsedMs)ms",
-                    systemImage: "network"
-                )
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                Spacer()
-                Button("配置源") {
-                    showingSettings = true
+            DisclosureGroup(isExpanded: $showSourceDiagnostics) {
+                ForEach(response.sourceStatuses) { status in
+                    HStack(spacing: 8) {
+                        Circle()
+                            .fill(status.succeeded ? (status.resultCount > 0 ? Color.green : Color.orange) : Color.red)
+                            .frame(width: 7, height: 7)
+                        Text(status.sourceName)
+                            .font(.caption)
+                            .lineLimit(1)
+                        Spacer()
+                        if let err = status.errorMessage {
+                            Text(shortSourceError(err))
+                                .font(.caption2)
+                                .foregroundStyle(.red)
+                                .lineLimit(1)
+                        } else {
+                            Text("\(status.resultCount) 条 · \(status.elapsedMs)ms")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                 }
-                .font(.caption)
+            } label: {
+                HStack {
+                    let okCount = response.sourceStatuses.filter(\.succeeded).count
+                    Label(
+                        "已聚合 \(okCount)/\(response.sourceStatuses.count) 个源 · 耗时 \(response.elapsedMs)ms",
+                        systemImage: "network"
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("配置源") {
+                        showingSettings = true
+                    }
+                    .font(.caption)
+                }
             }
         }
+    }
+
+    private func shortSourceError(_ raw: String) -> String {
+        let lower = raw.lowercased()
+        if lower.contains("timed out") || lower.contains("timeout") || lower.contains("1001") {
+            return "超时（可能需代理）"
+        }
+        if lower.contains("offline") || lower.contains("could not connect") || lower.contains("1004") {
+            return "无法连接"
+        }
+        return String(raw.prefix(26))
     }
 
     @ViewBuilder
@@ -402,15 +453,53 @@ public struct PanResourceSearchView: View {
 
         Section("当前搜盘源") {
             let enabledCount = preferences.sources.filter(\.isEnabled).count
-            let panSouCount = preferences.sources.filter { $0.isEnabled && $0.kind == .panSouAPI }.count
+            let directCount = preferences.sources.filter { $0.isEnabled && $0.kind != .telegramChannel }.count
             let tgCount = preferences.sources.filter { $0.isEnabled && $0.kind == .telegramChannel }.count
             HStack {
-                Label("已启用 \(enabledCount) 个源（PanSou \(panSouCount) · TG频道 \(tgCount)）", systemImage: "antenna.radiowaves.left.and.right")
+                Label("已启用 \(enabledCount) 个源（直连/API \(directCount) · TG频道 \(tgCount)）", systemImage: "antenna.radiowaves.left.and.right")
                     .font(.footnote)
                 Spacer()
                 Button("管理") { showingSettings = true }
                     .font(.footnote)
             }
+            Button {
+                Task { await runAutoTestAllSources() }
+            } label: {
+                HStack {
+                    if isTestingSources {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Image(systemName: "stethoscope")
+                    }
+                    Text(isTestingSources ? "正在并发测试全部 \(preferences.sources.count) 个源…" : "一键测全所有源（实时检测可用性与延迟）")
+                        .font(.subheadline.weight(.medium))
+                }
+            }
+            .disabled(isTestingSources)
+
+            if !testedSourceStatuses.isEmpty {
+                ForEach(testedSourceStatuses) { st in
+                    HStack(spacing: 8) {
+                        Circle()
+                            .fill(st.succeeded ? (st.resultCount > 0 ? Color.green : Color.orange) : Color.red)
+                            .frame(width: 7, height: 7)
+                        Text(st.sourceName)
+                            .font(.caption)
+                            .lineLimit(1)
+                        Spacer()
+                        if let err = st.errorMessage {
+                            Text(shortSourceError(err))
+                                .font(.caption2)
+                                .foregroundStyle(.red)
+                        } else {
+                            Text("\(st.resultCount) 条 · \(st.elapsedMs)ms")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(st.resultCount > 0 ? .green : .secondary)
+                        }
+                    }
+                }
+            }
+
             #if os(iOS)
             Button {
                 if let clip = UIPasteboard.general.string, !clip.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -463,6 +552,15 @@ public struct PanResourceSearchView: View {
         )
         guard searchGeneration == generation else { return }
         searchResponse = response
+    }
+
+    private func runAutoTestAllSources() async {
+        isTestingSources = true
+        defer { isTestingSources = false }
+        preferences = await PanSearchConfigStore.shared.load()
+        testedSourceStatuses = await searchService.testAllSources(preferences.sources, query: "三体")
+        let hitCount = testedSourceStatuses.filter { $0.succeeded && $0.resultCount > 0 }.count
+        statusBanner = "源检测完成：\(hitCount)/\(testedSourceStatuses.count) 个源实时返回资源"
     }
 
     private func handleInstantPlayTap(_ item: PanSearchResultItem) {

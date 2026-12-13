@@ -117,7 +117,7 @@ struct PlozziOSSettingsView: View {
         .environment(appModel.liveTVAlternateAddresses)
         .environment(\.themePalette, palette)
         .environment(\.colorScheme, palette.isLight ? .light : .dark)
-        .tint(palette.primaryText)
+        .tint(ThemePalette.brandBlue)
         .plozzSheet(
             isPresented: $showingAddServer,
             onDismiss: {

@@ -320,6 +320,7 @@ public struct PanSearchSettingsSheet: View {
     @State private var newSourceEndpoint = ""
     @State private var newSourceToken = ""
     @State private var testingSourceID: String?
+    @State private var isTestingAll = false
     @State private var testStatusMap: [String: String] = [:]
 
     private let searchService = PanResourceSearchService()
@@ -425,7 +426,38 @@ public struct PanSearchSettingsSheet: View {
     }
 
     private var configuredSourcesSection: some View {
-        Section("已配置源（\(prefs.sources.count)）") {
+        Section {
+            HStack(spacing: 10) {
+                Button {
+                    Task { await testAllSourcesNow() }
+                } label: {
+                    HStack(spacing: 6) {
+                        if isTestingAll {
+                            ProgressView().controlSize(.mini)
+                        } else {
+                            Image(systemName: "stethoscope")
+                        }
+                        Text(isTestingAll ? "测试中…" : "一键全测所有源")
+                            .font(.caption.weight(.semibold))
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(PersonalMediaButtonTheme.primaryBlue)
+                .foregroundStyle(.white)
+                .disabled(isTestingAll || prefs.sources.isEmpty)
+
+                Spacer()
+
+                Button("恢复默认源") {
+                    Task {
+                        prefs = await PanSearchConfigStore.shared.resetToVerifiedDefaults()
+                        testStatusMap = [:]
+                    }
+                }
+                .font(.caption)
+                .buttonStyle(.bordered)
+            }
+
             ForEach($prefs.sources) { $source in
                 VStack(alignment: .leading, spacing: 6) {
                     Toggle(isOn: $source.isEnabled) {
@@ -463,6 +495,8 @@ public struct PanSearchSettingsSheet: View {
             .onDelete { offsets in
                 prefs.sources.remove(atOffsets: offsets)
             }
+        } header: {
+            Text("已配置源（\(prefs.sources.count)）")
         }
     }
 
@@ -505,6 +539,19 @@ public struct PanSearchSettingsSheet: View {
             testStatusMap[source.id] = "失败：\(err)"
         } else {
             testStatusMap[source.id] = "正常 · 返回 \(status.resultCount) 条 (\(status.elapsedMs)ms)"
+        }
+    }
+
+    private func testAllSourcesNow() async {
+        isTestingAll = true
+        defer { isTestingAll = false }
+        let results = await searchService.testAllSources(prefs.sources, query: "三体")
+        for st in results {
+            if let err = st.errorMessage {
+                testStatusMap[st.id] = "失败：\(err)"
+            } else {
+                testStatusMap[st.id] = "正常 · 返回 \(st.resultCount) 条 (\(st.elapsedMs)ms)"
+            }
         }
     }
 

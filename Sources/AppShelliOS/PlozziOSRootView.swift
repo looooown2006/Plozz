@@ -2054,6 +2054,8 @@ struct PlozziOSTabShell: View {
                     .font(.largeTitle)
                 Button("Open Settings", action: showSettings)
                     .buttonStyle(.borderedProminent)
+                    .tint(ThemePalette.brandBlue)
+                    .foregroundStyle(.white)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background { AppBackground(palette: palette) }
@@ -2142,7 +2144,7 @@ struct PlozziOSTabShell: View {
         }
 
         .tabViewStyle(.sidebarAdaptable)
-        .tint(palette.primaryText)
+        .tint(ThemePalette.brandBlue)
         .modifier(PlozziOSNavigationBackground(
             hidesRegularTabBackdrop: effectiveSelectedDestination == .home && !isShowingMorePage
         ))
