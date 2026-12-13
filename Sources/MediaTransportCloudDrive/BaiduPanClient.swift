@@ -667,10 +667,12 @@ public struct BaiduPanShareService: Sendable {
 
             let (verifyData, verifyResp) = try await session.data(for: verifyReq)
             if let httpResp = verifyResp as? HTTPURLResponse {
-                let fields = Dictionary(uniqueKeysWithValues: httpResp.allHeaderFields.compactMap { key, value in
-                    guard let key = key as? String else { return nil }
-                    return (key, String(describing: value))
-                })
+                var fields: [String: String] = [:]
+                for (key, value) in httpResp.allHeaderFields {
+                    if let keyString = key as? String {
+                        fields[keyString] = String(describing: value)
+                    }
+                }
                 for cookie in HTTPCookie.cookies(withResponseHeaderFields: fields, for: verifyURL) where cookie.name == "BDCLND" {
                     cookieHeader = Self.mergeCookie(cookieHeader, adding: "BDCLND=\(cookie.value)")
                 }

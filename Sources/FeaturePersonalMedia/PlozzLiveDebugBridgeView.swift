@@ -34,6 +34,7 @@ public final class PlozzLiveDebugServer: ObservableObject {
     @Published public private(set) var lastError: String?
 
     private var listener: NWListener?
+    private var listenerGeneration = 0
 
     private init() {
         ipAddress = Self.wifiAddress() ?? "127.0.0.1"
@@ -54,6 +55,8 @@ public final class PlozzLiveDebugServer: ObservableObject {
         }
         do {
             let server = try NWListener(using: .tcp, on: nwPort)
+            listenerGeneration += 1
+            let generation = listenerGeneration
             listener = server
             port = candidate
             server.newConnectionHandler = { connection in
@@ -65,7 +68,7 @@ public final class PlozzLiveDebugServer: ObservableObject {
                 case .ready:
                     let resolvedIP = Self.wifiAddress() ?? "127.0.0.1"
                     Task { @MainActor in
-                        guard let self, self.listener === server else { return }
+                        guard let self, self.listenerGeneration == generation else { return }
                         self.ipAddress = resolvedIP
                         self.port = candidate
                         self.isRunning = true
@@ -73,20 +76,21 @@ public final class PlozzLiveDebugServer: ObservableObject {
                         plozzDebugLog("调试", "局域网实时调试服务已启动", meta: ["url": "http://\(resolvedIP):\(candidate)/logs"])
                     }
                 case .failed(let error):
-                    server.cancel()
+                    let message = error.localizedDescription
                     Task { @MainActor in
-                        guard let self, self.listener === server else { return }
+                        guard let self, self.listenerGeneration == generation else { return }
+                        self.listener?.cancel()
                         self.listener = nil
                         self.isRunning = false
                         if candidate < 8775 {
                             self.start(port: candidate + 1)
                         } else {
-                            self.lastError = error.localizedDescription
+                            self.lastError = message
                         }
                     }
                 case .cancelled:
                     Task { @MainActor in
-                        guard let self, self.listener === server else { return }
+                        guard let self, self.listenerGeneration == generation else { return }
                         self.listener = nil
                         self.isRunning = false
                     }
