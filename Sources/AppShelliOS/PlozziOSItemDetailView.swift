@@ -396,6 +396,51 @@ private struct PlozziOSCanonicalItemDetailView: View {
     }
 
     var body: some View {
+        detailRequestContent
+        .youTubeTrailerOpeningFailures(trailerOpening)
+        .externalMediaOpeningFailures(externalOpening)
+        .alert("Unable to Open Title", isPresented: Binding(
+            get: { linkedPlaybackError != nil }, set: { if !$0 { linkedPlaybackError = nil } }
+        ), presenting: linkedPlaybackError) { _ in Button("OK", role: .cancel) {} } message: { Text($0.userMessage) }
+        .alert("Couldn't load versions", isPresented: Binding(
+            get: { viewModel.playbackInventoryRetryError != nil },
+            set: { if !$0 { viewModel.playbackInventoryRetryError = nil } }
+        )) {
+            Button("OK", role: .cancel) { viewModel.playbackInventoryRetryError = nil }
+        } message: {
+            if let error = viewModel.playbackInventoryRetryError { Text(error) }
+        }
+        .resumePrompt(request: $pendingResumeRequest, mediaItem: { $0.item }) { request, position in
+            var request = request
+            request.startPosition = position
+            pendingResumeRequest = nil
+            playbackRequest = request
+        }
+        .onChange(of: appModel.profiles.activeProfileID) { _, _ in pendingResumeRequest = nil }
+        .onChange(of: appModel.isActiveProfileAuthorized) { _, authorized in
+            if !authorized { pendingResumeRequest = nil }
+        }
+        .onDisappear { pendingResumeRequest = nil }
+        .plozziOSPlayerCover(
+            item: $playbackRequest, orientation: appModel.settings.playback.settings.orientation,
+            versionSelectionMode: appModel.settings.playback.settings.versionSelectionMode
+        ) { request, orientation in
+            if let playbackProvider = appModel.provider(for: request.item) {
+                PlozziOSPlayerView(request: request, provider: playbackProvider, orientation: orientation)
+            } else {
+                ContentUnavailableView(
+                    "Server unavailable",
+                    systemImage: "server.rack",
+                    description: Text("Reconnect the selected server and try again.")
+                )
+                .onAppear { trailerController.suspendForPlayback(owner: request.id) }
+                .onDisappear { trailerController.resumeAfterPlayback(owner: request.id) }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var detailAppearanceContent: some View {
         Group {
             switch viewModel.state {
             case .idle, .loading:
@@ -444,6 +489,11 @@ private struct PlozziOSCanonicalItemDetailView: View {
         .navigationTitle(Text(verbatim: ""))
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.visible, for: .navigationBar)
+    }
+
+    @ViewBuilder
+    private var detailNavigationContent: some View {
+        detailAppearanceContent
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
                 PlozziOSDetailAudioMuteControl(
@@ -529,6 +579,11 @@ private struct PlozziOSCanonicalItemDetailView: View {
                 }
             }
         }
+    }
+
+    @ViewBuilder
+    private var detailRequestContent: some View {
+        detailNavigationContent
         .onChange(of: seasonSheet) { _, mode in
             if mode == .requests { seasonRequestRetryToken &+= 1 }
         }
@@ -576,46 +631,6 @@ private struct PlozziOSCanonicalItemDetailView: View {
             coordinator: playbackPreparation
         )
         .modifier(requestPresentation(inRequestSheet: false))
-        .youTubeTrailerOpeningFailures(trailerOpening)
-        .externalMediaOpeningFailures(externalOpening)
-        .alert("Unable to Open Title", isPresented: Binding(
-            get: { linkedPlaybackError != nil }, set: { if !$0 { linkedPlaybackError = nil } }
-        ), presenting: linkedPlaybackError) { _ in Button("OK", role: .cancel) {} } message: { Text($0.userMessage) }
-        .alert("Couldn't load versions", isPresented: Binding(
-            get: { viewModel.playbackInventoryRetryError != nil },
-            set: { if !$0 { viewModel.playbackInventoryRetryError = nil } }
-        )) {
-            Button("OK", role: .cancel) { viewModel.playbackInventoryRetryError = nil }
-        } message: {
-            if let error = viewModel.playbackInventoryRetryError { Text(error) }
-        }
-        .resumePrompt(request: $pendingResumeRequest, mediaItem: { $0.item }) { request, position in
-            var request = request
-            request.startPosition = position
-            pendingResumeRequest = nil
-            playbackRequest = request
-        }
-        .onChange(of: appModel.profiles.activeProfileID) { _, _ in pendingResumeRequest = nil }
-        .onChange(of: appModel.isActiveProfileAuthorized) { _, authorized in
-            if !authorized { pendingResumeRequest = nil }
-        }
-        .onDisappear { pendingResumeRequest = nil }
-        .plozziOSPlayerCover(
-            item: $playbackRequest, orientation: appModel.settings.playback.settings.orientation,
-            versionSelectionMode: appModel.settings.playback.settings.versionSelectionMode
-        ) { request, orientation in
-            if let playbackProvider = appModel.provider(for: request.item) {
-                PlozziOSPlayerView(request: request, provider: playbackProvider, orientation: orientation)
-            } else {
-                ContentUnavailableView(
-                    "Server unavailable",
-                    systemImage: "server.rack",
-                    description: Text("Reconnect the selected server and try again.")
-                )
-                .onAppear { trailerController.suspendForPlayback(owner: request.id) }
-                .onDisappear { trailerController.resumeAfterPlayback(owner: request.id) }
-            }
-        }
     }
 
     private func detailContent(_ detail: ItemDetailViewModel.Detail) -> some View {

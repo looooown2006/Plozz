@@ -91,205 +91,7 @@ struct PlozziOSPlayerControlsOverlay: View {
     private var scrubSeconds: TimeInterval { viewModel.controls.scrubSeconds }
 
     var body: some View {
-        ZStack {
-            PlayerTouchGestureSurface(
-                state: touchGestures,
-                shortcutsEnabled: touchShortcutsEnabled,
-                levelsEnabled: keyboardShortcutsEnabled && viewModel.volumeBrightnessGesturesEnabled,
-                isActive: !isPlayingElsewhere && scenePhase == .active,
-                canSeek: viewModel.controls.duration.isFinite && viewModel.controls.duration > 0,
-                canBoost: !viewModel.controls.intendsPause
-                    && viewModel.controls.engineCapabilities.contains(.playbackSpeed),
-                canZoom: viewModel.controls.engineCapabilities.contains(.videoZoom),
-                shortcutExclusion: skipButtonFrame,
-                onTap: backgroundTapped,
-                onSkip: touchSkip,
-                onBoostChanged: touchBoostChanged,
-                onZoom: { fillsScreen in
-                    viewModel.controls.videoZoom.setPinchZoom(fillsScreen: fillsScreen)
-                },
-                onGestureStarted: beginTouchInteraction
-            )
-            .ignoresSafeArea()
-
-            if isPlayingElsewhere {
-                PlozziOSExternalPlaybackPlaceholder(
-                    routeName: viewModel.externalPlaybackRouteName,
-                    isPictureInPicture: pictureInPicture.isActive
-                )
-            }
-
-            if controlsVisible || touchGestures.skip != nil {
-                LinearGradient(
-                    colors: [
-                        .black.opacity(controlsVisible ? 0.65 : 0),
-                        .black.opacity(controlsVisible ? 0.35 : 0),
-                        .black.opacity(controlsVisible ? 0.82 : 0.45),
-                    ],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-                .ignoresSafeArea()
-                .allowsHitTesting(false)
-            }
-
-            if controlsVisible || touchGestures.skip != nil || showsUpNext {
-                VStack(spacing: 0) {
-                    if controlsVisible && !isScrubbing {
-                        PlozziOSPlayerTopBar(
-                            subtitleLayout: viewModel.controls.subtitleLayout,
-                            pictureInPictureAvailable: pictureInPicture.isAvailable,
-                            onTogglePictureInPicture: {
-                                pictureInPicture.toggle()
-                                noteInteraction()
-                            },
-                            onClose: onClose
-                        )
-                        .playerCameraSafeRow()
-                    }
-                    Spacer(minLength: 0)
-                    if showsUpNext && showsSegmentSkip {
-                        segmentSkipButton.frame(maxWidth: .infinity, alignment: .trailing)
-                            .padding(.bottom, 8)
-                    }
-                    PlozziOSPlayerTransport(
-                        viewModel: viewModel,
-                        showsTransport: controlsVisible || touchGestures.skip != nil,
-                        showsUpNext: showsUpNext,
-                        playbackControls: primaryPlaybackControls(compact: true),
-                        timelineOnly: !controlsVisible || isScrubbing,
-                        displayedSeconds: isScrubbing
-                            ? scrubSeconds
-                            : (touchGestures.skip?.target ?? viewModel.controls.currentSeconds),
-                        isScrubbing: isScrubbing,
-                        scrubPreviewImage: scrubPreviewCoordinator?.image,
-                        showsScrubPreview: scrubPreviewCoordinator?.isAvailable == true,
-                        pictureInPictureAvailable: pictureInPicture.isAvailable,
-                        onTogglePictureInPicture: {
-                            pictureInPicture.toggle()
-                            noteInteraction()
-                        },
-                        onScrubChanged: { value in
-                            viewModel.controls.scrubSeconds = value
-                            scrubPreviewCoordinator?.update(for: value)
-                            noteInteraction()
-                        },
-                        onScrubEditingChanged: { editing in
-                            guard editing || isScrubbing else { return }
-                            viewModel.controls.isScrubbing = editing
-                            if editing {
-                                controlsVisible = true
-                                viewModel.controls.scrubSeconds = viewModel.controls.currentSeconds
-                                cancelTouchInteraction()
-                                cancelAutoHide()
-                            } else {
-                                viewModel.requestSeek(to: scrubSeconds)
-                                scrubPreviewCoordinator?.clear()
-                                scheduleAutoHide()
-                            }
-                        },
-                        onSkipBackward: {
-                            seek(by: -viewModel.controls.skipGesture.backwardInterval.seconds)
-                        },
-                        onPlayPause: {
-                            viewModel.togglePlayPause()
-                            noteInteraction()
-                        },
-                        onSkipForward: {
-                            seek(by: viewModel.controls.skipGesture.forwardInterval.seconds)
-                        },
-                        supportsVideoZoom: !isPlayingElsewhere
-                            && viewModel.controls.engineCapabilities.contains(.videoZoom),
-                        hasVersions: hasVersions,
-                        menuPresentation: menuPresentation,
-                        isCardOpen: $isCardOpen,
-                        onInteraction: noteInteraction,
-                        availableSize: availableSize
-                    )
-                }
-                .modifier(PlayerTouchChromePadding(clearsCameraByRow: true))
-            }
-
-            if controlsVisible && !isScrubbing && !isCardOpen && !showsUpNext {
-                primaryPlaybackControls(compact: PlayerTouchLayout.usesCompactTransport(in: availableSize))
-                    .reportSubtitleControlsFrame(in: viewModel.controls.subtitleLayout, region: .centerTransport)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-
-            if !isScrubbing {
-                PlayerTouchGestureFeedbackView(state: touchGestures)
-            }
-
-            if !showsUpNext && showsSegmentSkip {
-                segmentSkipButton
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
-                    .padding(24)
-            }
-
-        }
-        // Opening a panel must never enlarge the viewport shared with the video.
-        .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
-        .ignoresSafeArea()
-        .coordinateSpace(name: playerTouchSurfaceSpace)
-        .onPreferenceChange(SkipButtonFramePreference.self) { skipButtonFrame = $0 }
-        .onGeometryChange(for: CGSize.self) {
-            $0.size
-        } action: {
-            availableSize = $0
-        }
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: controlsVisible)
-        .onChange(of: controlsVisible) { _, visible in
-            if !visible { viewModel.controls.timelineClock.isEnabled = false }
-        }
-        .onChange(of: isCardOpen) { _, _ in cardOpenChanged() }
-        .onChange(of: menuSourceID) {
-            menuPresentation.reset()
-            presentedSheet = nil
-        }
-        .onChange(of: menuPresentation.isBusy) { _, busy in
-            if busy { cancelAutoHide() } else { scheduleAutoHide() }
-        }
-        .task(id: menuPresentation.destination) { presentMenuDestination() }
-        .onAppear { scheduleAutoHide() }
-        .onAppear { configureScrubPreview() }
-        .onAppear { attachPictureInPicture() }
-        // The presenting layer does not exist until the native path has loaded,
-        // and an engine hand-off can replace it mid-session, so re-read it
-        // whenever playback becomes ready rather than once at appear.
-        .onChange(of: viewModel.phase) { _, phase in
-            attachPictureInPicture()
-            if phase != .ready {
-                menuPresentation.reset()
-                presentedSheet = nil
-            }
-        }
-        // No AirPlay equivalent yet, and not for want of trying: the engine
-        // declares its native subtitle renditions in the master playlist, but the
-        // wireless AirPlay path serves the media playlist so AVPlayer will not
-        // reject a DV/HDR master on an SDR receiver. A media playlist carries no
-        // EXT-X-MEDIA tags, so there is no legible track to select and the call
-        // changes nothing. Tracked upstream as AetherEngine#227.
-        .onDisappear { pictureInPicture.detach() }
-        .onDisappear {
-            menuPresentation.reset()
-            keyboardActions.clear()
-            cancelAutoHide()
-            cancelTouchInteraction()
-            scrubPreviewCoordinator?.clear()
-            viewModel.controls.isScrubbing = false
-            viewModel.controls.timelineClock.isEnabled = false
-        }
-        .onChange(of: scenePhase) { _, phase in
-            if phase != .active {
-                menuPresentation.reset()
-                cancelAutoHide()
-                cancelTouchInteraction()
-                viewModel.controls.isScrubbing = false
-                scrubPreviewCoordinator?.clear()
-            } else {
-                scheduleAutoHide()
-            }
-        }
+        playbackLifecycleContent
         .onChange(of: touchShortcutsEnabled) { _, enabled in
             if !enabled { cancelTouchInteraction() }
         }
@@ -343,6 +145,234 @@ struct PlozziOSPlayerControlsOverlay: View {
             if let error = viewModel.controls.upscaling.error { Text(error) }
         }
         .ignoresSafeArea()
+    }
+
+    @ViewBuilder
+    private var touchSurface: some View {
+        PlayerTouchGestureSurface(
+            state: touchGestures,
+            shortcutsEnabled: touchShortcutsEnabled,
+            levelsEnabled: keyboardShortcutsEnabled && viewModel.volumeBrightnessGesturesEnabled,
+            isActive: !isPlayingElsewhere && scenePhase == .active,
+            canSeek: viewModel.controls.duration.isFinite && viewModel.controls.duration > 0,
+            canBoost: !viewModel.controls.intendsPause
+                && viewModel.controls.engineCapabilities.contains(.playbackSpeed),
+            canZoom: viewModel.controls.engineCapabilities.contains(.videoZoom),
+            shortcutExclusion: skipButtonFrame,
+            onTap: backgroundTapped,
+            onSkip: touchSkip,
+            onBoostChanged: touchBoostChanged,
+            onZoom: { fillsScreen in
+                viewModel.controls.videoZoom.setPinchZoom(fillsScreen: fillsScreen)
+            },
+            onGestureStarted: beginTouchInteraction
+        )
+        .ignoresSafeArea()
+    }
+
+    @ViewBuilder
+    private var transportControls: some View {
+        PlozziOSPlayerTransport(
+            viewModel: viewModel,
+            showsTransport: controlsVisible || touchGestures.skip != nil,
+            showsUpNext: showsUpNext,
+            playbackControls: primaryPlaybackControls(compact: true),
+            timelineOnly: !controlsVisible || isScrubbing,
+            displayedSeconds: isScrubbing
+                ? scrubSeconds
+                : (touchGestures.skip?.target ?? viewModel.controls.currentSeconds),
+            isScrubbing: isScrubbing,
+            scrubPreviewImage: scrubPreviewCoordinator?.image,
+            showsScrubPreview: scrubPreviewCoordinator?.isAvailable == true,
+            pictureInPictureAvailable: pictureInPicture.isAvailable,
+            onTogglePictureInPicture: {
+                pictureInPicture.toggle()
+                noteInteraction()
+            },
+            onScrubChanged: { value in
+                viewModel.controls.scrubSeconds = value
+                scrubPreviewCoordinator?.update(for: value)
+                noteInteraction()
+            },
+            onScrubEditingChanged: { editing in
+                guard editing || isScrubbing else { return }
+                viewModel.controls.isScrubbing = editing
+                if editing {
+                    controlsVisible = true
+                    viewModel.controls.scrubSeconds = viewModel.controls.currentSeconds
+                    cancelTouchInteraction()
+                    cancelAutoHide()
+                } else {
+                    viewModel.requestSeek(to: scrubSeconds)
+                    scrubPreviewCoordinator?.clear()
+                    scheduleAutoHide()
+                }
+            },
+            onSkipBackward: {
+                seek(by: -viewModel.controls.skipGesture.backwardInterval.seconds)
+            },
+            onPlayPause: {
+                viewModel.togglePlayPause()
+                noteInteraction()
+            },
+            onSkipForward: {
+                seek(by: viewModel.controls.skipGesture.forwardInterval.seconds)
+            },
+            supportsVideoZoom: !isPlayingElsewhere
+                && viewModel.controls.engineCapabilities.contains(.videoZoom),
+            hasVersions: hasVersions,
+            menuPresentation: menuPresentation,
+            isCardOpen: $isCardOpen,
+            onInteraction: noteInteraction,
+            availableSize: availableSize
+        )
+    }
+
+    @ViewBuilder
+    private var overlayContent: some View {
+        ZStack {
+            touchSurface
+
+            if isPlayingElsewhere {
+                PlozziOSExternalPlaybackPlaceholder(
+                    routeName: viewModel.externalPlaybackRouteName,
+                    isPictureInPicture: pictureInPicture.isActive
+                )
+            }
+
+            if controlsVisible || touchGestures.skip != nil {
+                LinearGradient(
+                    colors: [
+                        .black.opacity(controlsVisible ? 0.65 : 0),
+                        .black.opacity(controlsVisible ? 0.35 : 0),
+                        .black.opacity(controlsVisible ? 0.82 : 0.45),
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .ignoresSafeArea()
+                .allowsHitTesting(false)
+            }
+
+            if controlsVisible || touchGestures.skip != nil || showsUpNext {
+                VStack(spacing: 0) {
+                    if controlsVisible && !isScrubbing {
+                        PlozziOSPlayerTopBar(
+                            subtitleLayout: viewModel.controls.subtitleLayout,
+                            pictureInPictureAvailable: pictureInPicture.isAvailable,
+                            onTogglePictureInPicture: {
+                                pictureInPicture.toggle()
+                                noteInteraction()
+                            },
+                            onClose: onClose
+                        )
+                        .playerCameraSafeRow()
+                    }
+                    Spacer(minLength: 0)
+                    if showsUpNext && showsSegmentSkip {
+                        segmentSkipButton.frame(maxWidth: .infinity, alignment: .trailing)
+                            .padding(.bottom, 8)
+                    }
+                    transportControls
+                }
+                .modifier(PlayerTouchChromePadding(clearsCameraByRow: true))
+            }
+
+            if controlsVisible && !isScrubbing && !isCardOpen && !showsUpNext {
+                primaryPlaybackControls(compact: PlayerTouchLayout.usesCompactTransport(in: availableSize))
+                    .reportSubtitleControlsFrame(in: viewModel.controls.subtitleLayout, region: .centerTransport)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+
+            if !isScrubbing {
+                PlayerTouchGestureFeedbackView(state: touchGestures)
+            }
+
+            if !showsUpNext && showsSegmentSkip {
+                segmentSkipButton
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+                    .padding(24)
+            }
+
+        }
+    }
+
+    @ViewBuilder
+    private var layoutContent: some View {
+        overlayContent
+        // Opening a panel must never enlarge the viewport shared with the video.
+        .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
+        .ignoresSafeArea()
+        .coordinateSpace(name: playerTouchSurfaceSpace)
+        .onPreferenceChange(SkipButtonFramePreference.self) { skipButtonFrame = $0 }
+        .onGeometryChange(for: CGSize.self) {
+            $0.size
+        } action: {
+            availableSize = $0
+        }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: controlsVisible)
+    }
+
+    @ViewBuilder
+    private var menuInteractionContent: some View {
+        layoutContent
+        .onChange(of: controlsVisible) { _, visible in
+            if !visible { viewModel.controls.timelineClock.isEnabled = false }
+        }
+        .onChange(of: isCardOpen) { _, _ in cardOpenChanged() }
+        .onChange(of: menuSourceID) {
+            menuPresentation.reset()
+            presentedSheet = nil
+        }
+        .onChange(of: menuPresentation.isBusy) { _, busy in
+            if busy { cancelAutoHide() } else { scheduleAutoHide() }
+        }
+        .task(id: menuPresentation.destination) { presentMenuDestination() }
+        .onAppear { scheduleAutoHide() }
+        .onAppear { configureScrubPreview() }
+        .onAppear { attachPictureInPicture() }
+    }
+
+    @ViewBuilder
+    private var playbackLifecycleContent: some View {
+        menuInteractionContent
+        // The presenting layer does not exist until the native path has loaded,
+        // and an engine hand-off can replace it mid-session, so re-read it
+        // whenever playback becomes ready rather than once at appear.
+        .onChange(of: viewModel.phase) { _, phase in
+            attachPictureInPicture()
+            if phase != .ready {
+                menuPresentation.reset()
+                presentedSheet = nil
+            }
+        }
+        // No AirPlay equivalent yet, and not for want of trying: the engine
+        // declares its native subtitle renditions in the master playlist, but the
+        // wireless AirPlay path serves the media playlist so AVPlayer will not
+        // reject a DV/HDR master on an SDR receiver. A media playlist carries no
+        // EXT-X-MEDIA tags, so there is no legible track to select and the call
+        // changes nothing. Tracked upstream as AetherEngine#227.
+        .onDisappear { pictureInPicture.detach() }
+        .onDisappear {
+            menuPresentation.reset()
+            keyboardActions.clear()
+            cancelAutoHide()
+            cancelTouchInteraction()
+            scrubPreviewCoordinator?.clear()
+            viewModel.controls.isScrubbing = false
+            viewModel.controls.timelineClock.isEnabled = false
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase != .active {
+                menuPresentation.reset()
+                cancelAutoHide()
+                cancelTouchInteraction()
+                viewModel.controls.isScrubbing = false
+                scrubPreviewCoordinator?.clear()
+            } else {
+                scheduleAutoHide()
+            }
+        }
     }
 
     private func presentMenuDestination() {

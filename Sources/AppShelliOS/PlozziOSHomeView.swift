@@ -430,6 +430,71 @@ struct PlozziOSHomeView: View {
         }
         let usesScrollingPageActions = hasScrollingContent
             && horizontalSizeClass == .compact && !usesVerticalToolbar
+        homeLiveContent(
+            displayState: displayState, hasScrollingContent: hasScrollingContent,
+            usesScrollingPageActions: usesScrollingPageActions
+        )
+        .plozziOSRailPlay { play($0) }
+        .resumePrompt(
+            request: $pendingResumeRequest, mediaItem: { $0.item }, anchorID: pendingResumeAnchorID
+        ) { request, position in
+            var request = request
+            request.startPosition = position
+            pendingResumeRequest = nil
+            playbackRequest = request
+        }
+        .onChange(of: appModel.profiles.activeProfileID) { _, _ in pendingResumeRequest = nil }
+        .onChange(of: appModel.isActiveProfileAuthorized) { _, authorized in
+            if !authorized { pendingResumeRequest = nil }
+        }
+        .onDisappear { pendingResumeRequest = nil }
+        .externalMediaOpeningFailures(externalOpening)
+        .plozziOSPlayerCover(
+            item: $playbackRequest, orientation: appModel.settings.playback.settings.orientation,
+            versionSelectionMode: appModel.settings.playback.settings.versionSelectionMode
+        ) { request, orientation in
+            if let provider = appModel.provider(for: request.item) {
+                PlozziOSPlayerView(request: request, provider: provider, orientation: orientation)
+            } else {
+                ContentUnavailableView(
+                    "Server unavailable",
+                    systemImage: "server.rack"
+                )
+                .onAppear { trailerController.suspendForPlayback(owner: request.id) }
+                .onDisappear { trailerController.resumeAfterPlayback(owner: request.id) }
+            }
+        }
+        .modifier(PlozziOSScreenshotPlaybackRegistration(
+            director: appModel.screenshotDirector,
+            play: { item, seconds in playForScreenshot(item, seconds: seconds) },
+            dismiss: { playbackRequest = nil }
+        ))
+        .plozzSheet(item: $heroSeasonRequestItem) { item in
+            PlozziOSSeasonRequestSheet(
+                series: item,
+                availability: heroSeasonRequestStates[heroSeasonRequestKey(for: item)]?.availability,
+                isRequesting: isRequestingHero,
+                isRefreshing: heroSeasonRefreshingKeys.contains(heroSeasonRequestKey(for: item)),
+                refreshFailed: heroSeasonLookupFailures.contains(heroSeasonRequestKey(for: item)),
+                actingName: appModel.activeSeerrRequestActingName,
+                onRefresh: { Task { await refreshHeroSeasonAvailability(for: item) } },
+                onRequest: { beginHeroSeasonRequest(item, $0) }
+            )
+            .modifier(heroRequestPresentation(inSheet: true))
+            .task { await refreshHeroSeasonAvailability(for: item) }
+        }
+        .modifier(heroRequestPresentation(inSheet: false))
+        .onChange(of: appModel.plozziOSSeasonRequestContextID) { _, _ in
+            ensureHeroSeasonRequestContext()
+        }
+    }
+
+    @ViewBuilder
+    private func homePresentationContent(
+        displayState: LoadState<HomeViewModel.Content>,
+        hasScrollingContent: Bool,
+        usesScrollingPageActions: Bool
+    ) -> some View {
         Group {
             switch displayState {
             case .idle, .loading, .loaded:
@@ -493,6 +558,18 @@ struct PlozziOSHomeView: View {
         }
         .environment(\.plozzCardCaptionView, .home)
         .onDisappear { homeHasAppeared = false }
+    }
+
+    @ViewBuilder
+    private func homeNavigationContent(
+        displayState: LoadState<HomeViewModel.Content>,
+        hasScrollingContent: Bool,
+        usesScrollingPageActions: Bool
+    ) -> some View {
+        homePresentationContent(
+            displayState: displayState, hasScrollingContent: hasScrollingContent,
+            usesScrollingPageActions: usesScrollingPageActions
+        )
         .navigationDestination(isPresented: $showingUpcoming) { [appModel, viewModel] in
             UpcomingView(model: viewModel.upcoming, interval: UpcomingFeedLoader.window())
                 .plozziOSItemNavigation(appModel: appModel)
@@ -588,6 +665,18 @@ struct PlozziOSHomeView: View {
                 }, action: onShowSettings)
             }
         }
+    }
+
+    @ViewBuilder
+    private func homeLoadingContent(
+        displayState: LoadState<HomeViewModel.Content>,
+        hasScrollingContent: Bool,
+        usesScrollingPageActions: Bool
+    ) -> some View {
+        homeNavigationContent(
+            displayState: displayState, hasScrollingContent: hasScrollingContent,
+            usesScrollingPageActions: usesScrollingPageActions
+        )
         .onAppear {
             #if DEBUG
             appModel.screenshotDirector.firstDetailItem = {
@@ -664,6 +753,18 @@ struct PlozziOSHomeView: View {
                 break
             }
         }
+    }
+
+    @ViewBuilder
+    private func homeLiveContent(
+        displayState: LoadState<HomeViewModel.Content>,
+        hasScrollingContent: Bool,
+        usesScrollingPageActions: Bool
+    ) -> some View {
+        homeLoadingContent(
+            displayState: displayState, hasScrollingContent: hasScrollingContent,
+            usesScrollingPageActions: usesScrollingPageActions
+        )
         .task(id: featuredStatusKey) {
             guard featuredStatusKey.isActive else { return }
             await refreshFeaturedStatusLoop()
@@ -714,59 +815,6 @@ struct PlozziOSHomeView: View {
         // presented. Routed through the same `play` the hero uses, so a series
         // still resolves to its next-up episode rather than being handed to the
         // player as a container.
-        .plozziOSRailPlay { play($0) }
-        .resumePrompt(
-            request: $pendingResumeRequest, mediaItem: { $0.item }, anchorID: pendingResumeAnchorID
-        ) { request, position in
-            var request = request
-            request.startPosition = position
-            pendingResumeRequest = nil
-            playbackRequest = request
-        }
-        .onChange(of: appModel.profiles.activeProfileID) { _, _ in pendingResumeRequest = nil }
-        .onChange(of: appModel.isActiveProfileAuthorized) { _, authorized in
-            if !authorized { pendingResumeRequest = nil }
-        }
-        .onDisappear { pendingResumeRequest = nil }
-        .externalMediaOpeningFailures(externalOpening)
-        .plozziOSPlayerCover(
-            item: $playbackRequest, orientation: appModel.settings.playback.settings.orientation,
-            versionSelectionMode: appModel.settings.playback.settings.versionSelectionMode
-        ) { request, orientation in
-            if let provider = appModel.provider(for: request.item) {
-                PlozziOSPlayerView(request: request, provider: provider, orientation: orientation)
-            } else {
-                ContentUnavailableView(
-                    "Server unavailable",
-                    systemImage: "server.rack"
-                )
-                .onAppear { trailerController.suspendForPlayback(owner: request.id) }
-                .onDisappear { trailerController.resumeAfterPlayback(owner: request.id) }
-            }
-        }
-        .modifier(PlozziOSScreenshotPlaybackRegistration(
-            director: appModel.screenshotDirector,
-            play: { item, seconds in playForScreenshot(item, seconds: seconds) },
-            dismiss: { playbackRequest = nil }
-        ))
-        .plozzSheet(item: $heroSeasonRequestItem) { item in
-            PlozziOSSeasonRequestSheet(
-                series: item,
-                availability: heroSeasonRequestStates[heroSeasonRequestKey(for: item)]?.availability,
-                isRequesting: isRequestingHero,
-                isRefreshing: heroSeasonRefreshingKeys.contains(heroSeasonRequestKey(for: item)),
-                refreshFailed: heroSeasonLookupFailures.contains(heroSeasonRequestKey(for: item)),
-                actingName: appModel.activeSeerrRequestActingName,
-                onRefresh: { Task { await refreshHeroSeasonAvailability(for: item) } },
-                onRequest: { beginHeroSeasonRequest(item, $0) }
-            )
-            .modifier(heroRequestPresentation(inSheet: true))
-            .task { await refreshHeroSeasonAvailability(for: item) }
-        }
-        .modifier(heroRequestPresentation(inSheet: false))
-        .onChange(of: appModel.plozziOSSeasonRequestContextID) { _, _ in
-            ensureHeroSeasonRequestContext()
-        }
     }
 
     private func heroRequestPresentation(inSheet: Bool) -> PlozziOSRequestPresentation {
@@ -1970,21 +2018,117 @@ struct PlozziOSHomeHeroCarousel: View {
     @State private var schedules = HeroScheduleLines()
 
     var body: some View {
-        let style: HeroArtworkStyle = horizontalSizeClass == .compact
-            ? .compactPortrait
-            : .landscape
-        let heroHeight = PlozziOSHeroMetrics.height(
+        heroLifecycleContent
+    }
+
+    @ViewBuilder
+    private func heroBackdrop(
+        for currentItem: MediaItem, style: HeroArtworkStyle, heroHeight: CGFloat,
+        extendsArtwork: Bool, progress: CGFloat, incomingX: CGFloat, outgoingX: CGFloat
+    ) -> some View {
+        PlozziOSPullResponsiveHomeBackdrop(
+            model: pullModel,
             style: style,
-            surfaceRole: .home,
-            dynamicTypeSize: dynamicTypeSize,
-            containerHeight: heroContainerHeight,
-            isRunningOnMac: isRunningOnMac,
-            usesVerticalToolbar: usesVerticalToolbar
-        )
-        let extendsArtwork = PlozziOSHeroMetrics.extendsArtwork(
+            heroHeight: heroHeight,
+            extendsArtwork: extendsArtwork,
+            scrimHeightScale: appModel.settings.hero.settings.textSize.scrimHeightScale(
+                logoSize: appModel.settings.hero.settings.logoSize,
+                descriptionLines: 2
+            )
+        ) { pullScale in
+            ZStack {
+                if let dragTargetItem {
+                    let _ = HeroArtDiagnostics.emitOnce(
+                        stage: "slide-layers",
+                        key: "\(currentItem.id)|\(dragTargetItem.id)"
+                    ) {
+                        // The incoming layer sits BENEATH at full
+                        // opacity while the outgoing fades over it, so
+                        // an outgoing layer that is still loading shows
+                        // the incoming picture through.
+                        "slide LAYERS under=\(dragTargetItem.title) "
+                        + "over=\(currentItem.title) "
+                        + "underResident=\(backdropIsResident(dragTargetItem)) "
+                        + "overResident=\(backdropIsResident(currentItem))"
+                    }
+                    PlozziOSHomeStaticBackdrop(
+                        item: dragTargetItem,
+                        style: style,
+                        height: heroHeight,
+                        contentOffsetX: incomingX,
+                        showsTrailer: false,
+                        usesSlidingArtwork: true,
+                        ancestorScale: pullScale,
+                        extendsArtwork: extendsArtwork
+                    )
+
+                    PlozziOSHomeStaticBackdrop(
+                        item: currentItem,
+                        style: style,
+                        height: heroHeight,
+                        contentOffsetX: outgoingX,
+                        showsTrailer: false,
+                        usesSlidingArtwork: true,
+                        ancestorScale: pullScale,
+                        extendsArtwork: extendsArtwork
+                    )
+                    .opacity(1 - progress)
+                } else {
+                    PlozziOSHomeStaticBackdrop(
+                        item: currentItem,
+                        style: style,
+                        height: heroHeight,
+                        ancestorScale: pullScale,
+                        extendsArtwork: extendsArtwork
+                    )
+                    .id(currentItem.id)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func heroForeground(for currentItem: MediaItem, style: HeroArtworkStyle, progress: CGFloat) -> some View {
+        let rootItem = rootItem(for: currentItem)
+        let playItem = playTarget(for: currentItem) ?? currentItem
+        // Hoisted: folding this call into the view initialiser below
+        // pushes that expression past the type-checker's budget.
+        // Keyed by the item we actually refreshed. Looking this up
+        // by the root instead missed every slide whose hero fronts
+        // an episode, because the store keys on the item's own id.
+        let scheduleLine: LocalizedStringResource? =
+            schedules.line(for: currentItem)
+        let watchlistItem: MediaItem = currentItem.watchlistSubject
+        PlozziOSHomeHeroForeground(
+            item: playItem,
+            detailItem: currentItem,
+            // Continue Watching fronts an episode; an episode is not
+            // watchlistable, so save its show — see `watchlistSubject`.
+            watchlistItem: watchlistItem,
+            presentation: HeroPresentation(
+                item: rootItem,
+                artworkStyle: style,
+                surface: .home
+            ),
             style: style,
-            surfaceRole: .home
+            onPlay: onPlay,
+            heroRequest: heroRequest(for: currentItem),
+            scheduleLine: scheduleLine,
+            scheduleLines: schedules
         )
+        .id(currentItem.id)
+        .transition(.identity)
+        // The title swaps at zero opacity. Fade the column, not its
+        // layout: each title's centered badges start in their final positions.
+        .opacity(foregroundVisible ? max(1 - progress * 2, 0) : 0)
+        .allowsHitTesting(foregroundVisible && swipeTarget == nil)
+        // Shared with the loading placeholder — see
+        // `PlozziOSHeroForegroundPlacement`.
+        .plozziOSHeroForegroundPlacement(style: style, logoSize: appModel.settings.hero.settings.logoSize)
+    }
+
+    @ViewBuilder
+    private func heroStage(style: HeroArtworkStyle, heroHeight: CGFloat, extendsArtwork: Bool) -> some View {
         GeometryReader { proxy in
             let swipeDistance = max(proxy.size.width, 1)
             let progress = min(abs(dragOffset) / swipeDistance, 1)
@@ -1998,65 +2142,11 @@ struct PlozziOSHomeHeroCarousel: View {
             let incomingX = -slideDir * slideTravel * (1 - progress)
             ZStack {
                 if let currentItem {
-                    PlozziOSPullResponsiveHomeBackdrop(
-                        model: pullModel,
-                        style: style,
-                        heroHeight: heroHeight,
-                        extendsArtwork: extendsArtwork,
-                        scrimHeightScale: appModel.settings.hero.settings.textSize.scrimHeightScale(
-                            logoSize: appModel.settings.hero.settings.logoSize,
-                            descriptionLines: 2
-                        )
-                    ) { pullScale in
-                        ZStack {
-                            if let dragTargetItem {
-                                let _ = HeroArtDiagnostics.emitOnce(
-                                    stage: "slide-layers",
-                                    key: "\(currentItem.id)|\(dragTargetItem.id)"
-                                ) {
-                                    // The incoming layer sits BENEATH at full
-                                    // opacity while the outgoing fades over it, so
-                                    // an outgoing layer that is still loading shows
-                                    // the incoming picture through.
-                                    "slide LAYERS under=\(dragTargetItem.title) "
-                                    + "over=\(currentItem.title) "
-                                    + "underResident=\(backdropIsResident(dragTargetItem)) "
-                                    + "overResident=\(backdropIsResident(currentItem))"
-                                }
-                                PlozziOSHomeStaticBackdrop(
-                                    item: dragTargetItem,
-                                    style: style,
-                                    height: heroHeight,
-                                    contentOffsetX: incomingX,
-                                    showsTrailer: false,
-                                    usesSlidingArtwork: true,
-                                    ancestorScale: pullScale,
-                                    extendsArtwork: extendsArtwork
-                                )
-
-                                PlozziOSHomeStaticBackdrop(
-                                    item: currentItem,
-                                    style: style,
-                                    height: heroHeight,
-                                    contentOffsetX: outgoingX,
-                                    showsTrailer: false,
-                                    usesSlidingArtwork: true,
-                                    ancestorScale: pullScale,
-                                    extendsArtwork: extendsArtwork
-                                )
-                                .opacity(1 - progress)
-                            } else {
-                                PlozziOSHomeStaticBackdrop(
-                                    item: currentItem,
-                                    style: style,
-                                    height: heroHeight,
-                                    ancestorScale: pullScale,
-                                    extendsArtwork: extendsArtwork
-                                )
-                                .id(currentItem.id)
-                            }
-                        }
-                    }
+                    heroBackdrop(
+                        for: currentItem, style: style, heroHeight: heroHeight,
+                        extendsArtwork: extendsArtwork, progress: progress,
+                        incomingX: incomingX, outgoingX: outgoingX
+                    )
 
                     PlozziOSHomeHeroSlide(
                         item: currentItem,
@@ -2068,42 +2158,7 @@ struct PlozziOSHomeHeroCarousel: View {
                             .disabled(!isFrontmost || swipeTarget != nil)
                     }
 
-                    let rootItem = rootItem(for: currentItem)
-                    let playItem = playTarget(for: currentItem) ?? currentItem
-                    // Hoisted: folding this call into the view initialiser below
-                    // pushes that expression past the type-checker's budget.
-                    // Keyed by the item we actually refreshed. Looking this up
-                    // by the root instead missed every slide whose hero fronts
-                    // an episode, because the store keys on the item's own id.
-                    let scheduleLine: LocalizedStringResource? =
-                        schedules.line(for: currentItem)
-                    let watchlistItem: MediaItem = currentItem.watchlistSubject
-                    PlozziOSHomeHeroForeground(
-                        item: playItem,
-                        detailItem: currentItem,
-                        // Continue Watching fronts an episode; an episode is not
-                        // watchlistable, so save its show — see `watchlistSubject`.
-                        watchlistItem: watchlistItem,
-                        presentation: HeroPresentation(
-                            item: rootItem,
-                            artworkStyle: style,
-                            surface: .home
-                        ),
-                        style: style,
-                        onPlay: onPlay,
-                        heroRequest: heroRequest(for: currentItem),
-                        scheduleLine: scheduleLine,
-                        scheduleLines: schedules
-                    )
-                    .id(currentItem.id)
-                    .transition(.identity)
-                    // The title swaps at zero opacity. Fade the column, not its
-                    // layout: each title's centered badges start in their final positions.
-                    .opacity(foregroundVisible ? max(1 - progress * 2, 0) : 0)
-                    .allowsHitTesting(foregroundVisible && swipeTarget == nil)
-                    // Shared with the loading placeholder — see
-                    // `PlozziOSHeroForegroundPlacement`.
-                    .plozziOSHeroForegroundPlacement(style: style, logoSize: appModel.settings.hero.settings.logoSize)
+                    heroForeground(for: currentItem, style: style, progress: progress)
 
                 }
             }
@@ -2134,6 +2189,26 @@ struct PlozziOSHomeHeroCarousel: View {
                 stageWidth = max(width, 1)
             }
         }
+    }
+
+    @ViewBuilder
+    private var heroPresentationContent: some View {
+        let style: HeroArtworkStyle = horizontalSizeClass == .compact
+            ? .compactPortrait
+            : .landscape
+        let heroHeight = PlozziOSHeroMetrics.height(
+            style: style,
+            surfaceRole: .home,
+            dynamicTypeSize: dynamicTypeSize,
+            containerHeight: heroContainerHeight,
+            isRunningOnMac: isRunningOnMac,
+            usesVerticalToolbar: usesVerticalToolbar
+        )
+        let extendsArtwork = PlozziOSHeroMetrics.extendsArtwork(
+            style: style,
+            surfaceRole: .home
+        )
+        heroStage(style: style, heroHeight: heroHeight, extendsArtwork: extendsArtwork)
         .frame(height: heroHeight)
         .background {
             if isRunningOnMac {
@@ -2183,6 +2258,11 @@ struct PlozziOSHomeHeroCarousel: View {
                     .offset(y: 10)
             }
         }
+    }
+
+    @ViewBuilder
+    private var heroPointerContent: some View {
+        heroPresentationContent
         .onContinuousHover { phase in
             guard isRunningOnMac, isActive, autoAdvance, items.count > 1 else { return }
             let now = Date()
@@ -2254,6 +2334,11 @@ struct PlozziOSHomeHeroCarousel: View {
             dwellTrailerSeconds = 0
             dwellItemID = seated
         }
+    }
+
+    @ViewBuilder
+    private var heroTimerContent: some View {
+        heroPointerContent
         .task(
             id: PlozziOSHeroTimerID(
                 itemIDs: items.map(\.id),
@@ -2314,6 +2399,11 @@ struct PlozziOSHomeHeroCarousel: View {
         .onChange(of: PlozziOSHeroPinnedIDs(selectedItemID, swipeTarget?.id), initial: true) { _, pinned in
             onPinnedItemsChanged(pinned.ids)
         }
+    }
+
+    @ViewBuilder
+    private var heroLifecycleContent: some View {
+        heroTimerContent
         .task(id: currentItem.map { resolutionKey(for: $0) }) {
             guard let currentItem else { return }
             if await resolveLibraryPlayableTogether(for: currentItem) { return }
