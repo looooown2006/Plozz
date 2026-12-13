@@ -1,30 +1,48 @@
 #if os(iOS)
 import CoreModels
 import CoreUI
+import FeaturePersonalMedia
+import MediaTransportCloudDrive
+import MediaTransportLocal
+import ProviderFnOS
 import SwiftUI
 
-/// iOS/iPadOS first-run onboarding — mirrors the tvOS entry: the branded Plozz
-/// logo + "Free forever and open source." tagline, a direct provider chooser
-/// and a "Set up from another device" button.
+/// iOS/iPadOS first-run onboarding: surfaces cloud drives (Quark / Baidu / 123 / Local / fnOS),
+/// built-in Pan search, and a direct Skip entry right at the top, while keeping Emby/Jellyfin/Plex
+/// and device-to-device pairing cleanly accessible below.
 @MainActor
 struct PlozziOSOnboardingView: View {
     @Environment(\.themePalette) private var palette
     let appModel: PlozziOSAppModel
+    let onEnterPersonalMedia: (_ openPanSearch: Bool) -> Void
     @State private var addProvider: OnboardingProvider?
     @State private var showReceive = false
     @State private var showAddShare = false
+    @State private var showAddNetworkStorage = false
+    @State private var directCloudProvider: CloudDriveProvider?
+    @State private var showMediaServers = false
+
+    init(
+        appModel: PlozziOSAppModel,
+        onEnterPersonalMedia: @escaping (_ openPanSearch: Bool) -> Void = { _ in }
+    ) {
+        self.appModel = appModel
+        self.onEnterPersonalMedia = onEnterPersonalMedia
+    }
 
     var body: some View {
         ZStack {
             AppBackground(palette: palette)
             GeometryReader { geo in
                 ScrollView {
-                    VStack(spacing: 32) {
-                        Spacer(minLength: geo.size.height * (AppReleaseChannel.current.isBeta ? 0.02 : 0.08))
+                    VStack(spacing: 24) {
+                        Spacer(minLength: geo.size.height * (AppReleaseChannel.current.isBeta ? 0.02 : 0.05))
                         header
-                        providerList
+                        cloudDriveQuickSection
+                        skipButton
+                        mediaServersDisclosure
                         receiveButton
-                        Spacer(minLength: 32)
+                        Spacer(minLength: 28)
                     }
                     .frame(maxWidth: 640)
                     .frame(maxWidth: .infinity)
@@ -42,41 +60,189 @@ struct PlozziOSOnboardingView: View {
         .plozzFullScreenCover(isPresented: $showAddShare) {
             PlozziOSUnifiedAddShareView(appModel: appModel)
         }
+        .sheet(item: $directCloudProvider) { provider in
+            NavigationStack {
+                CloudDriveSignInSheet(provider: provider) { _ in
+                    onEnterPersonalMedia(false)
+                }
+            }
+        }
+        .sheet(isPresented: $showAddNetworkStorage, onDismiss: {
+            Task {
+                async let clouds = CloudDriveAccountStore.shared.accounts()
+                async let locals = LocalMediaSourceStore.shared.sources()
+                async let fnos = FnOSAccountStore.shared.accounts()
+                let (c, l, f) = await (clouds, locals, fnos)
+                if !c.isEmpty || !l.isEmpty || !f.isEmpty {
+                    onEnterPersonalMedia(false)
+                }
+            }
+        }) {
+            NavigationStack {
+                AddNetworkStorageView(
+                    onSelectNativeShare: {
+                        showAddNetworkStorage = false
+                        showAddShare = true
+                    },
+                    onSelectNativeServer: {
+                        showAddNetworkStorage = false
+                        showMediaServers = true
+                    }
+                )
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("完成") { showAddNetworkStorage = false }
+                    }
+                }
+            }
+        }
     }
 
     private var header: some View {
-        VStack(spacing: 14) {
+        VStack(spacing: 12) {
             PlozzBrandArtwork(.neutral)
-                .frame(width: 88, height: 88)
+                .frame(width: 80, height: 80)
             PlozzBrandArtwork(.wordmark)
-                .frame(height: 38)
+                .frame(height: 34)
                 .foregroundStyle(palette.primaryText)
-            Text("Free forever and open source.")
+            Text("网盘直连 · 本地媒体 · 全网搜盘")
                 .font(.subheadline)
                 .foregroundStyle(palette.secondaryText)
         }
     }
 
-    private var providerList: some View {
-        ServerProviderChoices { provider in
-            if provider == .mediaShare {
-                showAddShare = true
-            } else {
-                addProvider = OnboardingProvider(kind: provider)
+    private var cloudDriveQuickSection: some View {
+        VStack(spacing: 10) {
+            cloudActionButton(
+                title: "夸克网盘",
+                subtitle: "扫码 / Cookie 登录，支持一键转存播放",
+                systemImage: "cloud.bolt.fill",
+                prominent: true
+            ) {
+                directCloudProvider = .quarkPan
             }
+
+            cloudActionButton(
+                title: "百度网盘",
+                subtitle: "连接百度网盘直连播放",
+                systemImage: "cloud.fill",
+                prominent: false
+            ) {
+                directCloudProvider = .baiduPan
+            }
+
+            HStack(spacing: 10) {
+                Button {
+                    directCloudProvider = .cloud123
+                } label: {
+                    Label("123 云盘", systemImage: "externaldrive.badge.icloud")
+                        .font(.subheadline.weight(.medium))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 12)
+                }
+                .buttonStyle(.bordered)
+                .tint(palette.primaryText)
+
+                Button {
+                    showAddNetworkStorage = true
+                } label: {
+                    Label("更多网盘 / 本机", systemImage: "folder.badge.plus")
+                        .font(.subheadline.weight(.medium))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 12)
+                }
+                .buttonStyle(.bordered)
+                .tint(palette.primaryText)
+            }
+
+            Button {
+                onEnterPersonalMedia(true)
+            } label: {
+                Label("全网搜盘", systemImage: "sparkle.magnifyingglass")
+                    .plozzPageActionLabel()
+            }
+            .plozzPageActionButton(role: .secondary)
+            .controlSize(.large)
+            .tint(palette.accent)
         }
+    }
+
+    private func cloudActionButton(
+        title: String,
+        subtitle: String,
+        systemImage: String,
+        prominent: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 14) {
+                Image(systemName: systemImage)
+                    .font(.title3)
+                    .frame(width: 28)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.headline)
+                    Text(subtitle)
+                        .font(.caption)
+                        .opacity(0.8)
+                }
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .opacity(0.6)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .buttonStyle(.borderedProminent)
+        .tint(prominent ? palette.accent : palette.primaryText.opacity(0.14))
+        .foregroundStyle(prominent ? Color.white : palette.primaryText)
+    }
+
+    private var skipButton: some View {
+        Button {
+            onEnterPersonalMedia(false)
+        } label: {
+            Text("跳过，直接进入")
+                .font(.subheadline.weight(.semibold))
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 10)
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(palette.accent)
+    }
+
+    private var mediaServersDisclosure: some View {
+        DisclosureGroup(isExpanded: $showMediaServers) {
+            ServerProviderChoices { provider in
+                if provider == .mediaShare {
+                    showAddShare = true
+                } else {
+                    addProvider = OnboardingProvider(kind: provider)
+                }
+            }
+            .padding(.top, 12)
+        } label: {
+            Label("媒体服务器与局域网（Emby / Jellyfin / Plex / SMB）", systemImage: "server.rack")
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(palette.primaryText)
+        }
+        .tint(palette.secondaryText)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .background(palette.primaryText.opacity(0.06), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
 
     private var receiveButton: some View {
         Button {
             showReceive = true
         } label: {
-            Label("Set Up from Another Device", systemImage: "qrcode")
-                .plozzPageActionLabel()
+            Label("从其他设备迁移设置", systemImage: "qrcode")
+                .font(.footnote.weight(.medium))
         }
-        .plozzPageActionButton(role: .secondary)
-        .controlSize(.large)
-        .tint(palette.accent)
+        .buttonStyle(.plain)
+        .foregroundStyle(palette.secondaryText)
     }
 }
 

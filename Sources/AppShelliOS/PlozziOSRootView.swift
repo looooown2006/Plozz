@@ -324,7 +324,15 @@ public struct PlozziOSRootView: View {
     private var appDownloadContent: some View {
         Group {
             if !appModel.canEnterApp {
-                PlozziOSOnboardingView(appModel: appModel)
+                PlozziOSOnboardingView(appModel: appModel) { openPanSearch in
+                    if appModel.enterPersonalMediaMode() {
+                        requestedPersonalTab = .cloudLibrary
+                        if openPanSearch {
+                            panSearchInitialQuery = ""
+                            showingPanSearchSheet = true
+                        }
+                    }
+                }
             } else if showsLaunchProfilePicker || (showingProfileSwitcher && !appModel.allowsHomeContentAccess
                 && !appModel.isAwaitingOtherProfilePIN)
                 || homeEntrance.map({ !$0.matches(appModel) || !appModel.allowsHomeContentAccess }) == true {
@@ -1682,15 +1690,20 @@ struct PlozziOSTabShell: View {
         self.systemColorScheme = systemColorScheme
         let visible = Self.configuredDestinations(appModel: appModel)
         let initial: PlozziOSDestination
-        initial = AppAdmissionNavigation.initialSelection(
-            current: .home,
-            visible: visible,
-            liveTV: .liveTV,
-            fallback: .settings,
-            admission: appModel.admissionContext,
-            hasPendingLiveTVEntry: appModel.pendingStandaloneLiveTVEntry,
-            prefersLiveTV: Self.navigationAvailability(appModel: appModel).prefersLiveTV
-        )
+        if appModel.accountsProviders.accounts.isEmpty,
+           PersonalMediaPreferencesStore.shared.appearance.showLibraryTab {
+            initial = .cloudLibrary
+        } else {
+            initial = AppAdmissionNavigation.initialSelection(
+                current: .home,
+                visible: visible,
+                liveTV: .liveTV,
+                fallback: .settings,
+                admission: appModel.admissionContext,
+                hasPendingLiveTVEntry: appModel.pendingStandaloneLiveTVEntry,
+                prefersLiveTV: Self.navigationAvailability(appModel: appModel).prefersLiveTV
+            )
+        }
         _selectedDestination = State(initialValue: initial)
         _lastContentDestination = State(initialValue: initial)
     }
@@ -2322,7 +2335,7 @@ struct PlozziOSTabShell: View {
         .onChange(of: appModel.pendingStandaloneLiveTVEntry, initial: true) { _, _ in
             consumeStandaloneEntryIfNeeded()
         }
-        .onChange(of: requestedTab) { _, target in
+        .onChange(of: requestedTab, initial: true) { _, target in
             guard let target else { return }
             requestedTab = nil
             openDestination(target)

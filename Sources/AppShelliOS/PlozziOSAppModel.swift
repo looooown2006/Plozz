@@ -1259,6 +1259,18 @@ final class PlozziOSAppModel {
         return appAdmission.enterStandalonePlayback(isAvailable: Self.isStandalonePlaybackAvailable)
     }
 
+    /// Admits the user straight into the main app for cloud drives, local files,
+    /// or Pan search without requiring an Emby/Jellyfin/Plex server first.
+    @discardableResult
+    func enterPersonalMediaMode() -> Bool {
+        guard Self.isStandalonePlaybackAvailable else { return false }
+        if profiles.activeProfile.needsSetup {
+            profiles.finishSetup(for: profiles.activeProfileID)
+        }
+        pendingFirstRunStep = nil
+        return appAdmission.recordStandaloneChoice(isAvailable: Self.isStandalonePlaybackAvailable)
+    }
+
     var crashReportContext: CrashReportContext {
         let info = Bundle.main.infoDictionary
         let version = info?["CFBundleShortVersionString"] as? String ?? "Unknown"
