@@ -295,6 +295,7 @@ public final class PersonalMediaRecordsStore: ObservableObject {
     private let defaults: UserDefaults
     private let storageDirectory: URL?
     private let persistence: PersonalMediaPersistenceActor
+    private var lastHistorySaveAt = Date.distantPast
 
     public init(
         defaults: UserDefaults = .standard,
@@ -441,7 +442,20 @@ public final class PersonalMediaRecordsStore: ObservableObject {
             updated.durationSeconds = durationSeconds
         }
         updated.lastPlayedAt = lastPlayedAt
-        upsertHistory(updated)
+        history[existingIndex] = updated
+        historyByID[id] = updated
+        historySearchCache[id] = Self.historySearchKey(for: updated)
+        for sectionIndex in cachedDaySections.indices {
+            if let itemIndex = cachedDaySections[sectionIndex].items.firstIndex(where: { $0.id == id }) {
+                cachedDaySections[sectionIndex].items[itemIndex] = updated
+                break
+            }
+        }
+        let now = Date()
+        if now.timeIntervalSince(lastHistorySaveAt) >= 0.2 {
+            lastHistorySaveAt = now
+            scheduleSave(history, key: Keys.history, fileName: "records_history.json")
+        }
     }
 
     public func upsertHistory(_ entry: WatchHistoryEntry) {

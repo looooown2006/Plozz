@@ -516,7 +516,7 @@ public struct PanResourceSearchService: Sendable {
     private let perSourceTimeoutSeconds: TimeInterval
 
     private static let broadLinkRegex = PanRegexBox(
-        #"(?:https?://(?:pan\.quark\.cn|drive\.quark\.cn|pan\.baidu\.com|yun\.baidu\.com|(?:www\.)?(?:123pan|123684|123865|123912)\.[a-z]+|(?:www\.)?(?:alipan|aliyundrive)\.com|drive\.uc\.cn|pan\.xunlei\.com|cloud\.189\.cn|(?:caiyun|yun)\.139\.com|(?:115|115cdn|anxia)\.com|mypikpak\.com|drive\.google\.com|1drv\.ms|onedrive\.live\.com|(?:www\.)?dropbox\.com)/[^\s<>\"'\u{3000}\u{FF0C}\u{3002}\u{FF1B}]+|magnet:\?xt=urn:btih:[A-Za-z0-9]+[^\s<>\"']*)"#
+        #"(?:https?://(?:pan\.quark\.cn|drive\.quark\.cn|pan\.baidu\.com|yun\.baidu\.com|(?:www\.)?(?:123pan|123684|123865|123912)\.[a-z]+|(?:www\.)?(?:alipan|aliyundrive)\.com|drive\.uc\.cn|pan\.xunlei\.com|cloud\.189\.cn|(?:caiyun|yun)\.139\.com|(?:115|115cdn|anxia)\.com|mypikpak\.com|drive\.google\.com|1drv\.ms|onedrive\.live\.com|(?:www\.)?dropbox\.com)/[^\s<>\"'\u3000\uFF0C\u3002\uFF1B]+|magnet:\?xt=urn:btih:[A-Za-z0-9]+[^\s<>\"']*)"#
     )
     private static let extractionCodeRegex = PanRegexBox(
         #"(?:提取码|密码|访问码|口令|提取|pwd|code)\s*[:：=]?\s*([A-Za-z0-9]{4,8})"#

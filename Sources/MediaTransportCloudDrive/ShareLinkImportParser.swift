@@ -67,7 +67,7 @@ private final class ShareLinkRegexBox: @unchecked Sendable {
 /// WebDAV URLs with credentials, and `plozz://` cloud deep links into structured import configurations.
 public enum ShareLinkImportParser {
     private static let urlRegex = ShareLinkRegexBox(
-        #"(?:https?|davs?|webdavs?|plozz)://[^\s<>\"'\u{3000}\u{FF0C}\u{3002}\u{FF1B}]+"#
+        #"(?:https?|davs?|webdavs?|plozz)://[^\s<>\"'\u3000\uFF0C\u3002\uFF1B]+"#
     )
     private static let extractionCodeRegex = ShareLinkRegexBox(
         #"(?:提取码|密码|访问码|口令|pwd|code)\s*[:：=]?\s*([A-Za-z0-9]{4,8})"#

@@ -64,6 +64,7 @@ public final class ABLoopAndClipsStore: ObservableObject {
 
     private var clipsByMediaID: [String: [MediaClipMarker]] = [:]
     private var lastTriggerAt: Date?
+    private var lastTriggeredPlaybackTime: TimeInterval?
     private let defaults: UserDefaults
     private let persistence: PersonalMediaPersistenceActor
     private let fileURL: URL?
@@ -117,6 +118,7 @@ public final class ABLoopAndClipsStore: ObservableObject {
         }
         currentRepeatCount = 0
         lastTriggerAt = nil
+        lastTriggeredPlaybackTime = nil
     }
 
     public func setPointB(_ seconds: TimeInterval, mediaID: String? = nil) {
@@ -137,6 +139,7 @@ public final class ABLoopAndClipsStore: ObservableObject {
         isLoopEnabled = true
         currentRepeatCount = 0
         lastTriggerAt = nil
+        lastTriggeredPlaybackTime = nil
     }
 
     /// Fine-tunes Point A by `delta` seconds while preserving the minimum 0.25s interval (P076).
@@ -172,11 +175,13 @@ public final class ABLoopAndClipsStore: ObservableObject {
         isLoopEnabled = false
         currentRepeatCount = 0
         lastTriggerAt = nil
+        lastTriggeredPlaybackTime = nil
     }
 
     public func resetRepeatCounter() {
         currentRepeatCount = 0
         lastTriggerAt = nil
+        lastTriggeredPlaybackTime = nil
     }
 
     /// Evaluates current playback position; returns the A-point seek target when B is reached.
@@ -200,10 +205,14 @@ public final class ABLoopAndClipsStore: ObservableObject {
 
         // Prevent duplicate repeat count increments during the same 0.35s seek-settlement window.
         let now = Date()
-        if let last = lastTriggerAt, now.timeIntervalSince(last) < 0.35 {
+        if let last = lastTriggerAt,
+           let lastPosition = lastTriggeredPlaybackTime,
+           now.timeIntervalSince(last) < 0.35,
+           abs(currentTime - lastPosition) < 0.15 {
             return nil
         }
         lastTriggerAt = now
+        lastTriggeredPlaybackTime = currentTime
 
         currentRepeatCount += 1
         if let limit = maxRepeats, limit > 0, currentRepeatCount >= limit {

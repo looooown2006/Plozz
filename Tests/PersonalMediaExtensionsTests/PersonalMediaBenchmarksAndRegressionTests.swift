@@ -632,8 +632,12 @@ final class PersonalMediaBenchmarksAndRegressionTests: XCTestCase {
         // Quick Actions (N19)
         let qa = AppQuickActionsManager()
         let items = qa.buildShortcutItems(continueWatchingTitle: "沙丘2")
-        XCTAssertEqual(items.count, 4)
+        XCTAssertEqual(items.count, 5)
         XCTAssertEqual(items.first?.localizedSubtitle, "沙丘2")
+        XCTAssertEqual(
+            PlozzDeepLinkRouter.parse(URL(string: "plozz://pansearch?q=test")!),
+            .panSearch(query: "test")
+        )
         XCTAssertTrue(qa.handle(actionType: PlozzQuickAction.wifiTransfer.rawValue))
         XCTAssertEqual(qa.consumePendingAction(), .wifiTransfer)
         XCTAssertNil(qa.consumePendingAction())
