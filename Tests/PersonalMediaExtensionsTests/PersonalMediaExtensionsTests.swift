@@ -524,4 +524,22 @@ final class PersonalMediaExtensionsTests: XCTestCase {
         XCTAssertTrue(CloudShareTransferOrchestrator.isPlayableMediaFile("movie.mkv"))
         XCTAssertFalse(CloudShareTransferOrchestrator.isPlayableMediaFile("poster.jpg"))
     }
+
+    func testBaiduCookieAuthAndCloud123WebSessionTokenBuilders() {
+        let baiduCookie = BaiduPanClient.buildCookieTokens(cookieHeader: "BDUSS=abc123; STOKEN=def456")
+        XCTAssertTrue(BaiduPanClient.isWebCookieAuth(baiduCookie))
+        XCTAssertTrue(BaiduPanShareService.hasWebTransferCookies(in: baiduCookie))
+        XCTAssertEqual(baiduCookie.extraHeaders["Cookie"], "BDUSS=abc123; STOKEN=def456")
+
+        let baiduOAuth = CloudDriveTokens(accessToken: "oauth_access_token_xyz")
+        XCTAssertFalse(BaiduPanClient.isWebCookieAuth(baiduOAuth))
+
+        let pan123Web = Cloud123Client.buildWebSessionTokens(bearerToken: "jwt_header.payload.sig", cookieHeader: "sid=1")
+        XCTAssertTrue(Cloud123Client.isWebSessionAuth(pan123Web))
+        XCTAssertEqual(pan123Web.accessToken, "jwt_header.payload.sig")
+        XCTAssertEqual(pan123Web.extraHeaders["Platform"], "web")
+
+        let pan123OpenAPI = CloudDriveTokens(accessToken: "openapi_token")
+        XCTAssertFalse(Cloud123Client.isWebSessionAuth(pan123OpenAPI))
+    }
 }

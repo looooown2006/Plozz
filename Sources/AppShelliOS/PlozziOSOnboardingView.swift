@@ -115,7 +115,7 @@ struct PlozziOSOnboardingView: View {
         VStack(spacing: 10) {
             cloudActionButton(
                 title: "夸克网盘",
-                subtitle: "扫码 / Cookie 登录，支持一键转存播放",
+                subtitle: "一键登录 / 扫码 · 支持转存直看",
                 systemImage: "cloud.bolt.fill",
                 prominent: true
             ) {
@@ -124,7 +124,7 @@ struct PlozziOSOnboardingView: View {
 
             cloudActionButton(
                 title: "百度网盘",
-                subtitle: "连接百度网盘直连播放",
+                subtitle: "网页一键登录 · 免配置直连播放",
                 systemImage: "cloud.fill",
                 prominent: false
             ) {
@@ -196,7 +196,7 @@ struct PlozziOSOnboardingView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .buttonStyle(.borderedProminent)
-        .tint(prominent ? palette.accent : palette.primaryText.opacity(0.14))
+        .tint(prominent ? PersonalMediaButtonTheme.primaryBlue : palette.primaryText.opacity(0.16))
         .foregroundStyle(prominent ? Color.white : palette.primaryText)
     }
 
@@ -210,7 +210,7 @@ struct PlozziOSOnboardingView: View {
                 .padding(.vertical, 10)
         }
         .buttonStyle(.plain)
-        .foregroundStyle(palette.accent)
+        .foregroundStyle(PersonalMediaButtonTheme.primaryBlue)
     }
 
     private var mediaServersDisclosure: some View {

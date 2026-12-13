@@ -201,10 +201,12 @@ public struct AddNetworkStorageView: View {
                 Button {
                     showingQuarkSignIn = true
                 } label: {
-                    Label("扫码 / Cookie 登录", systemImage: "qrcode.viewfinder")
+                    Label("一键登录", systemImage: "bolt.fill")
                         .font(.caption.weight(.semibold))
                 }
                 .buttonStyle(.borderedProminent)
+                .tint(PersonalMediaButtonTheme.primaryBlue)
+                .foregroundStyle(.white)
 
                 Button {
                     showingQuarkShareImport = true
@@ -315,26 +317,46 @@ public struct AddNetworkStorageView: View {
     }
 }
 
-/// Interactive OAuth2 + Manual Token sign-in sheet for Baidu Pan, 123 Pan, Guangya, OneDrive, Google Drive, Dropbox.
+/// Interactive one-tap web login + Cookie/Token + OAuth2 sign-in sheet for Baidu Pan, 123 Pan,
+/// Guangya, OneDrive, Google Drive, and Dropbox.
 public struct CloudDriveSignInSheet: View {
     public let provider: CloudDriveProvider
     public var onConnected: (CloudDriveAccount) -> Void
 
+    private enum LoginMode: String, CaseIterable, Identifiable {
+        case webOneTap = "一键登录"
+        case manualCredential = "Cookie / Token"
+        case openPlatform = "开放平台"
+
+        var id: String { rawValue }
+    }
+
     @Environment(\.dismiss) private var dismiss
     @State private var displayName: String
     @State private var rootPath = "/"
+    @State private var loginMode: LoginMode
+    @State private var showingWebLogin = false
     @State private var clientID = ""
     @State private var clientSecret = ""
     @State private var manualAccessToken = ""
     @State private var manualRefreshToken = ""
-    @State private var useManualToken = false
     @State private var isSubmitting = false
     @State private var errorMessage: String?
+
+    private var supportsBuiltInWebLogin: Bool {
+        CloudDriveWebLoginProfile.profile(for: provider) != nil
+    }
+
+    private var availableModes: [LoginMode] {
+        supportsBuiltInWebLogin ? [.webOneTap, .manualCredential, .openPlatform] : [.openPlatform, .manualCredential]
+    }
 
     public init(provider: CloudDriveProvider, onConnected: @escaping (CloudDriveAccount) -> Void) {
         self.provider = provider
         self.onConnected = onConnected
         _displayName = State(initialValue: provider.displayName)
+        let hasWeb = CloudDriveWebLoginProfile.profile(for: provider) != nil
+        _loginMode = State(initialValue: hasWeb ? .webOneTap : .openPlatform)
     }
 
     public var body: some View {
@@ -357,20 +379,47 @@ public struct CloudDriveSignInSheet: View {
             }
 
             Section("登录方式") {
-                Picker("授权方式", selection: $useManualToken) {
-                    Text(provider == .cloud123 ? "开放平台密钥登录" : "OAuth 网页授权登录").tag(false)
-                    Text("手动填入 Access Token").tag(true)
+                Picker("登录方式", selection: $loginMode) {
+                    ForEach(availableModes) { mode in
+                        Text(mode.rawValue).tag(mode)
+                    }
                 }
                 .pickerStyle(.segmented)
             }
 
-            if useManualToken {
-                Section("Token 凭证") {
-                    SecureField("Access Token", text: $manualAccessToken)
-                    SecureField("Refresh Token（可选）", text: $manualRefreshToken)
+            if loginMode == .webOneTap {
+                Section {
+                    Button {
+                        showingWebLogin = true
+                    } label: {
+                        HStack(spacing: 8) {
+                            Spacer()
+                            Image(systemName: "bolt.fill")
+                            Text("打开\(provider.displayName)一键登录")
+                                .fontWeight(.semibold)
+                            Spacer()
+                        }
+                        .padding(.vertical, 4)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(PersonalMediaButtonTheme.primaryBlue)
+                    .foregroundStyle(.white)
+                } header: {
+                    Text("免配置快捷登录（推荐）")
+                } footer: {
+                    Text(CloudDriveWebLoginProfile.profile(for: provider)?.helperTip ?? "无需填写任何 AppKey，在内置网页完成登录后自动连接。")
+                }
+            } else if loginMode == .manualCredential {
+                Section {
+                    SecureField(provider == .baiduPan ? "粘贴 Cookie（含 BDUSS）或 Access Token" : "Access Token", text: $manualAccessToken)
+                    if provider != .baiduPan {
+                        SecureField("Refresh Token（可选）", text: $manualRefreshToken)
+                    }
+                } header: {
+                    Text(provider == .baiduPan ? "Cookie / Token 凭证" : "Token 凭证")
                 }
             } else {
-                Section("开放平台应用配置（已在 Info.plist 配置时可留空）") {
+                Section("开放平台应用配置（高级）") {
                     TextField("Client ID / AppKey", text: $clientID)
                         #if os(iOS)
                         .textInputAutocapitalization(.never)
@@ -388,28 +437,52 @@ public struct CloudDriveSignInSheet: View {
                 }
             }
 
-            Section {
-                Button {
-                    Task { await signIn() }
-                } label: {
-                    HStack {
-                        Spacer()
-                        if isSubmitting {
-                            ProgressView()
-                        } else {
-                            Text(useManualToken ? "保存并验证连接" : "前往 \(provider.displayName) 登录")
-                                .fontWeight(.semibold)
+            if loginMode != .webOneTap {
+                Section {
+                    Button {
+                        Task { await signIn() }
+                    } label: {
+                        HStack {
+                            Spacer()
+                            if isSubmitting {
+                                ProgressView()
+                            } else {
+                                Text(loginMode == .manualCredential ? "保存并验证连接" : "前往 \(provider.displayName) OAuth 登录")
+                                    .fontWeight(.semibold)
+                            }
+                            Spacer()
                         }
-                        Spacer()
+                        .padding(.vertical, 4)
                     }
+                    .buttonStyle(.borderedProminent)
+                    .tint(PersonalMediaButtonTheme.primaryBlue)
+                    .foregroundStyle(.white)
+                    .disabled(isSubmitting)
                 }
-                .disabled(isSubmitting)
             }
         }
         .navigationTitle("连接 \(provider.displayName)")
+        #if os(iOS)
+        .navigationBarTitleDisplayMode(.inline)
+        #endif
         .toolbar {
             ToolbarItem(placement: .cancellationAction) {
                 Button("取消") { dismiss() }
+            }
+        }
+        .onChange(of: loginMode) { _, _ in
+            errorMessage = nil
+        }
+        .sheet(isPresented: $showingWebLogin) {
+            NavigationStack {
+                CloudDriveWebLoginSheet(
+                    provider: provider,
+                    displayName: displayName,
+                    rootPath: rootPath
+                ) { account in
+                    onConnected(account)
+                    dismiss()
+                }
             }
         }
     }
@@ -421,27 +494,33 @@ public struct CloudDriveSignInSheet: View {
 
         do {
             let tokens: CloudDriveTokens
-            if useManualToken {
+            if loginMode == .manualCredential {
                 let trimmed = manualAccessToken.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !trimmed.isEmpty else {
-                    errorMessage = "请填写 Access Token"
+                    errorMessage = provider == .baiduPan ? "请填写 Cookie（含 BDUSS）或 Access Token" : "请填写 Access Token"
                     return
                 }
-                let trimmedRefresh = manualRefreshToken.trimmingCharacters(in: .whitespacesAndNewlines)
-                tokens = CloudDriveTokens(
-                    accessToken: trimmed,
-                    refreshToken: trimmedRefresh.isEmpty ? nil : trimmedRefresh
-                )
+                if provider == .baiduPan && trimmed.uppercased().contains("BDUSS=") {
+                    tokens = BaiduPanClient.buildCookieTokens(cookieHeader: trimmed)
+                } else {
+                    let trimmedRefresh = manualRefreshToken.trimmingCharacters(in: .whitespacesAndNewlines)
+                    tokens = CloudDriveTokens(
+                        accessToken: trimmed,
+                        refreshToken: trimmedRefresh.isEmpty ? nil : trimmedRefresh
+                    )
+                }
             } else {
                 let resolvedConfig = resolvedOAuthConfig()
                 guard let config = resolvedConfig else {
-                    errorMessage = "请填写 \(provider.displayName) Client ID，或切换为手动 Token 登录"
+                    errorMessage = supportsBuiltInWebLogin
+                        ? "开放平台模式需填写 Client ID，建议切回「一键登录」免配置直接登录。"
+                        : "请填写 \(provider.displayName) Client ID，或切换为手动 Token 登录。"
                     return
                 }
                 let oauth = CloudDriveOAuthClient()
                 if provider == .cloud123 {
                     guard let secret = config.clientSecret, !secret.isEmpty else {
-                        errorMessage = "123 云盘需要填写 Client Secret"
+                        errorMessage = "123 云盘开放平台模式需要填写 Client Secret，建议切回「一键登录」。"
                         return
                     }
                     tokens = try await oauth.requestClientCredentialsToken(

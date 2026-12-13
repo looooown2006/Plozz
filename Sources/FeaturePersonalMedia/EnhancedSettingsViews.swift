@@ -1012,6 +1012,8 @@ public struct LocalLibraryManagerView: View {
                                 editingUnmatched = file
                             }
                             .buttonStyle(.borderedProminent)
+                            .tint(PersonalMediaButtonTheme.primaryBlue)
+                            .foregroundStyle(.white)
                             #if !os(tvOS)
                             .controlSize(.small)
                             #endif

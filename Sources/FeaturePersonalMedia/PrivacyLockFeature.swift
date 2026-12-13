@@ -443,6 +443,8 @@ public struct PrivacyLockOverlayView: View {
                 pinInput = ""
             }
             .buttonStyle(.borderedProminent)
+            .tint(PersonalMediaButtonTheme.primaryBlue)
+            .foregroundStyle(.white)
             .disabled(pinInput.count < 4 || manager.isLockedOut())
         }
     }

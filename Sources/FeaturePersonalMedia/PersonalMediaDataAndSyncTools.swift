@@ -533,6 +533,8 @@ private struct OfflineDownloadTaskRow: View {
                 Button("播放", action: onPlay)
                     .font(.caption)
                     .buttonStyle(.borderedProminent)
+                    .tint(PersonalMediaButtonTheme.primaryBlue)
+                    .foregroundStyle(.white)
             case .cancelled:
                 EmptyView()
             }

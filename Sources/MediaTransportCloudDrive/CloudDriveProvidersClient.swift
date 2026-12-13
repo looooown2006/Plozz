@@ -47,7 +47,40 @@ public struct Cloud123Client: CloudDriveBackendClient, Sendable {
         self.folderTrie = folderTrie
     }
 
+    /// Indicates whether `tokens` uses a 123 Pan Web Bearer session captured from in-app web login.
+    public static func isWebSessionAuth(_ tokens: CloudDriveTokens) -> Bool {
+        tokens.extraHeaders["X-Plozz-Auth-Mode"]?.lowercased() == "web"
+    }
+
+    /// Constructs Web Bearer tokens for 123 Pan (captured from in-app web login, requiring no OpenAPI AppKey).
+    public static func buildWebSessionTokens(bearerToken: String, cookieHeader: String? = nil) -> CloudDriveTokens {
+        var headers: [String: String] = [
+            "X-Plozz-Auth-Mode": "web",
+            "Platform": "web",
+            "App-Version": "3",
+            "Referer": "https://www.123pan.com/"
+        ]
+        if let cookieHeader, !cookieHeader.isEmpty {
+            headers["Cookie"] = cookieHeader
+        }
+        return CloudDriveTokens(
+            accessToken: bearerToken.trimmingCharacters(in: .whitespacesAndNewlines),
+            refreshToken: nil,
+            expiresAt: nil,
+            extraHeaders: headers
+        )
+    }
+
     public func fetchUserDisplayName(tokens: CloudDriveTokens) async throws -> String? {
+        if Self.isWebSessionAuth(tokens) {
+            let url = URL(string: "https://www.123pan.com/b/api/user/info")!
+            let json = try await getJSON(url: url, tokens: tokens)
+            let data = json["data"] as? [String: Any]
+            return (data?["Nickname"] as? String)
+                ?? (data?["nickname"] as? String)
+                ?? (data?["Passport"] as? String)
+                ?? (data?["passport"] as? String)
+        }
         let url = URL(string: "https://open-api.123pan.com/api/v1/user/info")!
         let json = try await getJSON(url: url, tokens: tokens)
         let data = json["data"] as? [String: Any]
@@ -101,18 +134,54 @@ public struct Cloud123Client: CloudDriveBackendClient, Sendable {
             guard entry.kind == .file, let fileID = entry.stableFileID else {
                 throw MediaTransportError.transport(code: 404)
             }
-            var comps = URLComponents(string: "https://open-api.123pan.com/api/v1/file/download_info")!
-            comps.queryItems = [URLQueryItem(name: "fileId", value: fileID)]
-            let json = try await self.getJSON(url: comps.url!, tokens: tokens)
-            guard let data = json["data"] as? [String: Any],
-                  let downloadURLString = data["downloadUrl"] as? String else {
-                throw MediaTransportError.protocolViolation(reason: "123 Pan downloadUrl missing")
+            let downloadURLString: String
+            if Self.isWebSessionAuth(tokens) {
+                let url = URL(string: "https://www.123pan.com/b/api/file/download_info")!
+                var request = URLRequest(url: url)
+                request.httpMethod = "POST"
+                request.timeoutInterval = 15
+                applyExtraHeaders(tokens, to: &request)
+                request.setValue("Bearer \(tokens.accessToken)", forHTTPHeaderField: "Authorization")
+                request.setValue("application/json;charset=UTF-8", forHTTPHeaderField: "Content-Type")
+                request.setValue("web", forHTTPHeaderField: "Platform")
+                request.setValue("3", forHTTPHeaderField: "App-Version")
+                let body: [String: Any] = [
+                    "driveId": 0,
+                    "fileId": Int64(fileID) ?? 0,
+                    "fileName": entry.name,
+                    "size": entry.size ?? 0,
+                    "etag": (entry.strongETag ?? "").trimmingCharacters(in: CharacterSet(charactersIn: "\""))
+                ]
+                request.httpBody = try JSONSerialization.data(withJSONObject: body)
+                let (json, _) = try await CloudDriveHTTPExecutor.performJSON(
+                    request: request,
+                    session: self.session,
+                    providerName: "123 Pan",
+                    retryPolicy: self.retryPolicy
+                )
+                guard let data = json["data"] as? [String: Any],
+                      let dl = (data["DownloadUrl"] as? String) ?? (data["downloadUrl"] as? String),
+                      !dl.isEmpty else {
+                    throw MediaTransportError.protocolViolation(reason: "123 Pan web DownloadUrl missing")
+                }
+                downloadURLString = dl
+            } else {
+                var comps = URLComponents(string: "https://open-api.123pan.com/api/v1/file/download_info")!
+                comps.queryItems = [URLQueryItem(name: "fileId", value: fileID)]
+                let json = try await self.getJSON(url: comps.url!, tokens: tokens)
+                guard let data = json["data"] as? [String: Any],
+                      let dl = data["downloadUrl"] as? String else {
+                    throw MediaTransportError.protocolViolation(reason: "123 Pan downloadUrl missing")
+                }
+                downloadURLString = dl
             }
             let downloadURL = try CloudDriveURLValidator.validateDownloadURL(downloadURLString, provider: "123 Pan")
+            var headers = tokens.extraHeaders
+            headers.removeValue(forKey: "X-Plozz-Auth-Mode")
             return CloudDriveDownloadDescriptor(
                 url: downloadURL,
                 byteSize: entry.size ?? 0,
-                headers: tokens.extraHeaders,
+                headers: headers,
                 expiresAt: Date().addingTimeInterval(3000),
                 etag: entry.strongETag
             )
@@ -190,33 +259,52 @@ public struct Cloud123Client: CloudDriveBackendClient, Sendable {
         var seenCursors: Set<Int64> = []
         let cleanBase = baseRelativePath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
 
+        let webMode = Self.isWebSessionAuth(tokens)
+        var page = 1
         for _ in 0..<200 {
             try Task.checkCancellation()
-            var comps = URLComponents(string: "https://open-api.123pan.com/api/v2/file/list")!
-            var items = [
-                URLQueryItem(name: "parentFileId", value: parentID),
-                URLQueryItem(name: "limit", value: "100")
-            ]
-            if let lastFileId, lastFileId > 0 {
-                items.append(URLQueryItem(name: "lastFileId", value: String(lastFileId)))
+            let json: [String: Any]
+            if webMode {
+                var comps = URLComponents(string: "https://www.123pan.com/b/api/file/list/new")!
+                comps.queryItems = [
+                    URLQueryItem(name: "driveId", value: "0"),
+                    URLQueryItem(name: "limit", value: "100"),
+                    URLQueryItem(name: "Page", value: String(page)),
+                    URLQueryItem(name: "orderBy", value: "file_name"),
+                    URLQueryItem(name: "orderDirection", value: "asc"),
+                    URLQueryItem(name: "trashed", value: "false"),
+                    URLQueryItem(name: "parentFileId", value: parentID)
+                ]
+                json = try await getJSON(url: comps.url!, tokens: tokens)
+            } else {
+                var comps = URLComponents(string: "https://open-api.123pan.com/api/v2/file/list")!
+                var items = [
+                    URLQueryItem(name: "parentFileId", value: parentID),
+                    URLQueryItem(name: "limit", value: "100")
+                ]
+                if let lastFileId, lastFileId > 0 {
+                    items.append(URLQueryItem(name: "lastFileId", value: String(lastFileId)))
+                }
+                comps.queryItems = items
+                json = try await getJSON(url: comps.url!, tokens: tokens)
             }
-            comps.queryItems = items
-
-            let json = try await getJSON(url: comps.url!, tokens: tokens)
             let data = json["data"] as? [String: Any]
-            let list = (data?["fileList"] as? [[String: Any]]) ?? []
+            let list = (data?["fileList"] as? [[String: Any]])
+                ?? (data?["InfoList"] as? [[String: Any]])
+                ?? []
 
             for item in list {
-                guard let name = item["filename"] as? String, !name.isEmpty else { continue }
-                let trashed = (item["trashed"] as? NSNumber)?.intValue ?? 0
+                guard let name = (item["filename"] as? String) ?? (item["FileName"] as? String), !name.isEmpty else { continue }
+                let trashed = (item["trashed"] as? NSNumber)?.intValue ?? ((item["Trashed"] as? NSNumber)?.intValue ?? 0)
                 if trashed != 0 { continue }
-                let isDir = ((item["type"] as? NSNumber)?.intValue ?? 0) == 1
+                let isDir = ((item["type"] as? NSNumber)?.intValue ?? ((item["Type"] as? NSNumber)?.intValue ?? 0)) == 1
                 let rel = cleanBase.isEmpty ? name : "\(cleanBase)/\(name)"
-                let size = isDir ? nil : (item["size"] as? NSNumber)?.int64Value
-                let fileID = (item["fileId"] as? NSNumber).map { String($0.int64Value) }
-                let rawETag = (item["etag"] as? String)?.trimmingCharacters(in: CharacterSet(charactersIn: "\" "))
+                let size = isDir ? nil : ((item["size"] as? NSNumber)?.int64Value ?? (item["Size"] as? NSNumber)?.int64Value)
+                let fileID = ((item["fileId"] as? NSNumber) ?? (item["FileId"] as? NSNumber)).map { String($0.int64Value) }
+                let rawETag = ((item["etag"] as? String) ?? (item["Etag"] as? String))?
+                    .trimmingCharacters(in: CharacterSet(charactersIn: "\" "))
                 let etag = rawETag.flatMap { $0.isEmpty ? nil : "\"\($0)\"" }
-                let mtime = parseProviderISO8601Date(item["updateAt"] as? String)
+                let mtime = parseProviderISO8601Date((item["updateAt"] as? String) ?? (item["UpdateAt"] as? String))
                 if isDir, let fileID, !fileID.isEmpty {
                     discoveredFolders.append((name: name, folderID: fileID))
                 }
@@ -232,11 +320,19 @@ public struct Cloud123Client: CloudDriveBackendClient, Sendable {
                 }
             }
 
-            let nextCursor = (data?["lastFileId"] as? NSNumber)?.int64Value ?? -1
-            if nextCursor <= 0 || list.isEmpty || !seenCursors.insert(nextCursor).inserted {
-                break
+            if webMode {
+                let nextVal = (data?["Next"] as? String) ?? "-1"
+                if nextVal == "-1" || list.count < 100 {
+                    break
+                }
+                page += 1
+            } else {
+                let nextCursor = (data?["lastFileId"] as? NSNumber)?.int64Value ?? -1
+                if nextCursor <= 0 || list.isEmpty || !seenCursors.insert(nextCursor).inserted {
+                    break
+                }
+                lastFileId = nextCursor
             }
-            lastFileId = nextCursor
         }
         if !discoveredFolders.isEmpty {
             await folderTrie.populateChildren(
@@ -252,8 +348,14 @@ public struct Cloud123Client: CloudDriveBackendClient, Sendable {
         var request = URLRequest(url: url)
         request.timeoutInterval = 15
         applyExtraHeaders(tokens, to: &request)
+        request.setValue(nil, forHTTPHeaderField: "X-Plozz-Auth-Mode")
         request.setValue("Bearer \(tokens.accessToken)", forHTTPHeaderField: "Authorization")
-        request.setValue("1", forHTTPHeaderField: "Platform")
+        if Self.isWebSessionAuth(tokens) {
+            request.setValue("web", forHTTPHeaderField: "Platform")
+            request.setValue("3", forHTTPHeaderField: "App-Version")
+        } else {
+            request.setValue("1", forHTTPHeaderField: "Platform")
+        }
         let (json, _) = try await CloudDriveHTTPExecutor.performJSON(
             request: request,
             session: session,

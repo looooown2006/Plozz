@@ -877,6 +877,8 @@ public struct DirectMediaPlayerSheet: View {
                 controller.retryCurrentItem()
             }
             .buttonStyle(.borderedProminent)
+            .tint(PersonalMediaButtonTheme.primaryBlue)
+            .foregroundStyle(.white)
         }
         .padding(24)
         .background(.black.opacity(0.75), in: RoundedRectangle(cornerRadius: 16, style: .continuous))

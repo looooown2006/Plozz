@@ -46,8 +46,37 @@ public struct BaiduPanClient: CloudDriveBackendClient, Sendable {
     private let resolveCoalescer = CloudDriveRequestCoalescer<String, CloudDriveDownloadDescriptor>()
 
     public static let requiredUserAgent = "pan.baidu.com"
+    public static let webBrowserUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
     public static let defaultReferer = "https://pan.baidu.com/disk/home"
     private static let maxPaginationPages = 200
+
+    /// Indicates whether `tokens` uses Web Cookie authentication (`BDUSS`/`STOKEN`) captured from in-app web login.
+    public static func isWebCookieAuth(_ tokens: CloudDriveTokens) -> Bool {
+        if tokens.extraHeaders["X-Plozz-Auth-Mode"]?.lowercased() == "cookie" {
+            return true
+        }
+        let hasCookie = BaiduPanShareService.hasWebTransferCookies(in: tokens)
+        if hasCookie && (tokens.accessToken.isEmpty || tokens.accessToken.uppercased().contains("BDUSS=")) {
+            return true
+        }
+        return false
+    }
+
+    /// Constructs canonical Web Cookie tokens for Baidu Pan (works for listing, streaming, folder creation, and share transfer).
+    public static func buildCookieTokens(cookieHeader: String) -> CloudDriveTokens {
+        let trimmed = cookieHeader.trimmingCharacters(in: .whitespacesAndNewlines)
+        return CloudDriveTokens(
+            accessToken: trimmed,
+            refreshToken: nil,
+            expiresAt: nil,
+            extraHeaders: [
+                "Cookie": trimmed,
+                "Referer": defaultReferer,
+                "User-Agent": webBrowserUserAgent,
+                "X-Plozz-Auth-Mode": "cookie"
+            ]
+        )
+    }
 
     public init(
         session: URLSession = CloudDriveHTTPPool.shared.apiSession,
@@ -58,12 +87,50 @@ public struct BaiduPanClient: CloudDriveBackendClient, Sendable {
     }
 
     public func fetchUserDisplayName(tokens: CloudDriveTokens) async throws -> String? {
+        if Self.isWebCookieAuth(tokens) {
+            let url = URL(string: "https://pan.baidu.com/api/loginStatus?clienttype=0&app_id=250528&web=1&channel=chunlei")!
+            let json = try await performGETJSON(url: url, tokens: tokens, useWebUA: true)
+            try checkBaiduErrno(json)
+            if let info = json["login_info"] as? [String: Any] {
+                if let username = info["username"] as? String, !username.isEmpty { return username }
+                if let uk = (info["uk"] as? NSNumber)?.stringValue, !uk.isEmpty { return "百度用户 \(uk)" }
+            }
+            return nil
+        }
         let info = try await fetchUserInfoJSON(tokens: tokens)
         return (info["netdisk_name"] as? String) ?? (info["baidu_name"] as? String)
     }
 
     /// Fetches storage quota (total/used/free) and VIP speed tier (`free` / `vip` / `svip`) in parallel (P01).
     public func fetchQuotaAndVIPInfo(tokens: CloudDriveTokens) async throws -> BaiduPanQuotaInfo {
+        if Self.isWebCookieAuth(tokens) {
+            let statusURL = URL(string: "https://pan.baidu.com/api/loginStatus?clienttype=0&app_id=250528&web=1&channel=chunlei")!
+            let quotaURL = URL(string: "https://pan.baidu.com/api/quota?checkfree=1&checkexpire=1&channel=chunlei&web=1&app_id=250528&clienttype=0")!
+            async let statusTask = performGETJSON(url: statusURL, tokens: tokens, useWebUA: true)
+            async let quotaTask = performGETJSON(url: quotaURL, tokens: tokens, useWebUA: true)
+            let (statusJSON, quota) = try await (statusTask, quotaTask)
+            try checkBaiduErrno(statusJSON)
+            try checkBaiduErrno(quota)
+
+            let info = statusJSON["login_info"] as? [String: Any]
+            let vipRaw = (info?["vip_type"] as? NSNumber)?.intValue ?? 0
+            let vipTier = BaiduPanVIPTier(rawValue: vipRaw) ?? (vipRaw >= 2 ? .svip : (vipRaw == 1 ? .vip : .free))
+            let total = (quota["total"] as? NSNumber)?.int64Value ?? 0
+            let used = (quota["used"] as? NSNumber)?.int64Value ?? 0
+            let free = (quota["free"] as? NSNumber)?.int64Value ?? max(0, total - used)
+            let expired = ((quota["expire"] as? NSNumber)?.intValue ?? 0) != 0
+            let userName = info?["username"] as? String
+
+            return BaiduPanQuotaInfo(
+                totalBytes: total,
+                usedBytes: used,
+                freeBytes: free,
+                vipTier: vipTier,
+                isQuotaExpired: expired,
+                userName: userName
+            )
+        }
+
         async let uinfoDataTask = fetchUserInfoData(tokens: tokens)
         async let quotaDataTask = fetchQuotaData(tokens: tokens)
         let (uinfoData, quotaData) = try await (uinfoDataTask, quotaDataTask)
@@ -102,23 +169,42 @@ public struct BaiduPanClient: CloudDriveBackendClient, Sendable {
     }
 
     private func performList(fullDir: String, rootPath: String, tokens: CloudDriveTokens) async throws -> [RemoteFileEntry] {
+        let cookieMode = Self.isWebCookieAuth(tokens)
         var start = 0
+        var page = 1
         let pageSize = 1000
         var collected: [RemoteFileEntry] = []
 
         for _ in 0..<Self.maxPaginationPages {
             try Task.checkCancellation()
-            var comps = URLComponents(string: "https://pan.baidu.com/rest/2.0/xpan/file")!
-            comps.queryItems = [
-                URLQueryItem(name: "method", value: "list"),
-                URLQueryItem(name: "dir", value: fullDir),
-                URLQueryItem(name: "order", value: "name"),
-                URLQueryItem(name: "start", value: String(start)),
-                URLQueryItem(name: "limit", value: String(pageSize)),
-                URLQueryItem(name: "access_token", value: tokens.accessToken)
-            ]
-
-            let json = try await performGETJSON(url: comps.url!, tokens: tokens)
+            let json: [String: Any]
+            if cookieMode {
+                var comps = URLComponents(string: "https://pan.baidu.com/api/list")!
+                comps.queryItems = [
+                    URLQueryItem(name: "dir", value: fullDir),
+                    URLQueryItem(name: "order", value: "name"),
+                    URLQueryItem(name: "desc", value: "0"),
+                    URLQueryItem(name: "showempty", value: "0"),
+                    URLQueryItem(name: "web", value: "1"),
+                    URLQueryItem(name: "page", value: String(page)),
+                    URLQueryItem(name: "num", value: String(pageSize)),
+                    URLQueryItem(name: "channel", value: "chunlei"),
+                    URLQueryItem(name: "app_id", value: "250528"),
+                    URLQueryItem(name: "clienttype", value: "0")
+                ]
+                json = try await performGETJSON(url: comps.url!, tokens: tokens, useWebUA: true)
+            } else {
+                var comps = URLComponents(string: "https://pan.baidu.com/rest/2.0/xpan/file")!
+                comps.queryItems = [
+                    URLQueryItem(name: "method", value: "list"),
+                    URLQueryItem(name: "dir", value: fullDir),
+                    URLQueryItem(name: "order", value: "name"),
+                    URLQueryItem(name: "start", value: String(start)),
+                    URLQueryItem(name: "limit", value: String(pageSize)),
+                    URLQueryItem(name: "access_token", value: tokens.accessToken)
+                ]
+                json = try await performGETJSON(url: comps.url!, tokens: tokens)
+            }
             try checkBaiduErrno(json)
 
             let items = (json["list"] as? [[String: Any]]) ?? []
@@ -151,6 +237,7 @@ public struct BaiduPanClient: CloudDriveBackendClient, Sendable {
                 break
             }
             start += pageSize
+            page += 1
         }
 
         return collected
@@ -191,36 +278,61 @@ public struct BaiduPanClient: CloudDriveBackendClient, Sendable {
             throw MediaTransportError.transport(code: 404)
         }
 
-        var comps = URLComponents(string: "https://pan.baidu.com/rest/2.0/xpan/multimedia")!
-        comps.queryItems = [
-            URLQueryItem(name: "method", value: "filemetas"),
-            URLQueryItem(name: "fsids", value: "[\(fsID)]"),
-            URLQueryItem(name: "dlink", value: "1"),
-            URLQueryItem(name: "access_token", value: tokens.accessToken)
-        ]
-
-        let json = try await performGETJSON(url: comps.url!, tokens: tokens)
+        let cookieMode = Self.isWebCookieAuth(tokens)
+        let json: [String: Any]
+        if cookieMode {
+            var comps = URLComponents(string: "https://pan.baidu.com/api/filemetas")!
+            comps.queryItems = [
+                URLQueryItem(name: "fsids", value: "[\(fsID)]"),
+                URLQueryItem(name: "dlink", value: "1"),
+                URLQueryItem(name: "thumb", value: "0"),
+                URLQueryItem(name: "extra", value: "0"),
+                URLQueryItem(name: "needmedia", value: "1"),
+                URLQueryItem(name: "detail", value: "1"),
+                URLQueryItem(name: "channel", value: "chunlei"),
+                URLQueryItem(name: "web", value: "1"),
+                URLQueryItem(name: "app_id", value: "250528"),
+                URLQueryItem(name: "clienttype", value: "0")
+            ]
+            json = try await performGETJSON(url: comps.url!, tokens: tokens, useWebUA: true)
+        } else {
+            var comps = URLComponents(string: "https://pan.baidu.com/rest/2.0/xpan/multimedia")!
+            comps.queryItems = [
+                URLQueryItem(name: "method", value: "filemetas"),
+                URLQueryItem(name: "fsids", value: "[\(fsID)]"),
+                URLQueryItem(name: "dlink", value: "1"),
+                URLQueryItem(name: "access_token", value: tokens.accessToken)
+            ]
+            json = try await performGETJSON(url: comps.url!, tokens: tokens)
+        }
         try checkBaiduErrno(json)
 
-        guard let list = json["list"] as? [[String: Any]],
-              let meta = list.first,
+        let metaList = (json["info"] as? [[String: Any]]) ?? (json["list"] as? [[String: Any]]) ?? []
+        guard let meta = metaList.first,
               let dlink = meta["dlink"] as? String,
               !dlink.isEmpty else {
             throw MediaTransportError.protocolViolation(reason: "Baidu Pan dlink missing")
         }
 
         // Validate dlink scheme/host BEFORE appending access_token to avoid leaking credentials into malformed URLs.
-        _ = try CloudDriveURLValidator.validateDownloadURL(dlink, provider: "Baidu Pan")
-        let finalURLString = Self.appendAccessTokenPreservingSignature(dlink: dlink, accessToken: tokens.accessToken)
-        let finalURL = try CloudDriveURLValidator.validateDownloadURL(finalURLString, provider: "Baidu Pan")
+        let validatedBase = try CloudDriveURLValidator.validateDownloadURL(dlink, provider: "Baidu Pan")
+        let finalURL: URL
+        if cookieMode {
+            finalURL = validatedBase
+        } else {
+            let finalURLString = Self.appendAccessTokenPreservingSignature(dlink: dlink, accessToken: tokens.accessToken)
+            finalURL = try CloudDriveURLValidator.validateDownloadURL(finalURLString, provider: "Baidu Pan")
+        }
 
         let size = (meta["size"] as? NSNumber)?.int64Value ?? entry.size ?? 0
         var headers = tokens.extraHeaders
-        if headers["User-Agent"] == nil || headers["User-Agent"]?.isEmpty == true {
-            headers["User-Agent"] = Self.requiredUserAgent
-        }
+        headers.removeValue(forKey: "X-Plozz-Auth-Mode")
+        headers["User-Agent"] = Self.requiredUserAgent
         if headers["Referer"] == nil || headers["Referer"]?.isEmpty == true {
             headers["Referer"] = Self.defaultReferer
+        }
+        if cookieMode && headers["Cookie"] == nil && tokens.accessToken.uppercased().contains("BDUSS=") {
+            headers["Cookie"] = tokens.accessToken
         }
 
         let expiresAt = Self.inferDLinkExpiry(from: finalURL)
@@ -262,14 +374,16 @@ public struct BaiduPanClient: CloudDriveBackendClient, Sendable {
         return json
     }
 
-    private func performGETData(url: URL, tokens: CloudDriveTokens) async throws -> Data {
+    private func performGETData(url: URL, tokens: CloudDriveTokens, useWebUA: Bool = false) async throws -> Data {
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
         request.timeoutInterval = 15
-        for (key, value) in tokens.extraHeaders {
+        for (key, value) in tokens.extraHeaders where key != "X-Plozz-Auth-Mode" {
             request.setValue(value, forHTTPHeaderField: key)
         }
-        if request.value(forHTTPHeaderField: "User-Agent")?.isEmpty != false {
+        if useWebUA {
+            request.setValue(Self.webBrowserUserAgent, forHTTPHeaderField: "User-Agent")
+        } else if request.value(forHTTPHeaderField: "User-Agent")?.isEmpty != false {
             request.setValue(Self.requiredUserAgent, forHTTPHeaderField: "User-Agent")
         }
         if request.value(forHTTPHeaderField: "Referer")?.isEmpty != false {
@@ -284,8 +398,8 @@ public struct BaiduPanClient: CloudDriveBackendClient, Sendable {
         return data
     }
 
-    private func performGETJSON(url: URL, tokens: CloudDriveTokens) async throws -> [String: Any] {
-        let data = try await performGETData(url: url, tokens: tokens)
+    private func performGETJSON(url: URL, tokens: CloudDriveTokens, useWebUA: Bool = false) async throws -> [String: Any] {
+        let data = try await performGETData(url: url, tokens: tokens, useWebUA: useWebUA)
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw MediaTransportError.protocolViolation(reason: "invalid JSON from Baidu Pan")
         }
@@ -349,31 +463,58 @@ public struct BaiduPanClient: CloudDriveBackendClient, Sendable {
         let newRel = parentRel.isEmpty ? cleanName : "\(parentRel)/\(cleanName)"
         let absPath = normalizedAbsolutePath(rootPath: rootPath, relativePath: newRel)
 
-        var comps = URLComponents(string: "https://pan.baidu.com/rest/2.0/xpan/file")!
-        comps.queryItems = [
-            URLQueryItem(name: "method", value: "create"),
-            URLQueryItem(name: "access_token", value: tokens.accessToken)
-        ]
-        var request = URLRequest(url: comps.url!)
+        let cookieMode = Self.isWebCookieAuth(tokens)
+        let requestURL: URL
+        if cookieMode {
+            var comps = URLComponents(string: "https://pan.baidu.com/api/create")!
+            comps.queryItems = [
+                URLQueryItem(name: "a", value: "commit"),
+                URLQueryItem(name: "channel", value: "chunlei"),
+                URLQueryItem(name: "web", value: "1"),
+                URLQueryItem(name: "app_id", value: "250528"),
+                URLQueryItem(name: "clienttype", value: "0")
+            ]
+            requestURL = comps.url!
+        } else {
+            var comps = URLComponents(string: "https://pan.baidu.com/rest/2.0/xpan/file")!
+            comps.queryItems = [
+                URLQueryItem(name: "method", value: "create"),
+                URLQueryItem(name: "access_token", value: tokens.accessToken)
+            ]
+            requestURL = comps.url!
+        }
+        var request = URLRequest(url: requestURL)
         request.httpMethod = "POST"
         request.timeoutInterval = 15
         request.setValue("application/x-www-form-urlencoded; charset=utf-8", forHTTPHeaderField: "Content-Type")
-        for (key, value) in tokens.extraHeaders {
+        for (key, value) in tokens.extraHeaders where key != "X-Plozz-Auth-Mode" {
             request.setValue(value, forHTTPHeaderField: key)
         }
-        if request.value(forHTTPHeaderField: "User-Agent")?.isEmpty != false {
+        if cookieMode {
+            request.setValue(Self.webBrowserUserAgent, forHTTPHeaderField: "User-Agent")
+        } else if request.value(forHTTPHeaderField: "User-Agent")?.isEmpty != false {
             request.setValue(Self.requiredUserAgent, forHTTPHeaderField: "User-Agent")
         }
         if request.value(forHTTPHeaderField: "Referer")?.isEmpty != false {
             request.setValue(Self.defaultReferer, forHTTPHeaderField: "Referer")
         }
         var bodyComponents = URLComponents()
-        bodyComponents.queryItems = [
-            URLQueryItem(name: "path", value: absPath),
-            URLQueryItem(name: "size", value: "0"),
-            URLQueryItem(name: "isdir", value: "1"),
-            URLQueryItem(name: "rtype", value: "0")
-        ]
+        if cookieMode {
+            bodyComponents.queryItems = [
+                URLQueryItem(name: "path", value: absPath),
+                URLQueryItem(name: "size", value: "0"),
+                URLQueryItem(name: "isdir", value: "1"),
+                URLQueryItem(name: "block_list", value: "[]"),
+                URLQueryItem(name: "rtype", value: "0")
+            ]
+        } else {
+            bodyComponents.queryItems = [
+                URLQueryItem(name: "path", value: absPath),
+                URLQueryItem(name: "size", value: "0"),
+                URLQueryItem(name: "isdir", value: "1"),
+                URLQueryItem(name: "rtype", value: "0")
+            ]
+        }
         request.httpBody = bodyComponents.percentEncodedQuery?.data(using: .utf8)
 
         let (json, _) = try await CloudDriveHTTPExecutor.performJSON(

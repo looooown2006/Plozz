@@ -212,6 +212,8 @@ public struct CloudFolderPickerSheet: View {
                     .fontWeight(.semibold)
             }
             .buttonStyle(.borderedProminent)
+            .tint(PersonalMediaButtonTheme.primaryBlue)
+            .foregroundStyle(.white)
             .disabled(selectedAccount == nil)
         }
         .padding(.horizontal, 16)

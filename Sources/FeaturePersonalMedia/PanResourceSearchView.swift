@@ -226,6 +226,8 @@ public struct PanResourceSearchView: View {
                 }
             }
             .buttonStyle(.borderedProminent)
+            .tint(PersonalMediaButtonTheme.primaryBlue)
+            .foregroundStyle(.white)
             .disabled(isSearching || queryText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
         .padding(.horizontal, 14)
@@ -261,7 +263,7 @@ public struct PanResourceSearchView: View {
                 .padding(.horizontal, 11)
                 .padding(.vertical, 6)
                 .background(
-                    isSelected ? Color.accentColor : Color.secondary.opacity(0.14),
+                    isSelected ? PersonalMediaButtonTheme.primaryBlue : Color.secondary.opacity(0.14),
                     in: Capsule()
                 )
                 .foregroundStyle(isSelected ? Color.white : Color.primary)
@@ -287,6 +289,8 @@ public struct PanResourceSearchView: View {
                                 )
                             }
                             .buttonStyle(.borderedProminent)
+                            .tint(PersonalMediaButtonTheme.primaryBlue)
+                            .foregroundStyle(.white)
                             .controlSize(.small)
                         }
                     }
@@ -782,6 +786,8 @@ private struct PanResourceResultRow: View {
                         .font(.caption.weight(.semibold))
                 }
                 .buttonStyle(.borderedProminent)
+                .tint(PersonalMediaButtonTheme.primaryBlue)
+                .foregroundStyle(.white)
                 .controlSize(.small)
                 .disabled(isBusy)
 
@@ -814,6 +820,8 @@ private struct PanResourceResultRow: View {
                         .font(.caption.weight(.semibold))
                 }
                 .buttonStyle(.borderedProminent)
+                .tint(PersonalMediaButtonTheme.primaryBlue)
+                .foregroundStyle(.white)
                 .controlSize(.small)
 
                 Button {

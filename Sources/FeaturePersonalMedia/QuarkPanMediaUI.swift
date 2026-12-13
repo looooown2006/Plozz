@@ -20,14 +20,17 @@ public struct QuarkPanSignInSheet: View {
     public var onConnected: (CloudDriveAccount) -> Void
 
     private enum AuthTab: String, CaseIterable, Identifiable {
+        case webOneTap = "一键登录"
         case qrCode = "扫码登录"
-        case cookie = "Cookie 登录"
+        case cookie = "Cookie"
 
         var id: String { rawValue }
     }
 
     @Environment(\.dismiss) private var dismiss
-    @State private var authTab: AuthTab = .qrCode
+    @Environment(\.openURL) private var openURL
+    @State private var authTab: AuthTab = .webOneTap
+    @State private var showingWebLogin = false
     @State private var displayName = "夸克网盘"
     @State private var rootPath = "/"
     @State private var cookieInput = ""
@@ -48,7 +51,9 @@ public struct QuarkPanSignInSheet: View {
         Form {
             basicInfoSection
             authModePickerSection
-            if authTab == .qrCode {
+            if authTab == .webOneTap {
+                webOneTapSection
+            } else if authTab == .qrCode {
                 qrLoginSection
             } else {
                 cookieLoginSection
@@ -97,6 +102,42 @@ public struct QuarkPanSignInSheet: View {
         .onDisappear {
             qrPollTask?.cancel()
             qrPollTask = nil
+        }
+        .sheet(isPresented: $showingWebLogin) {
+            NavigationStack {
+                CloudDriveWebLoginSheet(
+                    provider: .quarkPan,
+                    displayName: displayName,
+                    rootPath: rootPath
+                ) { account in
+                    onConnected(account)
+                    dismiss()
+                }
+            }
+        }
+    }
+
+    private var webOneTapSection: some View {
+        Section {
+            Button {
+                showingWebLogin = true
+            } label: {
+                HStack(spacing: 8) {
+                    Spacer()
+                    Image(systemName: "bolt.fill")
+                    Text("打开夸克网盘一键登录")
+                        .fontWeight(.semibold)
+                    Spacer()
+                }
+                .padding(.vertical, 4)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(PersonalMediaButtonTheme.primaryBlue)
+            .foregroundStyle(.white)
+        } header: {
+            Text("内置网页快捷登录（推荐）")
+        } footer: {
+            Text("支持短信验证码、账号密码或跳转夸克 App 快捷登录，登录完成后自动保存凭证并连接。")
         }
     }
 
@@ -148,7 +189,14 @@ public struct QuarkPanSignInSheet: View {
 
                     #if os(iOS)
                     if let url = qrSession?.qrCodeURL {
-                        Button("复制登录链接") {
+                        Button("跳转夸克 App") {
+                            openURL(url)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(PersonalMediaButtonTheme.primaryBlue)
+                        .foregroundStyle(.white)
+
+                        Button("复制链接") {
                             UIPasteboard.general.string = url.absoluteString
                             statusText = "已复制扫码链接"
                         }
