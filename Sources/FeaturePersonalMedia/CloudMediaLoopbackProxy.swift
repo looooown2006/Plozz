@@ -30,7 +30,9 @@ public final class CloudMediaLoopbackProxy {
             port = try await readyTask.value
             return
         }
-        let listener = try NWListener(using: .tcp, on: .hostPort(host: .ipv4(.loopback), port: .any))
+        let parameters = NWParameters.tcp
+        parameters.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
+        let listener = try NWListener(using: parameters)
         let routes = self.routes
         listener.newConnectionHandler = { connection in
             Self.handle(connection, routes: routes)
@@ -42,7 +44,7 @@ public final class CloudMediaLoopbackProxy {
         do {
             port = try await task.value
             readyTask = nil
-            listener.stateUpdateHandler = { [weak self, weak listener] state in
+            listener.stateUpdateHandler = { [weak self, weak listener] (state: NWListener.State) in
                 guard case .failed = state else { return }
                 Task { @MainActor in
                     guard let self, self.listener === listener else { return }

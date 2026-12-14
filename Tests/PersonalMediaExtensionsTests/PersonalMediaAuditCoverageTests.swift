@@ -336,7 +336,9 @@ private final class LoopbackTestUpstreamServer: @unchecked Sendable {
     }
 
     static func start() async throws -> LoopbackTestUpstreamServer {
-        let listener = try NWListener(using: .tcp, on: .hostPort(host: .ipv4(.loopback), port: .any))
+        let parameters = NWParameters.tcp
+        parameters.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
+        let listener = try NWListener(using: parameters)
         let queue = DispatchQueue(label: "plozz.tests.loopback.upstream.listener")
         let port: UInt16 = try await withCheckedThrowingContinuation { continuation in
             let gate = UpstreamReadyGate(continuation)
