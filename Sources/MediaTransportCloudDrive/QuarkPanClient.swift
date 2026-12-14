@@ -578,7 +578,7 @@ public struct QuarkPanClient: CloudDriveMutableBackendClient, Sendable {
         let videoList = (json["data"] as? [String: Any])?["video_list"]
         let list = videoList as? [[String: Any]] ?? []
         let order = ["4k", "2k", "super", "high", "normal", "low"]
-        let streams = try list.compactMap { item in
+        let streams = try list.compactMap { (item: [String: Any]) throws -> QuarkPanPlayableStream? in
             let info = item["video_info"] as? [String: Any]
             guard let raw = (info?["url"] as? String) ?? (item["url"] as? String), !raw.isEmpty else { return nil }
             let streamURL = try CloudDriveURLValidator.validateDownloadURL(raw, provider: "Quark Pan")
@@ -824,7 +824,7 @@ public struct QuarkPanClient: CloudDriveMutableBackendClient, Sendable {
 
         let data = json["data"] as? [String: Any]
         let list = (data?["list"] as? [[String: Any]]) ?? []
-        return list.compactMap { item in
+        return list.compactMap { (item: [String: Any]) -> QuarkPanRecycleBinEntry? in
             guard let recordID = (item["record_id"] as? String) ?? (item["record_id"] as? NSNumber).map({ String($0.int64Value) }),
                   let fileName = item["file_name"] as? String else {
                 return nil
@@ -1426,7 +1426,7 @@ public struct QuarkPanShareService: Sendable {
 
         let data = json["data"] as? [String: Any]
         let list = (data?["list"] as? [[String: Any]]) ?? []
-        let result = list.compactMap { item in
+        let result = list.compactMap { (item: [String: Any]) -> QuarkPanShareFileItem? in
             guard let fid = (item["fid"] as? String) ?? (item["fid"] as? NSNumber).map({ String($0.int64Value) }),
                   let shareToken = item["share_fid_token"] as? String,
                   let name = item["file_name"] as? String else {
