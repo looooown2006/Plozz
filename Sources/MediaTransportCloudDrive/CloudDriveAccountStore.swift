@@ -9,6 +9,85 @@ private final class SendableUserDefaultsBox: @unchecked Sendable {
     }
 }
 
+public protocol CloudDriveTokenStorage: Sendable {
+    func readTokenData(for accountID: String) -> Data?
+    func writeTokenData(_ data: Data, for accountID: String) throws
+    func deleteTokenData(for accountID: String)
+}
+
+public struct KeychainCloudDriveTokenStorage: CloudDriveTokenStorage {
+    private let service: String
+
+    public init(service: String = "com.thatcube.plozz.clouddrive.tokens") {
+        self.service = service
+    }
+
+    public func readTokenData(for accountID: String) -> Data? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: accountID,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        var result: AnyObject?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        guard status == errSecSuccess, let data = result as? Data else {
+            return nil
+        }
+        return data
+    }
+
+    public func writeTokenData(_ data: Data, for accountID: String) throws {
+        let matchQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: accountID
+        ]
+        let attributesToUpdate: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        ]
+
+        // Atomic update preserves existing token on failure instead of deleting first.
+        let updateStatus = SecItemUpdate(matchQuery as CFDictionary, attributesToUpdate as CFDictionary)
+        if updateStatus == errSecSuccess {
+            return
+        }
+        if updateStatus == errSecItemNotFound {
+            var addQuery = matchQuery
+            addQuery[kSecValueData as String] = data
+            addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
+            guard addStatus == errSecSuccess else {
+                throw NSError(domain: NSOSStatusErrorDomain, code: Int(addStatus))
+            }
+            return
+        }
+        throw NSError(domain: NSOSStatusErrorDomain, code: Int(updateStatus))
+    }
+
+    public func deleteTokenData(for accountID: String) {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: accountID
+        ]
+        SecItemDelete(query as CFDictionary)
+    }
+}
+
+public final class InMemoryCloudDriveTokenStorage: CloudDriveTokenStorage, @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: [String: Data] = [:]
+
+    public init() {}
+
+    public func readTokenData(for accountID: String) -> Data? { lock.withLock { storage[accountID] } }
+    public func writeTokenData(_ data: Data, for accountID: String) throws { lock.withLock { storage[accountID] = data } }
+    public func deleteTokenData(for accountID: String) { lock.withLock { storage.removeValue(forKey: accountID) } }
+}
+
 /// Persists connected cloud drive account metadata and stores OAuth/Cookie tokens in Keychain.
 ///
 /// Keychain writes are atomic (`SecItemUpdate` with `SecItemAdd` fallback) and ordered BEFORE
@@ -17,12 +96,13 @@ public actor CloudDriveAccountStore {
     public static let shared = CloudDriveAccountStore()
 
     private let defaultsBox: SendableUserDefaultsBox
+    private let tokenStorage: any CloudDriveTokenStorage
     private let accountsKey = "plozz.clouddrive.accounts.v1"
     private let activeAccountsKey = "plozz.clouddrive.active_accounts.v1"
-    private let keychainService = "com.thatcube.plozz.clouddrive.tokens"
 
-    public init(defaults: UserDefaults = .standard) {
+    public init(defaults: UserDefaults = .standard, tokenStorage: any CloudDriveTokenStorage = KeychainCloudDriveTokenStorage()) {
         self.defaultsBox = SendableUserDefaultsBox(defaults)
+        self.tokenStorage = tokenStorage
     }
 
     /// Saves an authenticated account while replacing stale duplicates for the same provider/user.
@@ -130,7 +210,7 @@ public actor CloudDriveAccountStore {
         if let encoded = try? JSONEncoder().encode(all) {
             defaultsBox.defaults.set(encoded, forKey: accountsKey)
         }
-        deleteTokens(for: id)
+        tokenStorage.deleteTokenData(for: id)
 
         if let provider = removedProvider {
             var activeMap = loadActiveAccountMap()
@@ -142,24 +222,13 @@ public actor CloudDriveAccountStore {
     }
 
     public func tokens(for accountID: String) -> CloudDriveTokens? {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: keychainService,
-            kSecAttrAccount as String: accountID,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne
-        ]
-        var result: AnyObject?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
-        guard status == errSecSuccess, let data = result as? Data else {
-            return nil
-        }
+        guard let data = tokenStorage.readTokenData(for: accountID) else { return nil }
         return try? JSONDecoder().decode(CloudDriveTokens.self, from: data)
     }
 
     public func saveTokens(_ tokens: CloudDriveTokens, for accountID: String) throws {
         let data = try JSONEncoder().encode(tokens)
-        try writeKeychainTokenData(data, for: accountID)
+        try tokenStorage.writeTokenData(data, for: accountID)
     }
 
     /// Saves refreshed tokens ONLY if `accountID` is still registered, preventing a concurrent
@@ -223,43 +292,6 @@ public actor CloudDriveAccountStore {
         defaultsBox.defaults.set(map, forKey: activeAccountsKey)
     }
 
-    private func writeKeychainTokenData(_ data: Data, for accountID: String) throws {
-        let matchQuery: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: keychainService,
-            kSecAttrAccount as String: accountID
-        ]
-        let attributesToUpdate: [String: Any] = [
-            kSecValueData as String: data,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        ]
-
-        // Atomic update preserves existing token on failure instead of deleting first.
-        let updateStatus = SecItemUpdate(matchQuery as CFDictionary, attributesToUpdate as CFDictionary)
-        if updateStatus == errSecSuccess {
-            return
-        }
-        if updateStatus == errSecItemNotFound {
-            var addQuery = matchQuery
-            addQuery[kSecValueData as String] = data
-            addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-            let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
-            guard addStatus == errSecSuccess else {
-                throw NSError(domain: NSOSStatusErrorDomain, code: Int(addStatus))
-            }
-            return
-        }
-        throw NSError(domain: NSOSStatusErrorDomain, code: Int(updateStatus))
-    }
-
-    private func deleteTokens(for accountID: String) {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: keychainService,
-            kSecAttrAccount as String: accountID
-        ]
-        SecItemDelete(query as CFDictionary)
-    }
 }
 
 /// High-level multi-account switcher & health-aware account selector across all 7 cloud providers (N005).

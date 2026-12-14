@@ -581,7 +581,7 @@ public struct QuarkPanClient: CloudDriveMutableBackendClient, Sendable {
         let streams = try list.compactMap { (item: [String: Any]) throws -> QuarkPanPlayableStream? in
             let info = item["video_info"] as? [String: Any]
             guard let raw = (info?["url"] as? String) ?? (item["url"] as? String), !raw.isEmpty else { return nil }
-            let streamURL = try CloudDriveURLValidator.validateDownloadURL(raw, provider: "Quark Pan")
+            let streamURL = try CloudDriveURLValidator.validateDownloadURL(raw, provider: "Quark Pan", requireHTTPS: true)
             return QuarkPanPlayableStream(resolution: item["resolution"] as? String ?? "normal", url: streamURL, format: item["format"] as? String ?? "", sizeBytes: (item["size"] as? NSNumber)?.int64Value ?? 0)
         }.sorted { order.firstIndex(of: $0.resolution.lowercased()) ?? order.count < order.firstIndex(of: $1.resolution.lowercased()) ?? order.count }
         plozzDebugLog("播放", "夸克转码流解析完成", meta: ["count": String(streams.count)])

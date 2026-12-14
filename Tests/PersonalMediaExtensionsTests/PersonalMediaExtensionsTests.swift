@@ -571,7 +571,7 @@ final class PersonalMediaExtensionsTests: XCTestCase {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
-        let store = CloudDriveAccountStore(defaults: defaults)
+        let store = CloudDriveAccountStore(defaults: defaults, tokenStorage: InMemoryCloudDriveTokenStorage())
         let legacy = CloudDriveAccount(id: "legacy-1", provider: .baiduPan, displayName: "百度网盘", userName: nil)
         try await store.save(account: legacy, tokens: CloudDriveTokens(accessToken: "stale_oauth_only"))
 

@@ -15,10 +15,10 @@ enum CloudDriveCredentialFingerprint {
 
 /// Validates server-returned direct download URLs to ensure only HTTP/HTTPS schemes are fetched (fixes B021).
 enum CloudDriveURLValidator {
-    static func validateDownloadURL(_ raw: String, provider: String) throws -> URL {
+    static func validateDownloadURL(_ raw: String, provider: String, requireHTTPS: Bool = false) throws -> URL {
         guard let url = URL(string: raw),
               let scheme = url.scheme?.lowercased(),
-              (scheme == "https" || scheme == "http"),
+              (requireHTTPS ? scheme == "https" : (scheme == "https" || scheme == "http")),
               let host = url.host,
               !host.isEmpty else {
             throw MediaTransportError.protocolViolation(reason: "invalid \(provider) download URL")

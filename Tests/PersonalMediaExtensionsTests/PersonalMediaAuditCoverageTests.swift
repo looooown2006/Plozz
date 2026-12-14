@@ -16,7 +16,7 @@ final class PersonalMediaAuditCoverageTests: XCTestCase {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
-        let store = CloudDriveAccountStore(defaults: defaults)
+        let store = CloudDriveAccountStore(defaults: defaults, tokenStorage: InMemoryCloudDriveTokenStorage())
         let userA = CloudDriveAccount(id: "baidu-a-\(UUID().uuidString)", provider: .baiduPan, displayName: "百度主号", userName: "Alice")
         let userB = CloudDriveAccount(id: "baidu-b-\(UUID().uuidString)", provider: .baiduPan, displayName: "百度副号", userName: "Bob")
         let brokenSameUser = CloudDriveAccount(id: "baidu-broken-\(UUID().uuidString)", provider: .baiduPan, displayName: "百度主号", userName: "Alice")
@@ -324,15 +324,19 @@ final class PersonalMediaAuditCoverageTests: XCTestCase {
 // MARK: - Ephemeral Loopback Upstream Server
 
 private final class LoopbackTestUpstreamServer: @unchecked Sendable {
-    let port: UInt16
+    private var _port: UInt16 = 0
+    var port: UInt16 { lock.withLock { _port } }
     private let listener: NWListener
     private let queue = DispatchQueue(label: "plozz.tests.loopback.upstream")
     private let lock = NSLock()
     private var headersByPath: [String: [String: String]] = [:]
 
-    private init(listener: NWListener, port: UInt16) {
+    private init(listener: NWListener) {
         self.listener = listener
-        self.port = port
+    }
+
+    private func setPort(_ port: UInt16) {
+        lock.withLock { _port = port }
     }
 
     static func start() async throws -> LoopbackTestUpstreamServer {
@@ -340,12 +344,17 @@ private final class LoopbackTestUpstreamServer: @unchecked Sendable {
         parameters.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
         let listener = try NWListener(using: parameters)
         let queue = DispatchQueue(label: "plozz.tests.loopback.upstream.listener")
+        let server = LoopbackTestUpstreamServer(listener: listener)
+        listener.newConnectionHandler = { [weak server] conn in
+            server?.handle(conn)
+        }
         let port: UInt16 = try await withCheckedThrowingContinuation { continuation in
             let gate = UpstreamReadyGate(continuation)
             listener.stateUpdateHandler = { state in
                 switch state {
                 case .ready:
                     if let p = listener.port, p.rawValue > 0 {
+                        server.setPort(p.rawValue)
                         gate.finish(.success(p.rawValue))
                     } else {
                         gate.finish(.failure(URLError(.cannotOpenFile)))
@@ -360,10 +369,7 @@ private final class LoopbackTestUpstreamServer: @unchecked Sendable {
             }
             listener.start(queue: queue)
         }
-        let server = LoopbackTestUpstreamServer(listener: listener, port: port)
-        listener.newConnectionHandler = { [weak server] conn in
-            server?.handle(conn)
-        }
+        server.setPort(port)
         return server
     }
 
