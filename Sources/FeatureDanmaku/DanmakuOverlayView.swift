@@ -310,7 +310,7 @@ public final class DanmakuRenderCoordinator: @unchecked Sendable {
     private var lastComments: [DanmakuComment]?
     private var lastRuleSet: DanmakuFilterRuleSet?
     private var lastFoldSetting: Bool?
-    private var lastMutedCount: Int = -1
+    private var lastMutedHashes: Set<UInt64> = []
 
     private var filteredScratch = ContiguousArray<DanmakuComment>()
     private var foldedScratch = ContiguousArray<DanmakuComment>()
@@ -363,20 +363,19 @@ public final class DanmakuRenderCoordinator: @unchecked Sendable {
         ruleSet: DanmakuFilterRuleSet,
         foldRepeatedBursts: Bool
     ) {
-        let mutedCount = DanmakuUserMuteStore.shared.count
-        // Exact Equatable comparison ensures same-length text/color/mode edits never hit stale index cache (fixes DM-04).
+        let mutedHashes = DanmakuUserMuteStore.shared.snapshotHashes()
+        // Exact Equatable comparison ensures same-length text/color/mode edits & user mute swaps never hit stale index cache (fixes DM-04).
         if lastComments == comments
             && ruleSet == lastRuleSet
             && foldRepeatedBursts == lastFoldSetting
-            && mutedCount == lastMutedCount {
+            && mutedHashes == lastMutedHashes {
             return
         }
         lastComments = comments
         lastRuleSet = ruleSet
         lastFoldSetting = foldRepeatedBursts
-        lastMutedCount = mutedCount
+        lastMutedHashes = mutedHashes
 
-        let mutedHashes = DanmakuUserMuteStore.shared.snapshotHashes()
         let engine = mutedHashes.isEmpty
             ? DanmakuFilterEngine.cached(for: ruleSet)
             : DanmakuFilterEngine(ruleSet: ruleSet, additionalMutedUserHashes: mutedHashes)
@@ -704,6 +703,25 @@ public final class DanmakuRenderCoordinator: @unchecked Sendable {
         }
     }
 
+    public func clearCachedBuffers() {
+        lock.withLock {
+            _index = .empty
+            lastComments = nil
+            lastRuleSet = nil
+            lastFoldSetting = nil
+            lastMutedHashes = []
+            filteredScratch.removeAll(keepingCapacity: false)
+            foldedScratch.removeAll(keepingCapacity: false)
+            queryScratch.removeAll(keepingCapacity: false)
+            visibleScratch.removeAll(keepingCapacity: false)
+            stableLaneByID.removeAll(keepingCapacity: false)
+            activeIDsThisFrame.removeAll(keepingCapacity: false)
+            drawQueue.removeAll(keepingCapacity: false)
+            lastRenderedTime = nil
+            lastPausedRawTime = nil
+        }
+    }
+
     private func ensureLaneBuffers(count: Int) {
         if scrollLaneRightEdge.count != count {
             scrollLaneRightEdge = ContiguousArray(repeating: -Double.greatestFiniteMagnitude, count: count)
@@ -779,18 +797,28 @@ public struct DanmakuOverlayView: View {
         let snapshotTime = currentTime
         let snapshotPaused = isPaused
         let coord = coordinator
-        if settings.isOverlayActive && !snapshotComments.isEmpty {
-            Canvas { context, size in
-                coord.renderFrame(
-                    in: &context,
-                    size: size,
-                    comments: snapshotComments,
-                    rawTime: snapshotTime,
-                    isPaused: snapshotPaused,
-                    settings: settings
-                )
+        Group {
+            if settings.isOverlayActive && !snapshotComments.isEmpty {
+                Canvas { context, size in
+                    coord.renderFrame(
+                        in: &context,
+                        size: size,
+                        comments: snapshotComments,
+                        rawTime: snapshotTime,
+                        isPaused: snapshotPaused,
+                        settings: settings
+                    )
+                }
+                .allowsHitTesting(false)
+                .onDisappear {
+                    coord.clearCachedBuffers()
+                }
             }
-            .allowsHitTesting(false)
+        }
+        .onChange(of: store.settings.isOverlayActive) { _, active in
+            if !active {
+                coordinator.clearCachedBuffers()
+            }
         }
     }
 }

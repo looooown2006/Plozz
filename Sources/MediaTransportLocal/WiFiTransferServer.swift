@@ -910,6 +910,7 @@ public final class WiFiTransferServer: ObservableObject {
                 state.tempURL = tempURL
             }
         } catch {
+            try? FileManager.default.removeItem(at: tempURL)
             terminateConnection(on: connection, state: state, cancelConnection: false)
             sendHTTP(connection: connection, status: "500 Internal Server Error", contentType: "application/json", body: Data("{\"ok\":false}".utf8))
             return false

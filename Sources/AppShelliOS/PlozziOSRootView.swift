@@ -11,6 +11,7 @@ import FeatureProfiles
 import FeatureSettings
 import FeatureSyncSetup
 import FeaturePersonalMedia
+import MediaTransportCore
 import Foundation
 import SwiftUI
 import UIKit
@@ -56,6 +57,7 @@ public struct PlozziOSRootView: View {
     @State private var directPlayItem: DirectPlaybackItem?
     @State private var showingWiFiTransfer = false
     @State private var showingPersonalAddStorage = false
+    @State private var pendingAddServerAfterPersonalStorage = false
     @State private var showingPanSearchSheet = false
     @State private var panSearchInitialQuery = ""
     @State private var requestedPersonalTab: PlozziOSDestination?
@@ -248,18 +250,28 @@ public struct PlozziOSRootView: View {
                     }
             }
         }
-        .sheet(isPresented: $showingPersonalAddStorage) {
+        .sheet(isPresented: $showingPersonalAddStorage, onDismiss: {
+            if pendingAddServerAfterPersonalStorage {
+                pendingAddServerAfterPersonalStorage = false
+                showAddServer()
+            }
+        }) {
             NavigationStack {
                 AddNetworkStorageView(
                     onSelectNativeShare: {
+                        pendingAddServerAfterPersonalStorage = true
                         showingPersonalAddStorage = false
-                        showAddServer()
                     },
                     onSelectNativeServer: {
+                        pendingAddServerAfterPersonalStorage = true
                         showingPersonalAddStorage = false
-                        showAddServer()
                     }
                 )
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("关闭") { showingPersonalAddStorage = false }
+                    }
+                }
             }
         }
         .onAppear {
@@ -3460,6 +3472,7 @@ private struct PlozziOSHomeLandingView: View {
     let onAddServer: () -> Void
     let onShowSettings: () -> Void
     @State private var showingReceive = false
+    @State private var hasPersonalMediaContent = false
 
     init(
         appModel: PlozziOSAppModel, viewModel: HomeViewModel,
@@ -3472,27 +3485,56 @@ private struct PlozziOSHomeLandingView: View {
     }
 
     var body: some View {
-        if appModel.accounts.isEmpty {
-            PlozziOSHomeEmptyState(
-                hasAccounts: false, onAddSource: onAddServer,
-                onReceiveSetup: { showingReceive = true }, isOfflineMode: appModel.isOfflineMode
-            )
-            .navigationTitle(navigationTitles(NavigationLibraryLayout.homeKey, default: Text("Home")))
-            .toolbarTitleDisplayMode(isOverflowDestination ? .inline : .large)
-            .toolbar {
-                PlozziOSSettingsToolbarItem(action: onShowSettings)
+        Group {
+            if appModel.accounts.isEmpty {
+                Group {
+                    if hasPersonalMediaContent {
+                        PersonalMediaHomeDashboardView(
+                            onAddServer: onAddServer,
+                            onReceiveSetup: { showingReceive = true }
+                        )
+                    } else {
+                        PlozziOSHomeEmptyState(
+                            hasAccounts: false, onAddSource: onAddServer,
+                            onReceiveSetup: { showingReceive = true }, isOfflineMode: appModel.isOfflineMode
+                        )
+                    }
+                }
+                .navigationTitle(navigationTitles(NavigationLibraryLayout.homeKey, default: Text("Home")))
+                .toolbarTitleDisplayMode(isOverflowDestination ? .inline : .large)
+                .toolbar {
+                    PlozziOSSettingsToolbarItem(action: onShowSettings)
+                }
+                .plozzFullScreenCover(isPresented: $showingReceive) {
+                    PlozziOSSyncSetupReceiveView(appModel: appModel) { showingReceive = false }
+                }
+            } else {
+                PlozziOSHomeView(
+                    appModel: appModel,
+                    viewModel: viewModel,
+                    onAddServer: onAddServer,
+                    onShowSettings: onShowSettings
+                )
+                .id(ObjectIdentifier(viewModel))
             }
-            .plozzFullScreenCover(isPresented: $showingReceive) {
-                PlozziOSSyncSetupReceiveView(appModel: appModel) { showingReceive = false }
+        }
+        .task {
+            hasPersonalMediaContent = await PersonalMediaHomeDashboardView.hasAnyContent()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .plozzCloudAccountsDidChange)) { _ in
+            Task {
+                hasPersonalMediaContent = await PersonalMediaHomeDashboardView.hasAnyContent()
             }
-        } else {
-            PlozziOSHomeView(
-                appModel: appModel,
-                viewModel: viewModel,
-                onAddServer: onAddServer,
-                onShowSettings: onShowSettings
-            )
-            .id(ObjectIdentifier(viewModel))
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .plozzPersonalMediaLibraryRefreshRequested)) { _ in
+            Task {
+                hasPersonalMediaContent = await PersonalMediaHomeDashboardView.hasAnyContent()
+            }
+        }
+        .onReceive(PersonalMediaRecordsStore.shared.objectWillChange) { _ in
+            Task {
+                hasPersonalMediaContent = await PersonalMediaHomeDashboardView.hasAnyContent()
+            }
         }
     }
 }

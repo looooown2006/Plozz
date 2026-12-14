@@ -446,6 +446,10 @@ private struct AppleTranslationBridgeModifier: ViewModifier {
                 debounceTask?.cancel()
                 debounceTask = nil
             }
+            .onChange(of: manager.activeCue?.id) { _, _ in
+                lastFailedSourceText = nil
+                scheduleTranslationTrigger(immediate: false)
+            }
             .onChange(of: manager.activeCue?.originalText) { _, _ in
                 lastFailedSourceText = nil
                 scheduleTranslationTrigger(immediate: false)

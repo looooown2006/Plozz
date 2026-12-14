@@ -186,7 +186,6 @@ public struct PersonalMediaSettingsHubView: View {
             }
             NavigationLink {
                 PrivacyLockSettingsView(manager: privacyManager)
-                    .onAppear { onOpenPrivacy() }
             } label: {
                 HStack {
                     Label("隐私保护", systemImage: "lock.shield")
@@ -366,7 +365,7 @@ public struct EnhancedPlaybackSettingsView: View {
                                 .font(.caption.weight(.semibold))
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 6)
-                                .background(isSelected ? Color.accentColor : Color.secondary.opacity(0.14), in: Capsule())
+                                .background(isSelected ? PersonalMediaButtonTheme.primaryBlue : Color.secondary.opacity(0.14), in: Capsule())
                                 .foregroundStyle(isSelected ? .white : .primary)
                         }
                         .buttonStyle(.plain)

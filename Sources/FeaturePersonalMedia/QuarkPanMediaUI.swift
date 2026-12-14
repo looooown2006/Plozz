@@ -42,6 +42,7 @@ public struct QuarkPanSignInSheet: View {
     @State private var qrSession: QuarkPanQRSession?
     @State private var qrStatusLabel = "正在获取二维码…"
     @State private var qrPollTask: Task<Void, Never>?
+    @State private var pendingWebConnectedAccount: CloudDriveAccount?
 
     public init(onConnected: @escaping (CloudDriveAccount) -> Void = { _ in }) {
         self.onConnected = onConnected
@@ -103,15 +104,20 @@ public struct QuarkPanSignInSheet: View {
             qrPollTask?.cancel()
             qrPollTask = nil
         }
-        .sheet(isPresented: $showingWebLogin) {
+        .sheet(isPresented: $showingWebLogin, onDismiss: {
+            if let account = pendingWebConnectedAccount {
+                pendingWebConnectedAccount = nil
+                onConnected(account)
+                dismiss()
+            }
+        }) {
             NavigationStack {
                 CloudDriveWebLoginSheet(
                     provider: .quarkPan,
                     displayName: displayName,
                     rootPath: rootPath
                 ) { account in
-                    onConnected(account)
-                    dismiss()
+                    pendingWebConnectedAccount = account
                 }
             }
         }
@@ -333,6 +339,7 @@ public struct QuarkPanSignInSheet: View {
                 rootPath: trimmedRoot.isEmpty ? "/" : trimmedRoot
             )
             try await CloudDriveAccountStore.shared.save(account: account, tokens: tokens)
+            NotificationCenter.default.post(name: .plozzCloudAccountsDidChange, object: nil)
             statusText = "已连接 \(member.nickname ?? label)（\(member.vipTier.displayName)）"
             onConnected(account)
             dismiss()
@@ -552,7 +559,7 @@ public struct QuarkPanShareImportSheet: View {
                 } label: {
                     HStack {
                         Image(systemName: selectedFIDs.contains(item.fid) ? "checkmark.circle.fill" : "circle")
-                            .foregroundStyle(selectedFIDs.contains(item.fid) ? Color.accentColor : .secondary)
+                            .foregroundStyle(selectedFIDs.contains(item.fid) ? PersonalMediaButtonTheme.primaryBlue : .secondary)
                         Image(systemName: item.isDirectory ? "folder.fill" : "film")
                             .foregroundStyle(.blue)
                         Text(item.fileName)
@@ -859,7 +866,7 @@ public struct StorageQuickSwitcherBar: View {
                             .padding(.horizontal, 12)
                             .padding(.vertical, 7)
                             .background(
-                                isSelected ? Color.accentColor : Color.secondary.opacity(0.14),
+                                isSelected ? PersonalMediaButtonTheme.primaryBlue : Color.secondary.opacity(0.14),
                                 in: Capsule()
                             )
                             .foregroundStyle(isSelected ? .white : .primary)

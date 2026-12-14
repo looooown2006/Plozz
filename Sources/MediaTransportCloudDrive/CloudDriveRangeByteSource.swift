@@ -866,7 +866,7 @@ public final class CloudDriveRangeByteSource: MediaTransportByteSource, @uncheck
             request.setValue(value, forHTTPHeaderField: key)
         }
         request.setValue("bytes=\(start)-\(end)", forHTTPHeaderField: "Range")
-        if let etag = descriptor.etag, etag.hasPrefix("\""), etag.hasSuffix("\"") {
+        if descriptor.sendIfRangeHeader, let etag = descriptor.etag, etag.hasPrefix("\""), etag.hasSuffix("\"") {
             request.setValue(etag, forHTTPHeaderField: "If-Range")
         }
 
@@ -882,13 +882,18 @@ public final class CloudDriveRangeByteSource: MediaTransportByteSource, @uncheck
         let data = result.data
         let http = result.response
 
+        if http.statusCode >= 400 {
+            plozzDebugLog("下载", level: "error", "Range 请求失败", meta: ["host": descriptor.url.host ?? "", "status": String(http.statusCode), "range": "\(start)-\(end)"])
+        }
         switch http.statusCode {
         case 206:
             // RFC 9110 requires Content-Range on HTTP 206; reject missing headers instead of caching unverified bytes (fixes CD-04).
             guard let contentRange = http.value(forHTTPHeaderField: "Content-Range") else {
+                plozzDebugLog("下载", level: "error", "Content-Range 缺失", meta: ["host": descriptor.url.host ?? "", "status": String(http.statusCode), "range": "\(start)-\(end)"])
                 throw MediaTransportError.protocolViolation(reason: "missing Content-Range header on HTTP 206")
             }
             guard let parsed = Self.parseContentRange(contentRange) else {
+                plozzDebugLog("下载", level: "error", "Content-Range 无效", meta: ["host": descriptor.url.host ?? "", "status": String(http.statusCode), "range": "\(start)-\(end)"])
                 throw MediaTransportError.protocolViolation(reason: "malformed Content-Range header")
             }
             guard parsed.start == start,

@@ -2,6 +2,8 @@ import SwiftUI
 import AVFoundation
 import UniformTypeIdentifiers
 import FeatureDanmaku
+import MediaTransportCore
+import MediaTransportCloudDrive
 #if canImport(AVKit)
 import AVKit
 #endif
@@ -20,6 +22,9 @@ public struct DirectPlaybackItem: Identifiable, Hashable, Sendable {
     public let sourceName: String
     public let sourceKind: String
     public let byteSize: Int64
+    public let cloudProvider: String?
+    public let cloudAccountID: String?
+    public let cloudFileID: String?
 
     public init(
         id: String,
@@ -30,7 +35,10 @@ public struct DirectPlaybackItem: Identifiable, Hashable, Sendable {
         httpHeaders: [String: String] = [:],
         sourceName: String = "直连播放",
         sourceKind: String = "direct",
-        byteSize: Int64 = 0
+        byteSize: Int64 = 0,
+        cloudProvider: String? = nil,
+        cloudAccountID: String? = nil,
+        cloudFileID: String? = nil
     ) {
         self.id = id
         self.title = title
@@ -41,6 +49,9 @@ public struct DirectPlaybackItem: Identifiable, Hashable, Sendable {
         self.sourceName = sourceName
         self.sourceKind = sourceKind
         self.byteSize = byteSize
+        self.cloudProvider = cloudProvider
+        self.cloudAccountID = cloudAccountID
+        self.cloudFileID = cloudFileID
     }
 
     public var inferredCategory: MediaRecordCategory {
@@ -121,7 +132,7 @@ private final class MainActorPlayerObserverBag {
 }
 
 /// MainActor-isolated playback controller wrapping `AVPlayer` + `AVURLAsset` with:
-/// - Full HTTP header forwarding (`AVURLAssetHTTPHeaderFieldsKey` for Quark Cookie/Referer & Baidu UA, B073)
+/// - Cloud headers use the loopback relay for Quark and Baidu playback
 /// - Clean reset of external subtitles & error state across episode switches (Codex #1)
 /// - Off-MainActor external `.srt`/`.vtt` parsing (Codex #2)
 /// - Swift 6 strict-concurrency-safe AVFoundation track loading without `@unchecked Sendable` boxes (Codex #14)
@@ -154,6 +165,7 @@ public final class DirectMediaPlayerController: ObservableObject {
 
     private let observerBag = MainActorPlayerObserverBag()
     private var activeItem: DirectPlaybackItem?
+    private var persistentHistoryItem: DirectPlaybackItem?
     private var playbackGeneration: UInt64 = 0
     private var audioTrackSelectionGeneration: UInt64 = 0
     private var didPerformInitialSeek = false
@@ -163,23 +175,30 @@ public final class DirectMediaPlayerController: ObservableObject {
     private var userVolume: Float = 1.0
     private var trackLoaderTask: Task<Void, Never>?
     private var subtitleLoaderTask: Task<Void, Never>?
+    private var playbackSetupTask: Task<Void, Never>?
+    private var transcodeSwitchTask: Task<Void, Never>?
+    private var attemptedQuarkFallbackIDs: Set<String> = []
 
     public init() {}
 
     public func load(
         item: DirectPlaybackItem,
         recordsStore: PersonalMediaRecordsStore = .shared,
-        defaultSpeed: Double = 1.0
+        defaultSpeed: Double = 1.0,
+        forceReload: Bool = false
     ) {
-        if activeItem?.id == item.id, player != nil, loadErrorMessage == nil {
+        if !forceReload, activeItem?.id == item.id, player != nil, loadErrorMessage == nil {
             return
         }
+        let preservedHistoryItem: DirectPlaybackItem? = (item.url.host == "127.0.0.1" && persistentHistoryItem?.id == item.id)
+            ? persistentHistoryItem
+            : (item.url.host == "127.0.0.1" ? nil : item)
         teardown(saveHistory: activeItem != nil)
-
         playbackGeneration &+= 1
         let generation = playbackGeneration
         self.recordsStore = recordsStore
         self.activeItem = item
+        self.persistentHistoryItem = preservedHistoryItem
         self.didReachEnd = false
         self.loadErrorMessage = nil
         self.duration = 0
@@ -188,22 +207,35 @@ public final class DirectMediaPlayerController: ObservableObject {
         self.audioTracks = []
         self.selectedAudioTrackIndex = 0
         self.chapters = []
-        // Always clear previous episode's external subtitles when advancing (Codex #1).
         self.externalSubtitles = []
         self.externalSubtitleName = nil
         self.activeSubtitleText = nil
-
         if item.url.isFileURL, item.url.startAccessingSecurityScopedResource() {
             securityScopedURL = item.url
         }
+        playbackSetupTask?.cancel()
+        playbackSetupTask = Task { @MainActor [weak self] in
+            var playbackURL = item.url
+            if let scheme = item.url.scheme?.lowercased(), ["http", "https"].contains(scheme), item.url.host != "127.0.0.1", (!item.normalizedStreamingHeaders.isEmpty || item.sourceKind.contains("pan")) {
+                playbackURL = (try? await CloudMediaLoopbackProxy.shared.register(url: item.url, headers: item.normalizedStreamingHeaders, preferredFileName: item.fileName)) ?? item.url
+            }
+            guard let self, !Task.isCancelled, self.playbackGeneration == generation else { return }
+#if os(iOS)
+            let sessionMode: AVAudioSession.Mode = item.inferredCategory == .audio ? .default : .moviePlayback
+            try? AVAudioSession.sharedInstance().setCategory(.playback, mode: sessionMode)
+            try? AVAudioSession.sharedInstance().setActive(true)
+#endif
+            self.createPlayer(item: item, playbackURL: playbackURL, defaultSpeed: defaultSpeed, generation: generation)
+        }
+    }
 
+    private func createPlayer(item: DirectPlaybackItem, playbackURL: URL, defaultSpeed: Double, generation: UInt64) {
         let headers = item.normalizedStreamingHeaders
         var options: [String: Any] = [:]
-        if !headers.isEmpty {
+        if playbackURL.host != "127.0.0.1", !headers.isEmpty {
             options["AVURLAssetHTTPHeaderFieldsKey"] = headers
         }
-
-        let asset = AVURLAsset(url: item.url, options: options.isEmpty ? nil : options)
+        let asset = AVURLAsset(url: playbackURL, options: options.isEmpty ? nil : options)
         let playerItem = AVPlayerItem(asset: asset)
         let avPlayer = AVPlayer(playerItem: playerItem)
         avPlayer.volume = userVolume * sleepTimerVolumeFactor
@@ -216,7 +248,11 @@ public final class DirectMediaPlayerController: ObservableObject {
         let statusObs = playerItem.observe(\.status, options: [.initial, .new]) { [weak self] observedItem, _ in
             let status = observedItem.status
             let dur = observedItem.duration.seconds
-            let errorDesc = observedItem.error?.localizedDescription
+            let playerError = observedItem.error
+            let errorDomain = playerError.map { ($0 as NSError).domain } ?? ""
+            let errorCode = playerError.map { String(($0 as NSError).code) } ?? ""
+            let underlyingError = playerError.flatMap { (($0 as NSError).userInfo[NSUnderlyingErrorKey] as? Error)?.localizedDescription } ?? ""
+            let errorDesc = playerError?.localizedDescription
             Task { @MainActor [weak self] in
                 guard let self, self.playbackGeneration == generation else { return }
                 switch status {
@@ -233,6 +269,13 @@ public final class DirectMediaPlayerController: ObservableObject {
                 case .failed:
                     self.loadErrorMessage = errorDesc ?? "视频加载失败，请检查网络或访问凭证"
                     self.isPaused = true
+                    plozzDebugLog("播放", level: "error", "播放器加载失败", meta: ["domain": errorDomain, "code": errorCode, "underlying": underlyingError, "description": errorDesc ?? ""])
+                    if let active = self.activeItem,
+                       (active.cloudProvider == "quark_pan" || active.sourceKind == "quark_pan"),
+                       active.cloudFileID != nil, active.cloudAccountID != nil,
+                       !self.attemptedQuarkFallbackIDs.contains(active.id) {
+                        self.triggerQuarkTranscodeSwitch(force: false)
+                    }
                 default:
                     break
                 }
@@ -323,6 +366,45 @@ public final class DirectMediaPlayerController: ObservableObject {
                 guard !Task.isCancelled, self.playbackGeneration == generation else { return }
                 self.chapters = parsedChapters
             }
+        }
+    }
+
+    public func switchToQuarkTranscodeStream() async {
+        await performQuarkTranscodeSwitch(force: true)
+    }
+
+    private func triggerQuarkTranscodeSwitch(force: Bool) {
+        transcodeSwitchTask?.cancel()
+        transcodeSwitchTask = Task { @MainActor [weak self] in
+            await self?.performQuarkTranscodeSwitch(force: force)
+        }
+    }
+
+    private func performQuarkTranscodeSwitch(force: Bool) async {
+        let generation = playbackGeneration
+        guard let item = activeItem,
+              (item.cloudProvider == "quark_pan" || item.sourceKind == "quark_pan"),
+              let fileID = item.cloudFileID, let accountID = item.cloudAccountID else { return }
+        if !force {
+            guard attemptedQuarkFallbackIDs.insert(item.id).inserted else { return }
+        } else {
+            attemptedQuarkFallbackIDs.insert(item.id)
+        }
+        guard let tokens = await CloudDriveAccountStore.shared.tokens(for: accountID) else { return }
+        guard !Task.isCancelled, self.playbackGeneration == generation else { return }
+        do {
+            let streams = try await QuarkPanClient().resolveVideoPlayStreams(fid: fileID, tokens: tokens)
+            guard !Task.isCancelled, self.playbackGeneration == generation else { return }
+            guard let stream = streams.first else { throw MediaTransportError.protocolViolation(reason: "Quark Pan transcode stream missing") }
+            let headers = try QuarkPanClient.downloadHeaders(for: tokens)
+            let localURL = try await CloudMediaLoopbackProxy.shared.register(url: stream.url, headers: headers, preferredFileName: item.fileName)
+            guard !Task.isCancelled, self.playbackGeneration == generation else { return }
+            let fallbackItem = DirectPlaybackItem(id: item.id, title: item.title, fileName: item.fileName, url: localURL, startPosition: currentTime, httpHeaders: [:], sourceName: item.sourceName, sourceKind: item.sourceKind, byteSize: stream.sizeBytes, cloudProvider: item.cloudProvider, cloudAccountID: item.cloudAccountID, cloudFileID: item.cloudFileID)
+            load(item: fallbackItem, recordsStore: recordsStore ?? .shared, defaultSpeed: playbackSpeed, forceReload: true)
+        } catch {
+            guard !Task.isCancelled, self.playbackGeneration == generation else { return }
+            loadErrorMessage = "在线转码流切换失败：\(error.localizedDescription)"
+            plozzDebugLog("播放", level: "error", "夸克在线转码流切换失败", meta: ["file": item.fileName, "error": error.localizedDescription])
         }
     }
 
@@ -417,7 +499,13 @@ public final class DirectMediaPlayerController: ObservableObject {
         subtitleLoaderTask?.cancel()
         subtitleLoaderTask = Task { [weak self] in
             let parsed: [ExternalSubtitleCue] = await Task.detached(priority: .userInitiated) {
-                (try? ExternalSubtitleParser.parse(url: url)) ?? []
+                let accessed = url.startAccessingSecurityScopedResource()
+                defer {
+                    if accessed {
+                        url.stopAccessingSecurityScopedResource()
+                    }
+                }
+                return (try? ExternalSubtitleParser.parse(url: url)) ?? []
             }.value
             guard !Task.isCancelled else { return }
             await MainActor.run { [weak self] in
@@ -432,6 +520,12 @@ public final class DirectMediaPlayerController: ObservableObject {
     /// Synchronous external subtitle loader retained for backwards compatibility.
     @discardableResult
     public func loadExternalSubtitle(from url: URL) -> Bool {
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer {
+            if accessed {
+                url.stopAccessingSecurityScopedResource()
+            }
+        }
         guard let cues = try? ExternalSubtitleParser.parse(url: url), !cues.isEmpty else {
             return false
         }
@@ -456,6 +550,10 @@ public final class DirectMediaPlayerController: ObservableObject {
 
     public func teardown(saveHistory: Bool = true) {
         playbackGeneration &+= 1
+        playbackSetupTask?.cancel()
+        playbackSetupTask = nil
+        transcodeSwitchTask?.cancel()
+        transcodeSwitchTask = nil
         trackLoaderTask?.cancel()
         trackLoaderTask = nil
         subtitleLoaderTask?.cancel()
@@ -486,24 +584,28 @@ public final class DirectMediaPlayerController: ObservableObject {
 
         // Only save history when playback actually loaded without fatal failure (Codex #9).
         if saveHistory, loadErrorMessage == nil, let item = activeItem {
-            let store = recordsStore ?? PersonalMediaRecordsStore.shared
-            store.upsertHistory(
-                WatchHistoryEntry(
-                    id: item.id,
-                    title: item.title,
-                    fileName: item.fileName,
-                    sourceName: item.sourceName,
-                    sourceKind: item.sourceKind,
-                    category: item.inferredCategory,
-                    byteSize: item.byteSize,
-                    positionSeconds: finalSeconds,
-                    durationSeconds: finalDuration,
-                    mediaURLString: item.url.absoluteString,
-                    httpHeaders: item.httpHeaders.isEmpty ? nil : item.httpHeaders
+            let historyItem = persistentHistoryItem ?? item
+            if historyItem.url.host != "127.0.0.1" {
+                let store = recordsStore ?? PersonalMediaRecordsStore.shared
+                store.upsertHistory(
+                    WatchHistoryEntry(
+                        id: item.id,
+                        title: item.title,
+                        fileName: item.fileName,
+                        sourceName: item.sourceName,
+                        sourceKind: item.sourceKind,
+                        category: item.inferredCategory,
+                        byteSize: item.byteSize,
+                        positionSeconds: finalSeconds,
+                        durationSeconds: finalDuration,
+                        mediaURLString: historyItem.url.absoluteString,
+                        httpHeaders: historyItem.httpHeaders.isEmpty ? nil : historyItem.httpHeaders
+                    )
                 )
-            )
+            }
         }
         activeItem = nil
+        persistentHistoryItem = nil
         duration = 0
         activeSubtitleText = nil
         chapters = []
@@ -743,26 +845,32 @@ public struct DirectMediaPlayerSheet: View {
         let adj = pictureStore.adjustments
         #if canImport(UIKit) && canImport(AVKit)
         if let player = controller.player {
-            DirectAVPlayerContainerView(
-                player: player,
-                aspectRatioMode: aspectRatioMode,
-                autoEnterPiP: prefs.playback.autoEnterPiP && pipStore.config.shouldAutoEnterPiP,
-                isPiPRequested: $controller.isPiPRequested
-            )
-            .brightness(adj.brightness)
-            .contrast(adj.contrast)
-            .saturation(adj.saturation)
-            .ignoresSafeArea()
+            ZStack {
+                DirectAVPlayerContainerView(
+                    player: player,
+                    aspectRatioMode: aspectRatioMode,
+                    autoEnterPiP: prefs.playback.autoEnterPiP && pipStore.config.shouldAutoEnterPiP,
+                    isPiPRequested: $controller.isPiPRequested
+                )
+                .brightness(adj.brightness)
+                .contrast(adj.contrast)
+                .saturation(adj.saturation)
+                .ignoresSafeArea()
+                if currentItem.inferredCategory == .audio { audioNowPlayingCard }
+            }
         } else {
             loadingIndicator
         }
         #elseif canImport(AVKit)
         if let player = controller.player {
-            VideoPlayer(player: player)
-                .brightness(adj.brightness)
-                .contrast(adj.contrast)
-                .saturation(adj.saturation)
-                .ignoresSafeArea()
+            ZStack {
+                VideoPlayer(player: player)
+                    .brightness(adj.brightness)
+                    .contrast(adj.contrast)
+                    .saturation(adj.saturation)
+                    .ignoresSafeArea()
+                if currentItem.inferredCategory == .audio { audioNowPlayingCard }
+            }
         } else {
             loadingIndicator
         }
@@ -770,6 +878,42 @@ public struct DirectMediaPlayerSheet: View {
         ContentUnavailableView("当前平台不支持内置视频播放", systemImage: "play.slash")
             .foregroundStyle(.white)
         #endif
+    }
+
+    private var audioNowPlayingCard: some View {
+        VStack(spacing: 18) {
+            Image(systemName: "waveform")
+                .font(.system(size: 40, weight: .medium))
+                .foregroundStyle(.cyan)
+                .overlay(alignment: .center) {
+                    Image(systemName: "opticaldisc")
+                        .font(.system(size: 78, weight: .ultraLight))
+                        .foregroundStyle(.white.opacity(0.18))
+                }
+                .frame(width: 100, height: 100)
+            Text(currentItem.title)
+                .font(.title3.weight(.semibold))
+                .foregroundStyle(.white)
+                .lineLimit(2)
+                .multilineTextAlignment(.center)
+            Text(currentItem.sourceName)
+                .font(.subheadline)
+                .foregroundStyle(.white.opacity(0.65))
+            let ext = URL(fileURLWithPath: currentItem.fileName).pathExtension.uppercased()
+            if !ext.isEmpty {
+                Text(ext)
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.white.opacity(0.8))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(.white.opacity(0.12), in: Capsule())
+            }
+        }
+        .padding(34)
+        .frame(maxWidth: 420)
+        .background(.black.opacity(0.82), in: RoundedRectangle(cornerRadius: 28, style: .continuous))
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .allowsHitTesting(false)
     }
 
     @ViewBuilder
@@ -879,6 +1023,16 @@ public struct DirectMediaPlayerSheet: View {
             .buttonStyle(.borderedProminent)
             .tint(PersonalMediaButtonTheme.primaryBlue)
             .foregroundStyle(.white)
+            if (currentItem.cloudProvider == "quark_pan" || currentItem.sourceKind == "quark_pan"),
+               currentItem.cloudFileID != nil,
+               currentItem.cloudAccountID != nil {
+                Button("切换在线转码流") {
+                    Task { await controller.switchToQuarkTranscodeStream() }
+                }
+                .buttonStyle(.bordered)
+                .tint(.cyan)
+                .foregroundStyle(.white)
+            }
         }
         .padding(24)
         .background(.black.opacity(0.75), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
@@ -911,7 +1065,7 @@ public struct DirectMediaPlayerSheet: View {
                 .font(.caption.weight(.bold))
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
-                .background(Color.accentColor, in: Capsule())
+                .background(PersonalMediaButtonTheme.primaryBlue, in: Capsule())
                 .foregroundStyle(.white)
             }
             .padding(.horizontal, 14)
@@ -1029,7 +1183,7 @@ private struct DirectPlayerQuickSettingsSheet: View {
                                 .font(.subheadline.weight(.semibold))
                                 .padding(.horizontal, 12)
                                 .padding(.vertical, 6)
-                                .background(selected ? Color.accentColor : Color.secondary.opacity(0.15), in: Capsule())
+                                .background(selected ? PersonalMediaButtonTheme.primaryBlue : Color.secondary.opacity(0.15), in: Capsule())
                                 .foregroundStyle(selected ? .white : .primary)
                         }
                         .buttonStyle(.plain)

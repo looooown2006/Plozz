@@ -320,6 +320,13 @@ public struct CloudDriveOAuthClient: Sendable {
             )
         }
 
+        if provider == .baiduPan && BaiduPanClient.isWebCookieAuth(currentTokens) && (currentTokens.refreshToken?.isEmpty ?? true) {
+            return try await keepAliveBaiduCookieSession(currentTokens)
+        }
+        if provider == .cloud123 && (currentTokens.refreshToken?.isEmpty ?? true) {
+            throw MediaTransportError.authentication(reason: "123 云盘会话已过期，请重新一键登录")
+        }
+
         // Cookie-authenticated Quark Pan sessions re-validate / merge updated Set-Cookie headers on keep-alive.
         if provider == .quarkPan && (currentTokens.refreshToken?.isEmpty ?? true) {
             return try await keepAliveQuarkCookieSession(currentTokens)
@@ -350,6 +357,26 @@ public struct CloudDriveOAuthClient: Sendable {
             fallbackRefreshToken: refresh,
             preservedHeaders: currentTokens.extraHeaders
         )
+    }
+
+    private func keepAliveBaiduCookieSession(_ currentTokens: CloudDriveTokens) async throws -> CloudDriveTokens {
+        var request = URLRequest(url: URL(string: "https://pan.baidu.com/api/loginStatus?clienttype=0&app_id=250528&web=1&channel=chunlei")!)
+        request.timeoutInterval = 15
+        request.setValue(currentTokens.extraHeaders["Cookie"] ?? currentTokens.accessToken, forHTTPHeaderField: "Cookie")
+        request.setValue(BaiduPanClient.webBrowserUserAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue(BaiduPanClient.defaultReferer, forHTTPHeaderField: "Referer")
+        let (json, response) = try await CloudDriveHTTPExecutor.performJSON(request: request, session: session, providerName: "Baidu Pan Session", retryPolicy: retryPolicy)
+        let info = json["login_info"] as? [String: Any] ?? [:]
+        guard (json["errno"] as? NSNumber)?.intValue == 0, info["uk"] != nil || info["username"] != nil else {
+            throw MediaTransportError.authentication(reason: "百度网盘登录状态已过期，请重新一键登录")
+        }
+        var headers = currentTokens.extraHeaders
+        var cookies = CloudDriveCookieAuthHelper.parseCookieDictionary(headers["Cookie"] ?? currentTokens.accessToken)
+        if let http = response as? HTTPURLResponse, let fields = http.allHeaderFields as? [String: String] {
+            for cookie in HTTPCookie.cookies(withResponseHeaderFields: fields, for: request.url!) { cookies[cookie.name] = cookie.value }
+        }
+        headers["Cookie"] = cookies.keys.sorted().map { "\($0)=\(cookies[$0] ?? "")" }.joined(separator: "; ")
+        return BaiduPanClient.buildCookieTokens(cookieHeader: headers["Cookie"] ?? "")
     }
 
     private func keepAliveQuarkCookieSession(_ currentTokens: CloudDriveTokens) async throws -> CloudDriveTokens {

@@ -40,6 +40,10 @@ public struct PanResourceSearchView: View {
     @State private var showingSettings = false
     @State private var showingAddStorage = false
     @State private var showingLiveDebug = false
+    @State private var passcodeRetryContext: PanPasscodeRetryContext?
+    @State private var passcodePromptDraft = ""
+    @State private var transferTask: Task<Void, Never>?
+    @State private var transferGeneration: UInt64 = 0
 
     private let searchService = PanResourceSearchService()
     private let orchestrator = CloudShareTransferOrchestrator()
@@ -80,6 +84,27 @@ public struct PanResourceSearchView: View {
     }
 
     public var body: some View {
+        presentationsLayer(
+            mainContent
+                .toolbar { searchToolbar }
+                .task {
+                    await loadInitialState()
+                    if !queryText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && searchResponse == nil {
+                        startSearch()
+                    }
+                }
+                .onReceive(NotificationCenter.default.publisher(for: .plozzCloudAccountsDidChange)) { _ in
+                    Task { connectedAccounts = await CloudDriveAccountStore.shared.accounts() }
+                }
+                .onDisappear {
+                    searchTask?.cancel()
+                    searchGeneration &+= 1
+                    isSearching = false
+                }
+        )
+    }
+
+    private var mainContent: some View {
         VStack(spacing: 0) {
             searchInputBar
             filterStrip
@@ -89,117 +114,198 @@ public struct PanResourceSearchView: View {
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
-        .toolbar {
-            ToolbarItem(placement: .primaryAction) {
-                HStack(spacing: 12) {
-                    Button { showingLiveDebug = true } label: { Image(systemName: "ladybug.fill") }
-                        .accessibilityLabel("实时远程调试")
-                    Menu {
-                        ForEach(PanSearchSortMode.allCases) { mode in
-                            Button {
-                                sortMode = mode
-                            } label: {
-                                if sortMode == mode {
-                                    Label(mode.rawValue, systemImage: "checkmark")
-                                } else {
-                                    Text(mode.rawValue)
-                                }
+    }
+
+    @ToolbarContentBuilder
+    private var searchToolbar: some ToolbarContent {
+        ToolbarItem(placement: .primaryAction) {
+            HStack(spacing: 12) {
+                Button { showingLiveDebug = true } label: { Image(systemName: "ladybug.fill") }
+                    .accessibilityLabel("实时远程调试")
+                Menu {
+                    ForEach(PanSearchSortMode.allCases) { mode in
+                        Button {
+                            sortMode = mode
+                        } label: {
+                            if sortMode == mode {
+                                Label(mode.rawValue, systemImage: "checkmark")
+                            } else {
+                                Text(mode.rawValue)
                             }
                         }
-                    } label: {
-                        Image(systemName: "arrow.up.arrow.down")
                     }
-                    .accessibilityLabel("排序方式")
+                } label: {
+                    Image(systemName: "arrow.up.arrow.down")
+                }
+                .accessibilityLabel("排序方式")
 
-                    Button {
-                        showingSettings = true
-                    } label: {
-                        Image(systemName: "slider.horizontal.3")
-                    }
-                    .accessibilityLabel("搜盘源与保存设置")
+                Button {
+                    showingSettings = true
+                } label: {
+                    Image(systemName: "slider.horizontal.3")
+                }
+                .accessibilityLabel("搜盘源与保存设置")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func presentationsLayer<Content: View>(_ content: Content) -> some View {
+        content
+            .sheet(isPresented: $showingSettings, onDismiss: {
+                Task { preferences = await PanSearchConfigStore.shared.load() }
+            }) {
+                NavigationStack {
+                    PanSearchSettingsSheet()
                 }
             }
-        }
-        .task {
-            await loadInitialState()
-            if !queryText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && searchResponse == nil {
-                startSearch()
+            .sheet(isPresented: $showingAddStorage, onDismiss: {
+                Task { connectedAccounts = await CloudDriveAccountStore.shared.accounts() }
+            }) {
+                NavigationStack {
+                    AddNetworkStorageView()
+                        .toolbar {
+                            ToolbarItem(placement: .cancellationAction) {
+                                Button("关闭") { showingAddStorage = false }
+                            }
+                        }
+                }
             }
-        }
-        .onDisappear {
-            searchTask?.cancel()
-            searchGeneration &+= 1
-            isSearching = false
-        }
-        .sheet(isPresented: $showingSettings, onDismiss: {
-            Task { preferences = await PanSearchConfigStore.shared.load() }
-        }) {
-            NavigationStack {
-                PanSearchSettingsSheet()
+            .sheet(item: $folderPickerItem) { item in
+                folderPickerSheet(for: item)
             }
-        }
-        .sheet(isPresented: $showingAddStorage, onDismiss: {
-            Task { connectedAccounts = await CloudDriveAccountStore.shared.accounts() }
-        }) {
-            NavigationStack {
-                AddNetworkStorageView()
+            .sheet(item: $previewShareItem) { item in
+                previewShareSheet(for: item)
             }
-        }
-        .sheet(item: $folderPickerItem) { item in
-            NavigationStack {
-                CloudFolderPickerSheet(
-                    item: item,
-                    accounts: matchingAccounts(for: item),
-                    defaultFolderPath: defaultFolderPath(for: item),
-                    favoriteFolders: preferences.favoriteFolderPaths
-                ) { account, chosenPath, playImmediately in
-                    Task {
-                        if playImmediately {
-                            await instantSaveAndPlay(item: item, account: account, destinationPath: chosenPath)
-                        } else {
-                            await saveToSpecificFolder(item: item, account: account, destinationPath: chosenPath)
+            .sheet(isPresented: $showingLiveDebug) { PlozzLiveDebugSheet() }
+            .alert(
+                "需要提取码或提取码错误",
+                isPresented: Binding(
+                    get: { passcodeRetryContext != nil },
+                    set: {
+                        if !$0 {
+                            passcodeRetryContext = nil
+                            passcodePromptDraft = ""
                         }
                     }
-                }
+                ),
+                presenting: passcodeRetryContext
+            ) { context in
+                passcodeRetryAlertActions(for: context)
+            } message: { _ in Text("请检查分享链接中的提取码") }
+            #if os(iOS) || os(tvOS)
+            .fullScreenCover(item: $activePlaybackPresentation) { pres in
+                DirectMediaPlayerSheet(item: pres.primary, playlist: pres.playlist)
             }
-        }
-        .sheet(item: $previewShareItem) { item in
-            NavigationStack {
-                PanSharePreviewSheet(
-                    item: item,
-                    accounts: matchingAccounts(for: item),
-                    defaultFolderPath: defaultFolderPath(for: item)
-                ) { account, chosenPath, selectedQuarkItems, playImmediately in
-                    Task {
-                        if playImmediately {
-                            await instantSaveAndPlay(
-                                item: item,
-                                account: account,
-                                destinationPath: chosenPath,
-                                selectedQuarkItems: selectedQuarkItems
-                            )
-                        } else {
-                            await saveToSpecificFolder(
-                                item: item,
-                                account: account,
-                                destinationPath: chosenPath,
-                                selectedQuarkItems: selectedQuarkItems
-                            )
-                        }
+            #else
+            .sheet(item: $activePlaybackPresentation) { pres in
+                DirectMediaPlayerSheet(item: pres.primary, playlist: pres.playlist)
+            }
+            #endif
+    }
+
+    private func folderPickerSheet(for item: PanSearchResultItem) -> some View {
+        NavigationStack {
+            CloudFolderPickerSheet(
+                item: item,
+                accounts: matchingAccounts(for: item),
+                defaultFolderPath: defaultFolderPath(for: item),
+                favoriteFolders: preferences.favoriteFolderPaths
+            ) { account, chosenPath, playImmediately in
+                launchTransfer { generation in
+                    if playImmediately {
+                        await instantSaveAndPlay(
+                            item: item,
+                            account: account,
+                            destinationPath: chosenPath,
+                            generation: generation
+                        )
+                    } else {
+                        await saveToSpecificFolder(
+                            item: item,
+                            account: account,
+                            destinationPath: chosenPath,
+                            generation: generation
+                        )
                     }
                 }
             }
         }
-        .sheet(isPresented: $showingLiveDebug) { PlozzLiveDebugSheet() }
-        #if os(iOS) || os(tvOS)
-        .fullScreenCover(item: $activePlaybackPresentation) { pres in
-            DirectMediaPlayerSheet(item: pres.primary, playlist: pres.playlist)
+    }
+
+    private func previewShareSheet(for item: PanSearchResultItem) -> some View {
+        NavigationStack {
+            PanSharePreviewSheet(
+                item: item,
+                accounts: matchingAccounts(for: item),
+                defaultFolderPath: defaultFolderPath(for: item)
+            ) { account, chosenPath, selectedQuarkItems, playImmediately in
+                launchTransfer { generation in
+                    if playImmediately {
+                        await instantSaveAndPlay(
+                            item: item,
+                            account: account,
+                            destinationPath: chosenPath,
+                            selectedQuarkItems: selectedQuarkItems,
+                            generation: generation
+                        )
+                    } else {
+                        await saveToSpecificFolder(
+                            item: item,
+                            account: account,
+                            destinationPath: chosenPath,
+                            selectedQuarkItems: selectedQuarkItems,
+                            generation: generation
+                        )
+                    }
+                }
+            }
         }
-        #else
-        .sheet(item: $activePlaybackPresentation) { pres in
-            DirectMediaPlayerSheet(item: pres.primary, playlist: pres.playlist)
+    }
+
+    @ViewBuilder
+    private func passcodeRetryAlertActions(for context: PanPasscodeRetryContext) -> some View {
+        TextField("请输入 4 位提取码", text: $passcodePromptDraft)
+        Button("重试") {
+            let code = passcodePromptDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+            let updated = PanSearchResultItem(
+                id: context.item.id,
+                title: context.item.title,
+                shareURL: context.item.shareURL,
+                extractionCode: code,
+                cloudKind: context.item.cloudKind,
+                sourceName: context.item.sourceName,
+                publishedAt: context.item.publishedAt,
+                qualityTags: context.item.qualityTags,
+                images: context.item.images,
+                relevanceScore: context.item.relevanceScore
+            )
+            passcodeRetryContext = nil
+            passcodePromptDraft = ""
+            launchTransfer { generation in
+                if context.isInstantPlay {
+                    await instantSaveAndPlay(
+                        item: updated,
+                        account: context.account,
+                        destinationPath: context.destinationPath,
+                        selectedQuarkItems: context.selectedQuarkItems,
+                        generation: generation
+                    )
+                } else {
+                    await saveToSpecificFolder(
+                        item: updated,
+                        account: context.account,
+                        destinationPath: context.destinationPath,
+                        selectedQuarkItems: context.selectedQuarkItems,
+                        generation: generation
+                    )
+                }
+            }
         }
-        #endif
+        Button("取消", role: .cancel) {
+            passcodeRetryContext = nil
+            passcodePromptDraft = ""
+        }
     }
 
     // MARK: - Subviews
@@ -231,7 +337,7 @@ public struct PanResourceSearchView: View {
             Button {
                 if isSearching {
                     searchTask?.cancel()
-                    searchGeneration += 1
+                    searchGeneration &+= 1
                     isSearching = false
                 } else {
                     startSearch()
@@ -384,6 +490,7 @@ public struct PanResourceSearchView: View {
                                 isProviderConnected: isConnected(item),
                                 liveness: livenessMap[item.id] ?? .unknown,
                                 isBusy: busyItemID == item.id,
+                                isTransferLocked: busyItemID != nil,
                                 onInstantPlay: { handleInstantPlayTap(item) },
                                 onSaveToFolder: { handleSaveToFolderTap(item) },
                                 onPreviewFiles: item.cloudKind == .quark && isConnected(item) ? {
@@ -635,10 +742,16 @@ public struct PanResourceSearchView: View {
     }
 
     private func handleInstantPlayTap(_ item: PanSearchResultItem) {
+        guard busyItemID == nil else { return }
         if let account = preferredAccount(for: item), item.cloudKind.supportsInAppTransferAndPlay {
             let folder = buildInstantPlayDestination(for: item)
-            Task {
-                await instantSaveAndPlay(item: item, account: account, destinationPath: folder)
+            launchTransfer { generation in
+                await instantSaveAndPlay(
+                    item: item,
+                    account: account,
+                    destinationPath: folder,
+                    generation: generation
+                )
             }
         } else if item.provider != nil && matchingAccounts(for: item).isEmpty {
             showingAddStorage = true
@@ -648,6 +761,7 @@ public struct PanResourceSearchView: View {
     }
 
     private func handleSaveToFolderTap(_ item: PanSearchResultItem) {
+        guard busyItemID == nil else { return }
         let accounts = matchingAccounts(for: item)
         if !accounts.isEmpty && item.cloudKind.supportsInAppTransferAndPlay {
             folderPickerItem = item
@@ -659,18 +773,32 @@ public struct PanResourceSearchView: View {
         }
     }
 
+    private func launchTransfer(_ operation: @escaping @MainActor (UInt64) async -> Void) {
+        transferTask?.cancel()
+        transferGeneration &+= 1
+        let generation = transferGeneration
+        transferTask = Task {
+            await operation(generation)
+        }
+    }
+
     private func saveToSpecificFolder(
         item: PanSearchResultItem,
         account: CloudDriveAccount,
         destinationPath: String,
-        selectedQuarkItems: [QuarkPanShareFileItem]? = nil
+        selectedQuarkItems: [QuarkPanShareFileItem]? = nil,
+        generation: UInt64
     ) async {
         busyItemID = item.id
         errorMessage = nil
         statusBanner = nil
         lastSavedPlayableItem = nil
         lastSavedPlaylist = []
-        defer { busyItemID = nil }
+        defer {
+            if transferGeneration == generation {
+                busyItemID = nil
+            }
+        }
 
         do {
             let outcome = try await orchestrator.saveToFolder(
@@ -681,10 +809,13 @@ public struct PanResourceSearchView: View {
                 destinationRelativePath: destinationPath,
                 selectedQuarkItems: selectedQuarkItems
             )
+            guard !Task.isCancelled, transferGeneration == generation else { return }
+            plozzDebugLog("转存", "指定目录转存完成", meta: ["item": item.id])
             switch outcome {
             case let .saved(_, savedAccount, folderPath, savedCount, _):
                 statusBanner = "已保存 \(savedCount) 项到 \(savedAccount.displayName) \(folderPath)"
                 await PanSearchConfigStore.shared.addFavoriteFolder(destinationPath)
+                guard !Task.isCancelled, transferGeneration == generation else { return }
                 preferences = await PanSearchConfigStore.shared.load()
             case let .requiresExternalOpen(_, shareURL, code, reason):
                 if let code, !code.isEmpty {
@@ -694,6 +825,17 @@ public struct PanResourceSearchView: View {
                 openURL(shareURL)
             }
         } catch {
+            guard !Task.isCancelled, transferGeneration == generation else { return }
+            plozzDebugLog("转存", level: "error", "指定目录转存失败", meta: ["error": error.localizedDescription])
+            if isPasscodeError(error) {
+                preparePasscodeRetry(
+                    item: item,
+                    account: account,
+                    destinationPath: destinationPath,
+                    isInstantPlay: false,
+                    selectedQuarkItems: selectedQuarkItems
+                )
+            }
             errorMessage = "保存失败：\(error.localizedDescription)"
         }
     }
@@ -702,12 +844,19 @@ public struct PanResourceSearchView: View {
         item: PanSearchResultItem,
         account: CloudDriveAccount,
         destinationPath: String,
-        selectedQuarkItems: [QuarkPanShareFileItem]? = nil
+        selectedQuarkItems: [QuarkPanShareFileItem]? = nil,
+        generation: UInt64
     ) async {
         busyItemID = item.id
         errorMessage = nil
         statusBanner = nil
-        defer { busyItemID = nil }
+        lastSavedPlayableItem = nil
+        lastSavedPlaylist = []
+        defer {
+            if transferGeneration == generation {
+                busyItemID = nil
+            }
+        }
 
         do {
             let result = try await orchestrator.saveAndPrepareInstantPlay(
@@ -718,6 +867,8 @@ public struct PanResourceSearchView: View {
                 destinationRelativePath: destinationPath,
                 selectedQuarkItems: selectedQuarkItems
             )
+            guard !Task.isCancelled, transferGeneration == generation else { return }
+            plozzDebugLog("转存", "转存并播放完成", meta: ["item": item.id])
             let primary = convertToDirectPlaybackItem(result.primaryMedia)
             let playlist = result.playlist.map(convertToDirectPlaybackItem)
             lastSavedPlayableItem = primary
@@ -725,8 +876,45 @@ public struct PanResourceSearchView: View {
             statusBanner = "已转存至 \(result.primaryMedia.savedFolderPath)，正在起播 \(primary.title)"
             activePlaybackPresentation = PanPlaybackPresentation(primary: primary, playlist: playlist)
         } catch {
+            guard !Task.isCancelled, transferGeneration == generation else { return }
+            plozzDebugLog("转存", level: "error", "转存并播放失败", meta: ["error": error.localizedDescription])
+            if isPasscodeError(error) {
+                preparePasscodeRetry(
+                    item: item,
+                    account: account,
+                    destinationPath: destinationPath,
+                    isInstantPlay: true,
+                    selectedQuarkItems: selectedQuarkItems
+                )
+            }
             errorMessage = "一键转存并播放失败：\(error.localizedDescription)"
         }
+    }
+
+    private func isPasscodeError(_ error: Error) -> Bool {
+        if error is CancellationError { return false }
+        if let urlError = error as? URLError, urlError.code == .cancelled { return false }
+        let text = error.localizedDescription.lowercased()
+        if text.contains("提取码") || text.contains("passcode") { return true }
+        let tokens = text.split { !$0.isNumber && $0 != "-" }
+        return tokens.contains { $0 == "-9" || $0 == "-62" || $0 == "-12" }
+    }
+
+    private func preparePasscodeRetry(
+        item: PanSearchResultItem,
+        account: CloudDriveAccount,
+        destinationPath: String,
+        isInstantPlay: Bool,
+        selectedQuarkItems: [QuarkPanShareFileItem]?
+    ) {
+        passcodePromptDraft = item.extractionCode ?? ""
+        passcodeRetryContext = PanPasscodeRetryContext(
+            item: item,
+            account: account,
+            destinationPath: destinationPath,
+            isInstantPlay: isInstantPlay,
+            selectedQuarkItems: selectedQuarkItems
+        )
     }
 
     private func probeLiveness(for item: PanSearchResultItem) async {
@@ -750,7 +938,10 @@ public struct PanResourceSearchView: View {
             httpHeaders: media.httpHeaders,
             sourceName: media.accountDisplayName,
             sourceKind: media.provider.rawValue,
-            byteSize: media.byteSize
+            byteSize: media.byteSize,
+            cloudProvider: media.provider.rawValue,
+            cloudAccountID: media.accountID,
+            cloudFileID: media.stableFileID
         )
     }
 
@@ -762,7 +953,8 @@ public struct PanResourceSearchView: View {
             .replacingOccurrences(of: "\\", with: " ")
             .replacingOccurrences(of: ":", with: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        let folderName = String(sanitized.prefix(28)).trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedTitle = String(sanitized.prefix(28)).trimmingCharacters(in: .whitespacesAndNewlines)
+        let folderName = trimmedTitle.trimmingCharacters(in: CharacterSet(charactersIn: "【([（-_ \t\n"))
         return folderName.isEmpty ? root : "\(root)/\(folderName)"
     }
 
@@ -837,6 +1029,14 @@ public struct PanResourceSearchView: View {
     }
 }
 
+private struct PanPasscodeRetryContext {
+    let item: PanSearchResultItem
+    let account: CloudDriveAccount
+    let destinationPath: String
+    let isInstantPlay: Bool
+    let selectedQuarkItems: [QuarkPanShareFileItem]?
+}
+
 private struct PanPlaybackPresentation: Identifiable {
     let id = UUID()
     let primary: DirectPlaybackItem
@@ -850,6 +1050,7 @@ private struct PanResourceResultRow: View {
     let isProviderConnected: Bool
     let liveness: PanResourceLiveness
     let isBusy: Bool
+    let isTransferLocked: Bool
     let onInstantPlay: () -> Void
     let onSaveToFolder: () -> Void
     let onPreviewFiles: (() -> Void)?
@@ -958,7 +1159,7 @@ private struct PanResourceResultRow: View {
                 .tint(PersonalMediaButtonTheme.primaryBlue)
                 .foregroundStyle(.white)
                 .controlSize(.small)
-                .disabled(isBusy)
+                .disabled(isTransferLocked)
 
                 Button {
                     onSaveToFolder()
@@ -968,7 +1169,7 @@ private struct PanResourceResultRow: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                .disabled(isBusy)
+                .disabled(isTransferLocked)
 
                 if let onPreviewFiles {
                     Button {
@@ -979,7 +1180,7 @@ private struct PanResourceResultRow: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                    .disabled(isBusy)
+                    .disabled(isTransferLocked)
                 }
             } else {
                 Button {
@@ -1121,7 +1322,7 @@ public struct PanSharePreviewSheet: View {
                         } label: {
                             HStack(spacing: 10) {
                                 Image(systemName: selectedFIDs.contains(entry.fid) ? "checkmark.circle.fill" : "circle")
-                                    .foregroundStyle(selectedFIDs.contains(entry.fid) ? Color.accentColor : .secondary)
+                                    .foregroundStyle(selectedFIDs.contains(entry.fid) ? PersonalMediaButtonTheme.primaryBlue : .secondary)
                                 Image(systemName: entry.isDirectory ? "folder.fill" : "film")
                                     .foregroundStyle(.blue)
                                 Text(entry.fileName)
@@ -1182,7 +1383,7 @@ public struct PanSharePreviewSheet: View {
                 }
             }
         }
-        .task {
+        .task(id: selectedAccountID) {
             await loadShareContents()
         }
     }
@@ -1204,6 +1405,7 @@ public struct PanSharePreviewSheet: View {
                 passcode: parsed.passcode ?? item.extractionCode,
                 tokens: tokens
             )
+            guard !Task.isCancelled else { return }
             let files = try await service.listSharedFiles(
                 pwdID: parsed.pwdID,
                 stoken: session.stoken,
@@ -1211,10 +1413,13 @@ public struct PanSharePreviewSheet: View {
                 pageSize: 100,
                 tokens: tokens
             )
+            guard !Task.isCancelled else { return }
             shareFiles = files
             selectedFIDs = Set(files.map(\.fid))
         } catch {
-            errorMessage = error.localizedDescription
+            if !Task.isCancelled {
+                errorMessage = error.localizedDescription
+            }
         }
     }
 }

@@ -505,6 +505,9 @@ private struct OfflineDownloadTaskRow: View {
             }
 
             ProgressView(value: record.fraction)
+            if record.state == .failed, let err = record.errorMessage, !err.isEmpty {
+                Text(err).font(.caption2).foregroundStyle(.red).lineLimit(3)
+            }
 
             HStack {
                 Text("\(Int(record.fraction * 100))% · \(ByteCountFormatter.string(fromByteCount: record.downloadedBytes, countStyle: .file))")

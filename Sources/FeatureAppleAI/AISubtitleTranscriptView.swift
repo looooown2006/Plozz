@@ -275,7 +275,7 @@ public struct AISubtitleTranscriptView: View {
             onExport(format, content)
             exportFeedback = "已生成 \(format.displayName) 字幕文本"
         } else {
-            #if canImport(UIKit) && !os(tvOS)
+            #if os(iOS)
             UIPasteboard.general.string = content
             exportFeedback = "已复制 \(format.displayName) 到剪贴板（\(content.count) 字符）"
             #else

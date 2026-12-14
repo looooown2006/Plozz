@@ -76,6 +76,9 @@ public struct CloudAndLocalBrowserView: View {
                 fnOSServersSection
                 offlineDownloadsSection
             }
+            .refreshable {
+                await reloadSources()
+            }
         }
         .navigationTitle("资源库")
         #if os(iOS)
@@ -128,6 +131,11 @@ public struct CloudAndLocalBrowserView: View {
         }) {
             NavigationStack {
                 AddNetworkStorageView()
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("关闭") { showingAddStorage = false }
+                        }
+                    }
             }
         }
         .sheet(isPresented: $showingQuarkShareImport) {
@@ -138,7 +146,9 @@ public struct CloudAndLocalBrowserView: View {
         .sheet(isPresented: $showingLiveDebug) {
             PlozzLiveDebugSheet()
         }
-        .sheet(isPresented: $showingPanSearch) {
+        .sheet(isPresented: $showingPanSearch, onDismiss: {
+            Task { await reloadSources() }
+        }) {
             NavigationStack {
                 PanResourceSearchView()
                     .toolbar {
@@ -150,6 +160,12 @@ public struct CloudAndLocalBrowserView: View {
         }
         .task {
             await reloadSources()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .plozzCloudAccountsDidChange)) { _ in
+            Task { await reloadSources() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .plozzPersonalMediaLibraryRefreshRequested)) { _ in
+            Task { await reloadSources() }
         }
     }
 
@@ -224,6 +240,17 @@ public struct CloudAndLocalBrowserView: View {
                             }
                         }
                     }
+                    .contextMenu {
+                        Button(role: .destructive) {
+                            Task {
+                                await CloudDriveAccountStore.shared.removeAccount(id: account.id)
+                                NotificationCenter.default.post(name: .plozzCloudAccountsDidChange, object: nil)
+                                await reloadSources()
+                            }
+                        } label: {
+                            Label("移除网盘账号", systemImage: "trash")
+                        }
+                    }
                 }
             }
         }
@@ -246,6 +273,17 @@ public struct CloudAndLocalBrowserView: View {
                             Label(account.displayName, systemImage: "server.rack")
                             Spacer()
                             Text(account.username).font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    .contextMenu {
+                        Button(role: .destructive) {
+                            Task {
+                                await FnOSAccountStore.shared.removeAccount(id: account.id)
+                                NotificationCenter.default.post(name: .plozzCloudAccountsDidChange, object: nil)
+                                await reloadSources()
+                            }
+                        } label: {
+                            Label("移除飞牛服务器", systemImage: "trash")
                         }
                     }
                 }
@@ -296,12 +334,12 @@ private struct PhotoGalleryPresentation: Identifiable {
     let headers: [String: String]
 }
 
-private enum BrowserLayoutMode: String {
+enum BrowserLayoutMode: String {
     case list
     case grid
 }
 
-private struct CloudDirectoryListingView: View {
+struct CloudDirectoryListingView: View {
     let account: CloudDriveAccount
     let relativePath: String
     let onPlayURL: ((String, URL, TimeInterval) -> Void)?
@@ -571,20 +609,31 @@ private struct CloudDirectoryListingView: View {
                 }
             }
         } else {
-            Button {
-                openFileTask?.cancel()
-                openFileTask = Task { await openCloudFile(entry) }
-            } label: {
-                HStack {
-                    Label(entry.name, systemImage: iconName(for: entry.name))
-                        .lineLimit(1)
-                    Spacer()
-                    if let size = entry.size {
-                        Text(ByteCountFormatter.string(fromByteCount: size, countStyle: .file))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+            HStack {
+                Button {
+                    openFileTask?.cancel()
+                    openFileTask = Task { await openCloudFile(entry) }
+                } label: {
+                    HStack {
+                        Label(entry.name, systemImage: iconName(for: entry.name))
+                            .lineLimit(1)
+                        Spacer()
+                        if let size = entry.size {
+                            Text(ByteCountFormatter.string(fromByteCount: size, countStyle: .file))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
                     }
+                    .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+                Button {
+                    Task { await enqueueOfflineDownload(entry) }
+                } label: {
+                    Image(systemName: "arrow.down.circle")
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel("离线下载：\(entry.name)")
             }
             .contextMenu {
                 Button {
@@ -667,6 +716,7 @@ private struct CloudDirectoryListingView: View {
     private func openCloudFile(_ entry: RemoteFileEntry) async {
         guard let tokens = await CloudDriveAccountStore.shared.tokens(for: account.id) else {
             errorMessage = "登录凭证已过期，请重新登录"
+            plozzDebugLog("播放", level: "error", "云盘文件播放失败", meta: ["provider": account.provider.rawValue, "file": entry.name, "error": "credentials missing"])
             return
         }
         let client = CloudDriveClientFactory.makeClient(for: account.provider)
@@ -708,11 +758,16 @@ private struct CloudDirectoryListingView: View {
                     httpHeaders: headers,
                     sourceName: account.displayName,
                     sourceKind: account.provider.rawValue,
-                    byteSize: desc.byteSize
+                    byteSize: desc.byteSize,
+                    cloudProvider: account.provider.rawValue,
+                    cloudAccountID: account.id,
+                    cloudFileID: entry.stableFileID
                 )
             }
         } catch {
+            guard !Task.isCancelled else { return }
             errorMessage = error.localizedDescription
+            plozzDebugLog("播放", level: "error", "云盘文件播放失败", meta: ["provider": account.provider.rawValue, "file": entry.name, "error": error.localizedDescription])
         }
     }
 
@@ -837,7 +892,7 @@ private struct QuarkQuotaBannerSection: View {
     }
 }
 
-private struct LocalDirectoryListingView: View {
+struct LocalDirectoryListingView: View {
     let source: LocalMediaSource
     let relativePath: String
     let onPlayURL: ((String, URL, TimeInterval) -> Void)?
@@ -1212,7 +1267,7 @@ private struct LocalThumbnailGridCell: View {
     }
 }
 
-private struct FnOSLibraryBrowserView: View {
+struct FnOSLibraryBrowserView: View {
     let account: FnOSServerAccount
     let onPlayURL: ((String, URL, TimeInterval) -> Void)?
 
@@ -1344,6 +1399,7 @@ private struct FnOSLibraryBrowserView: View {
                 )
             }
         } catch {
+            guard !Task.isCancelled else { return }
             errorMessage = error.localizedDescription
         }
     }

@@ -71,6 +71,7 @@ public struct CloudDriveWebLoginSheet: View {
     @State private var isFinalizing = false
     @State private var statusText: String?
     @State private var errorMessage: String?
+    @State private var finalizeTask: Task<Void, Never>?
 
     public init(
         provider: CloudDriveProvider,
@@ -119,19 +120,24 @@ public struct CloudDriveWebLoginSheet: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .cancellationAction) {
-                Button("取消") { dismiss() }
+                Button("取消") {
+                    cancelAndDismiss()
+                }
             }
             ToolbarItem(placement: .primaryAction) {
                 HStack(spacing: 10) {
                     Button {
+                        errorMessage = nil
+                        statusText = nil
                         coordinator.reload()
                     } label: {
                         Image(systemName: "arrow.clockwise")
                     }
                     .accessibilityLabel("刷新")
+                    .disabled(isFinalizing)
 
                     Button("完成登录") {
-                        Task { await manualCaptureNow() }
+                        triggerManualCapture()
                     }
                     .fontWeight(.semibold)
                     .disabled(isFinalizing)
@@ -140,14 +146,19 @@ public struct CloudDriveWebLoginSheet: View {
         }
         .onAppear {
             coordinator.onTokensCaptured = { tokens in
-                Task { @MainActor in
+                guard !isFinalizing else { return }
+                finalizeTask?.cancel()
+                finalizeTask = Task { @MainActor in
                     await finalizeLogin(tokens: tokens)
                 }
             }
             coordinator.startAutoPolling()
         }
         .onDisappear {
+            coordinator.onTokensCaptured = nil
             coordinator.stopAutoPolling()
+            finalizeTask?.cancel()
+            finalizeTask = nil
         }
     }
 
@@ -181,19 +192,41 @@ public struct CloudDriveWebLoginSheet: View {
         }
     }
 
+    private func cancelAndDismiss() {
+        coordinator.onTokensCaptured = nil
+        coordinator.stopAutoPolling()
+        finalizeTask?.cancel()
+        finalizeTask = nil
+        isFinalizing = false
+        statusText = nil
+        errorMessage = nil
+        dismiss()
+    }
+
+    private func triggerManualCapture() {
+        guard !isFinalizing else { return }
+        coordinator.resetFailedCredentialKey()
+        finalizeTask?.cancel()
+        finalizeTask = Task { @MainActor in
+            await manualCaptureNow()
+        }
+    }
+
     private func manualCaptureNow() async {
         errorMessage = nil
         statusText = "正在读取登录凭证…"
         if let tokens = await coordinator.extractCredentialsOnce() {
+            guard !Task.isCancelled else { return }
             await finalizeLogin(tokens: tokens)
         } else {
+            guard !Task.isCancelled else { return }
             statusText = nil
             errorMessage = "尚未检测到登录状态，请先在下方网页完成登录后再点「完成登录」。"
         }
     }
 
     private func finalizeLogin(tokens: CloudDriveTokens) async {
-        guard !isFinalizing else { return }
+        guard !isFinalizing, !Task.isCancelled else { return }
         isFinalizing = true
         coordinator.stopAutoPolling()
         errorMessage = nil
@@ -201,13 +234,20 @@ public struct CloudDriveWebLoginSheet: View {
         defer { isFinalizing = false }
 
         do {
+            let cookieNames = tokens.cookieHeaderValue?
+                .split(separator: ";")
+                .compactMap { $0.split(separator: "=", maxSplits: 1).first?.trimmingCharacters(in: .whitespaces) }
+                .sorted()
+                .joined(separator: ",") ?? ""
             plozzDebugLog("登录", "开始验证网盘网页凭证", meta: [
                 "provider": provider.rawValue,
                 "hasCookie": String(tokens.extraHeaders["Cookie"]?.isEmpty == false),
-                "hasAccessToken": String(!tokens.accessToken.isEmpty)
+                "hasAccessToken": String(!tokens.accessToken.isEmpty),
+                "cookieNames": cookieNames
             ])
             let client = CloudDriveClientFactory.makeClient(for: provider)
             let remoteName = try await client.fetchUserDisplayName(tokens: tokens)
+            guard !Task.isCancelled else { return }
             let trimmedDisplay = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
             let trimmedRoot = rootPath.trimmingCharacters(in: .whitespacesAndNewlines)
             let account = CloudDriveAccount(
@@ -216,15 +256,19 @@ public struct CloudDriveWebLoginSheet: View {
                 userName: remoteName,
                 rootPath: trimmedRoot.isEmpty ? "/" : trimmedRoot
             )
-            try await CloudDriveAccountStore.shared.save(account: account, tokens: tokens)
+            try await CloudDriveAccountStore.shared.saveDeduplicated(account: account, tokens: tokens)
+            guard !Task.isCancelled else { return }
+            NotificationCenter.default.post(name: .plozzCloudAccountsDidChange, object: nil)
             plozzDebugLog("登录", "网盘账号保存成功", meta: ["provider": provider.rawValue, "displayName": account.displayName, "user": remoteName ?? ""])
             statusText = "已连接 \(remoteName ?? account.displayName)"
             onConnected(account)
             dismiss()
         } catch {
+            guard !Task.isCancelled else { return }
             plozzDebugLog("登录", level: "error", "网盘凭证验证失败", meta: ["provider": provider.rawValue, "error": error.localizedDescription])
             statusText = nil
             errorMessage = "凭证验证失败，请确认已在网页登录成功：\(error.localizedDescription)"
+            coordinator.markCredentialFailed(tokens)
             coordinator.startAutoPolling()
         }
     }
@@ -238,8 +282,12 @@ private final class CloudWebLoginCoordinator: NSObject, ObservableObject, WKNavi
     var onTokensCaptured: ((CloudDriveTokens) -> Void)?
 
     private var pollTask: Task<Void, Never>?
+    private var didFinishTask: Task<Void, Never>?
     private var didEmitTokens = false
+    private var isExtracting = false
     private var didHopToPostLoginURL = false
+    private var postHopPollCount = 0
+    private var lastFailedCredentialKey: String?
 
     private static let allowedAppJumpSchemes: Set<String> = [
         "baiduyun", "baiduboxapp", "quark", "ucbrowser", "weixin", "wechat", "alipays", "alipay", "mqq", "tim"
@@ -250,7 +298,19 @@ private final class CloudWebLoginCoordinator: NSObject, ObservableObject, WKNavi
     }
 
     func reload() {
+        didEmitTokens = false
+        didHopToPostLoginURL = false
+        postHopPollCount = 0
+        lastFailedCredentialKey = nil
         webView?.reload()
+    }
+
+    func resetFailedCredentialKey() {
+        lastFailedCredentialKey = nil
+    }
+
+    func markCredentialFailed(_ tokens: CloudDriveTokens) {
+        lastFailedCredentialKey = Self.credentialFingerprint(tokens)
     }
 
     func startAutoPolling() {
@@ -260,9 +320,7 @@ private final class CloudWebLoginCoordinator: NSObject, ObservableObject, WKNavi
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 1_500_000_000)
                 guard let self, !Task.isCancelled, !self.didEmitTokens else { return }
-                if let tokens = await self.extractCredentialsOnce() {
-                    self.didEmitTokens = true
-                    self.onTokensCaptured?(tokens)
+                if await self.extractAndEmitIfReady() {
                     return
                 }
             }
@@ -272,6 +330,9 @@ private final class CloudWebLoginCoordinator: NSObject, ObservableObject, WKNavi
     func stopAutoPolling() {
         pollTask?.cancel()
         pollTask = nil
+        didFinishTask?.cancel()
+        didFinishTask = nil
+        didEmitTokens = false
     }
 
     // MARK: - WKNavigationDelegate
@@ -282,13 +343,32 @@ private final class CloudWebLoginCoordinator: NSObject, ObservableObject, WKNavi
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         isLoading = false
-        Task { @MainActor [weak self] in
-            guard let self, !self.didEmitTokens else { return }
-            if let tokens = await self.extractCredentialsOnce() {
-                self.didEmitTokens = true
-                self.onTokensCaptured?(tokens)
-            }
+        didFinishTask?.cancel()
+        didFinishTask = Task { @MainActor [weak self] in
+            guard let self, !Task.isCancelled, self.pollTask != nil, !self.didEmitTokens else { return }
+            _ = await self.extractAndEmitIfReady()
         }
+    }
+
+    private func extractAndEmitIfReady() async -> Bool {
+        guard !isExtracting, !didEmitTokens, pollTask != nil else { return false }
+        isExtracting = true
+        defer { isExtracting = false }
+        guard let tokens = await extractCredentialsOnce(),
+              !Task.isCancelled, pollTask != nil, !didEmitTokens else {
+            return false
+        }
+        let fingerprint = Self.credentialFingerprint(tokens)
+        if let failed = lastFailedCredentialKey, failed == fingerprint {
+            return false
+        }
+        didEmitTokens = true
+        onTokensCaptured?(tokens)
+        return true
+    }
+
+    private static func credentialFingerprint(_ tokens: CloudDriveTokens) -> String {
+        "\(tokens.accessToken)|\(tokens.cookieHeaderValue ?? "")"
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
@@ -355,9 +435,12 @@ private final class CloudWebLoginCoordinator: NSObject, ObservableObject, WKNavi
             if !hasSTOKEN, !didHopToPostLoginURL, let homeURL = profile.postLoginCheckURL {
                 // Visit pan.baidu.com/disk/home once after passport login so Baidu mints STOKEN for share transfer.
                 didHopToPostLoginURL = true
+                postHopPollCount = 0
                 webView.load(URLRequest(url: homeURL))
                 return nil
             }
+            postHopPollCount += 1
+            guard hasSTOKEN || (!isLoading && postHopPollCount >= 4) else { return nil }
             let cookieHeader = Self.deduplicatedCookieHeader(from: baiduCookies)
             return BaiduPanClient.buildCookieTokens(cookieHeader: cookieHeader)
 

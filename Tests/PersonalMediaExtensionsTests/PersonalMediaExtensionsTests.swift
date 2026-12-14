@@ -545,6 +545,62 @@ final class PersonalMediaExtensionsTests: XCTestCase {
         XCTAssertTrue(exported.contains("source=TG"))
     }
 
+    func testCloudMediaLoopbackProxyRegistrationAndDescriptorIfRangeFlag() async throws {
+        let remote = URL(string: "https://dl.quark.cn/video/sample.mp4?token=1")!
+        let localURL = try await CloudMediaLoopbackProxy.shared.register(
+            url: remote,
+            headers: ["Cookie": "__puus=test", "Referer": "https://pan.quark.cn/"],
+            preferredFileName: "sample.mp4"
+        )
+        XCTAssertEqual(localURL.host, "127.0.0.1")
+        XCTAssertNotNil(localURL.port)
+        XCTAssertGreaterThan(localURL.port ?? 0, 0)
+        XCTAssertEqual(localURL.pathExtension, "mp4")
+
+        let noIfRange = CloudDriveDownloadDescriptor(
+            url: remote,
+            byteSize: 1024,
+            etag: "\"abc123\"",
+            sendIfRangeHeader: false
+        )
+        XCTAssertFalse(noIfRange.sendIfRangeHeader)
+    }
+
+    func testCloudDriveAccountStoreDeduplicatesBaiduAccounts() async throws {
+        let suiteName = "plozz.dedup.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store = CloudDriveAccountStore(defaults: defaults)
+        let legacy = CloudDriveAccount(id: "legacy-1", provider: .baiduPan, displayName: "百度网盘", userName: nil)
+        try await store.save(account: legacy, tokens: CloudDriveTokens(accessToken: "stale_oauth_only"))
+
+        let fresh = CloudDriveAccount(id: "new-2", provider: .baiduPan, displayName: "百度网盘", userName: "测试用户")
+        let cookieTokens = BaiduPanClient.buildCookieTokens(cookieHeader: "BDUSS=abc; STOKEN=def")
+        try await store.saveDeduplicated(account: fresh, tokens: cookieTokens)
+
+        let remaining = await store.accounts(for: .baiduPan)
+        XCTAssertEqual(remaining.count, 1)
+        XCTAssertEqual(remaining.first?.userName, "测试用户")
+
+        try await store.saveDeduplicated(
+            account: CloudDriveAccount(id: "new-3", provider: .baiduPan, displayName: "百度网盘", userName: "测试用户"),
+            tokens: cookieTokens
+        )
+        let afterRelogin = await store.accounts(for: .baiduPan)
+        XCTAssertEqual(afterRelogin.count, 1)
+    }
+
+    func testBaiduCookieAuthNeverThrowsRefreshTokenUnavailable() async throws {
+        let client = CloudDriveOAuthClient()
+        let tokens = BaiduPanClient.buildCookieTokens(cookieHeader: "BDUSS=invalid")
+        do {
+            _ = try await client.refreshToken(provider: .baiduPan, currentTokens: tokens)
+        } catch let error as MediaTransportError {
+            XCTAssertFalse(error.localizedDescription.contains("refresh token unavailable"))
+        }
+    }
+
     func testBaiduPanShareParserAndPlayableEpisodeSorting() throws {
         let parsed = try XCTUnwrap(
             BaiduPanShareService.parseShareLink("分享链接 https://pan.baidu.com/s/1AbCdEfGhIjK 提取码: 9x2z")

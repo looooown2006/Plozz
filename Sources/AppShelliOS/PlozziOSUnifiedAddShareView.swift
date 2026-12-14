@@ -541,7 +541,10 @@ struct PlozziOSUnifiedAddShareView: View {
         VStack(spacing: 16) {
             Image(systemName: "hammer.fill").font(.system(size: 48)).foregroundStyle(palette.secondaryText)
             Text("\(kind.badgeLabel) support is coming soon").font(.headline)
-            Button("Back") { viewModel.backToConnect() }.buttonStyle(.borderedProminent)
+            Button("Back") { viewModel.backToConnect() }
+                .buttonStyle(.borderedProminent)
+                .tint(ThemePalette.brandBlue)
+                .foregroundStyle(.white)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .padding()

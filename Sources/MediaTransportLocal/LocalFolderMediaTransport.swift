@@ -1237,6 +1237,8 @@ public actor LocalFolderMediaFileSystem: MediaTransportFileSystem {
     }
 
     public func openSource(for locator: NetworkFileLocator) async throws -> MediaTransportSourceLease {
+        let accessed = rootURL.startAccessingSecurityScopedResource()
+        defer { if accessed { rootURL.stopAccessingSecurityScopedResource() } }
         let (_, targetURL) = try safeResolveURL(relativePath: locator.relativePath)
         let source = try LocalFileByteSource(fileURL: targetURL, securityScopedRootURL: rootURL)
         return MediaTransportSourceLease(source: source)

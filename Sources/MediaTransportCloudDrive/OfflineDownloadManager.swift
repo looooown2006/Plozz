@@ -456,6 +456,7 @@ public actor OfflineDownloadManager {
             remoteETag: customDescriptor?.etag
         )
         records[id] = record
+        plozzDebugLog("下载", "任务已加入队列", meta: ["provider": account.provider.rawValue, "path": remotePath, "bytes": String(max(0, expectedByteSize))])
         order.append(id)
         if let customDescriptor {
             customDescriptors[id] = customDescriptor
@@ -641,6 +642,7 @@ public actor OfflineDownloadManager {
                 }
             }
 
+            plozzDebugLog("下载", "下载地址已解析", meta: ["host": descriptor.url.host ?? "", "bytes": String(descriptor.byteSize)])
             let totalSize = descriptor.byteSize > 0 ? descriptor.byteSize : initialRecord.totalBytes
 
             // 2. Inspect existing `.part` file & validate ETag/size consistency on resume (fixes B017).
@@ -734,6 +736,7 @@ public actor OfflineDownloadManager {
                 rec.state = .completed
                 rec.errorMessage = nil
             }
+            plozzDebugLog("下载", "下载完成", meta: ["downloadedBytes": String(finalDownloadedBytes)])
             customDescriptors.removeValue(forKey: id)
             persistManifest()
             broadcastSnapshot()
@@ -746,6 +749,7 @@ public actor OfflineDownloadManager {
             persistManifest()
             broadcastSnapshot()
         } catch {
+            plozzDebugLog("下载", level: "error", "下载失败", meta: ["error": error.localizedDescription])
             writer.abort()
             if activeWorkers[id]?.token == workerToken {
                 updateRecord(id: id) { rec in

@@ -146,6 +146,7 @@ public struct CloudShareTransferOrchestrator: Sendable {
             guard let parsed = QuarkPanShareService.parseShareLink(shareInput) else {
                 throw MediaTransportError.invalidInput(reason: "无法识别夸克网盘分享链接")
             }
+            plozzDebugLog("转存", "获取夸克分享凭证")
             let session = try await quarkShareService.fetchShareToken(
                 pwdID: parsed.pwdID,
                 passcode: parsed.passcode ?? extractionCode,
@@ -161,11 +162,13 @@ public struct CloudShareTransferOrchestrator: Sendable {
                     tokens: tokens
                 )
             }
+            plozzDebugLog("转存", "夸克分享文件列表已读取", meta: ["count": String(itemsToSave.count)])
             let destFID = try await quarkClient.ensureFolderPath(
                 relativePath: cleanDest,
                 rootPath: targetAccount.rootPath,
                 tokens: tokens
             )
+            plozzDebugLog("转存", "夸克目标目录已就绪", meta: ["destFID": destFID])
             let result = try await quarkShareService.saveSharedFiles(
                 pwdID: parsed.pwdID,
                 stoken: session.stoken,
@@ -174,6 +177,7 @@ public struct CloudShareTransferOrchestrator: Sendable {
                 tokens: tokens,
                 pollUntilComplete: true
             )
+            plozzDebugLog("转存", "夸克转存完成", meta: ["savedCount": String(result.savedCount), "savedFileIDs": String(result.savedFileIDs.count)])
             return .saved(
                 provider: .quarkPan,
                 account: targetAccount,
@@ -197,6 +201,7 @@ public struct CloudShareTransferOrchestrator: Sendable {
                 rootPath: targetAccount.rootPath,
                 tokens: tokens
             )
+            plozzDebugLog("转存", "百度转存完成", meta: ["savedCount": String(result.transferredCount)])
             return .saved(
                 provider: .baiduPan,
                 account: targetAccount,
@@ -250,12 +255,13 @@ public struct CloudShareTransferOrchestrator: Sendable {
 
         switch provider {
         case .quarkPan:
+            plozzDebugLog("转存", "扫描夸克可播文件")
             let entries = try await collectPlayableEntries(
                 client: quarkClient,
                 folderRelativePath: cleanDest,
                 rootPath: savedAccount.rootPath,
                 tokens: tokens,
-                maxDepth: 2
+                maxDepth: 4
             )
             let prioritized = prioritizeSavedEntries(entries, savedFileIDs: savedFileIDs)
             guard let firstEntry = prioritized.first else {
@@ -276,6 +282,7 @@ public struct CloudShareTransferOrchestrator: Sendable {
                 throw MediaTransportError.transport(code: 404)
             }
 
+            plozzDebugLog("转存", "解析夸克播放地址", meta: ["file": firstEntry.name])
             let primaryDesc = try await resolveEntryDescriptor(
                 entry: firstEntry,
                 client: quarkClient,
@@ -323,7 +330,7 @@ public struct CloudShareTransferOrchestrator: Sendable {
                 folderRelativePath: cleanDest,
                 rootPath: savedAccount.rootPath,
                 tokens: tokens,
-                maxDepth: 2
+                maxDepth: 4
             )
             let sorted = Self.sortPlayableEntries(entries)
             plozzDebugLog("播放", "百度转存后扫描可播视频", meta: ["count": String(sorted.count), "folder": cleanDest])

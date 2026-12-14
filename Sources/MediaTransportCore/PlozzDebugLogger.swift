@@ -54,7 +54,7 @@ public actor PlozzDebugLogStore {
             category: category,
             level: level,
             message: Self.redact(message),
-            meta: meta.mapValues(Self.redact)
+            meta: Self.redactMeta(meta)
         )
         nextSequence += 1
         buffer.append(entry)
@@ -111,9 +111,10 @@ public actor PlozzDebugLogStore {
     }
 
     private static let redactionRules: [(pattern: String, template: String)] = [
-        ("(?i)(BDUSS|STOKEN|__pus|__puus|ctoken|access_token)=([^;\\s&]+)", "$1=[REDACTED]"),
-        ("(?i)(Bearer)\\s+[A-Za-z0-9._~+/-]+=*", "$1 [REDACTED]"),
-        ("(?i)(Cookie):\\s*[^\\r\\n]+", "$1: [REDACTED]")
+        (#"(?i)(BDUSS|STOKEN|__pus|__puus|ctoken|bdstoken|bdclnd|access_token|refresh_token|randsk|passcode|pwd|share_pwd)(\s*[=:]\s*)([\"']?)([^;\s&,\"'}]+)"#, "$1$2$3[REDACTED]"),
+        (#"(?i)(Bearer)\s+[A-Za-z0-9._~+/-]+=*"#, "$1 [REDACTED]"),
+        (#"(?i)(Authorization\"?\s*:\s*\"?)([^\",}\s]+)"#, "$1[REDACTED]"),
+        (#"(?i)(Cookie):\s*[^\r\n]+"#, "$1: [REDACTED]")
     ]
 
     private static func redact(_ value: String) -> String {
@@ -125,6 +126,17 @@ public actor PlozzDebugLogStore {
                 range: NSRange(result.startIndex..., in: result),
                 withTemplate: rule.template
             )
+        }
+        return result
+    }
+
+    private static func redactMeta(_ meta: [String: String]) -> [String: String] {
+        var result: [String: String] = [:]
+        for (key, value) in meta {
+            let normalizedKey = key.lowercased().filter { $0.isLetter || $0.isNumber }
+            let sensitive = ["cookie", "authorization", "bduss", "stoken", "pus", "puus", "bdstoken", "bdclnd", "accesstoken", "refreshtoken", "randsk", "passcode", "sharepwd", "password", "token"]
+                .contains { normalizedKey.contains($0) }
+            result[key] = sensitive ? "[REDACTED]" : redact(value)
         }
         return result
     }
@@ -142,4 +154,8 @@ public func plozzDebugLog(_ category: String, _ message: String, meta: [String: 
 
 public func plozzDebugLog(_ category: String, level: String, _ message: String, meta: [String: String] = [:]) {
     Task { await PlozzDebugLogStore.shared.record(category: category, level: level, message: message, meta: meta) }
+}
+
+public extension Notification.Name {
+    static let plozzCloudAccountsDidChange = Notification.Name("PlozzCloudAccountsDidChange")
 }

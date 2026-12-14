@@ -263,6 +263,13 @@ public struct QuarkPanSaveTaskResult: Codable, Hashable, Sendable {
     }
 }
 
+public struct QuarkPanPlayableStream: Hashable, Sendable {
+    public let resolution: String
+    public let url: URL
+    public let format: String
+    public let sizeBytes: Int64
+}
+
 /// Active QR-code login session returned by `QuarkPanQRLoginService.createQRSession()`.
 public struct QuarkPanQRSession: Codable, Hashable, Sendable {
     public let token: String
@@ -540,16 +547,45 @@ public struct QuarkPanClient: CloudDriveMutableBackendClient, Sendable {
         let rawMD5 = (item["md5"] as? String)?.trimmingCharacters(in: CharacterSet(charactersIn: "\" "))
         let etag = rawMD5.flatMap { $0.isEmpty ? nil : "\"\($0)\"" } ?? fallbackETag
 
-        let headers = try Self.downloadHeaders(for: tokens)
+        var headers = try Self.downloadHeaders(for: tokens)
+        let host = downloadURL.host?.lowercased() ?? ""
+        let isQuarkHost = ["quark.cn", "uc.cn", "myquark.cn"].contains { host == $0 || host.hasSuffix(".\($0)") }
+        if isQuarkHost {
+            headers["Origin"] = Self.defaultOrigin
+        } else {
+            headers = headers.filter { key, _ in
+                key.caseInsensitiveCompare("User-Agent") == .orderedSame || key.caseInsensitiveCompare("Referer") == .orderedSame
+            }
+        }
         let expiresAt = Self.inferDownloadExpiry(from: downloadURL)
+        plozzDebugLog("播放", "夸克直链解析成功", meta: ["host": downloadURL.host ?? "", "size": String(max(0, size))])
 
         return CloudDriveDownloadDescriptor(
             url: downloadURL,
             byteSize: max(0, size),
             headers: headers,
             expiresAt: expiresAt,
-            etag: etag
+            etag: etag,
+            sendIfRangeHeader: false
         )
+    }
+
+    public func resolveVideoPlayStreams(fid: String, tokens: CloudDriveTokens) async throws -> [QuarkPanPlayableStream] {
+        let url = try buildDriveURL(path: "/1/clouddrive/file/v2/play", queryItems: [URLQueryItem(name: "pr", value: "ucpro"), URLQueryItem(name: "fr", value: "pc")])
+        let body: [String: Any] = ["fid": fid, "resolutions": "normal,low,high,super,2k,4k", "supports": "fmp4,m3u8"]
+        let (json, _) = try await performPOST(url: url, jsonBody: body, tokens: tokens)
+        try Self.checkQuarkResponse(json)
+        let videoList = (json["data"] as? [String: Any])?["video_list"]
+        let list = videoList as? [[String: Any]] ?? []
+        let order = ["4k", "2k", "super", "high", "normal", "low"]
+        let streams = try list.compactMap { item in
+            let info = item["video_info"] as? [String: Any]
+            guard let raw = (info?["url"] as? String) ?? (item["url"] as? String), !raw.isEmpty else { return nil }
+            let streamURL = try CloudDriveURLValidator.validateDownloadURL(raw, provider: "Quark Pan")
+            return QuarkPanPlayableStream(resolution: item["resolution"] as? String ?? "normal", url: streamURL, format: item["format"] as? String ?? "", sizeBytes: (item["size"] as? NSNumber)?.int64Value ?? 0)
+        }.sorted { order.firstIndex(of: $0.resolution.lowercased()) ?? order.count < order.firstIndex(of: $1.resolution.lowercased()) ?? order.count }
+        plozzDebugLog("播放", "夸克转码流解析完成", meta: ["count": String(streams.count)])
+        return streams
     }
 
     // MARK: - File Management (Create, Rename, Move, Delete, Recycle Bin)
@@ -584,8 +620,26 @@ public struct QuarkPanClient: CloudDriveMutableBackendClient, Sendable {
             "dir_path": "",
             "dir_init_lock": false
         ]
-        let (json, _) = try await performPOST(url: url, jsonBody: body, tokens: tokens)
-        try Self.checkQuarkResponse(json)
+        let json: [String: Any]
+        do {
+            let result = try await performPOST(url: url, jsonBody: body, tokens: tokens)
+            let responseCode = (result.0["code"] as? NSNumber)?.intValue ?? 0
+            let responseMessage = (result.0["message"] as? String ?? "").lowercased()
+            if responseCode == 23008 || responseMessage.contains("already exist") || responseMessage.contains("已存在") {
+                let siblings = try await list(relativePath: parentRelativePath, rootPath: rootPath, tokens: tokens)
+                if let existing = siblings.first(where: { $0.name == cleanName && $0.kind == .directory }) { return existing }
+                throw MediaTransportError.protocolViolation(reason: "existing Quark Pan folder not found")
+            }
+            try Self.checkQuarkResponse(result.0)
+            json = result.0
+        } catch {
+            let nsError = error as NSError
+            let message = error.localizedDescription.lowercased()
+            guard nsError.code == 23008 || message.contains("already exist") || message.contains("已存在") else { throw error }
+            let siblings = try await list(relativePath: parentRelativePath, rootPath: rootPath, tokens: tokens)
+            if let existing = siblings.first(where: { $0.name == cleanName && $0.kind == .directory }) { return existing }
+            throw error
+        }
 
         let data = (json["data"] as? [String: Any]) ?? [:]
         let createdFID = (data["fid"] as? String) ?? ""
@@ -838,8 +892,15 @@ public struct QuarkPanClient: CloudDriveMutableBackendClient, Sendable {
                     URLQueryItem(name: "retry_index", value: String(retryIndex))
                 ]
             )
-            let (json, _) = try await performGET(url: url, tokens: tokens)
-            try Self.checkQuarkResponse(json)
+            let json: [String: Any]
+            do {
+                let response = try await performGET(url: url, tokens: tokens)
+                try Self.checkQuarkResponse(response.0)
+                json = response.0
+            } catch {
+                plozzDebugLog("转存", level: "error", "夸克转存任务轮询失败", meta: ["error": error.localizedDescription])
+                throw error
+            }
             let data = (json["data"] as? [String: Any]) ?? [:]
             let statusCode = (data["status"] as? NSNumber)?.intValue ?? 0
             let affected = (data["affected_file_num"] as? NSNumber)?.intValue ?? 0
@@ -859,12 +920,14 @@ public struct QuarkPanClient: CloudDriveMutableBackendClient, Sendable {
                 )
             }
             if statusCode == 3 {
+                plozzDebugLog("转存", level: "error", "夸克转存任务失败", meta: ["status": String(statusCode), "message": message ?? ""])
                 throw MediaTransportError.protocolViolation(reason: message ?? "Quark Pan task failed")
             }
             if retryIndex + 1 < clampedPolls {
                 try await CloudDriveHTTPExecutor.sleepRespectingCancellation(delayNs)
             }
         }
+        plozzDebugLog("转存", level: "error", "夸克转存任务轮询超时", meta: ["polls": String(clampedPolls)])
         return QuarkPanTaskStatus(
             taskID: taskID,
             statusCode: 1,
@@ -1363,8 +1426,8 @@ public struct QuarkPanShareService: Sendable {
 
         let data = json["data"] as? [String: Any]
         let list = (data?["list"] as? [[String: Any]]) ?? []
-        return list.compactMap { item in
-            guard let fid = item["fid"] as? String,
+        let result = list.compactMap { item in
+            guard let fid = (item["fid"] as? String) ?? (item["fid"] as? NSNumber).map({ String($0.int64Value) }),
                   let shareToken = item["share_fid_token"] as? String,
                   let name = item["file_name"] as? String else {
                 return nil
@@ -1381,6 +1444,8 @@ public struct QuarkPanShareService: Sendable {
                 updatedAt: updatedAt
             )
         }
+        plozzDebugLog("转存", "夸克分享文件列表已加载", meta: ["count": String(result.count)])
+        return result
     }
 
     /// Saves selected shared items into the user's Quark Pan folder and optionally polls until task completion.

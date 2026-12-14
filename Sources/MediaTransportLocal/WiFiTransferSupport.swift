@@ -645,7 +645,17 @@ public enum WiFiArchiveStreamer {
         format: WiFiArchiveFormat
     ) throws {
         guard format == .zip else { return }
+        guard items.count <= Int(UInt16.max) else {
+            throw NSError(
+                domain: "WiFiArchiveStreamer",
+                code: 413,
+                userInfo: [
+                    NSLocalizedDescriptionKey: "ZIP archive exceeds 65,535 entry limit; please download as TAR instead."
+                ]
+            )
+        }
         var simulatedOffset: UInt64 = 0
+        var centralDirBytes: UInt64 = 0
         for item in items {
             let nameLen = item.archivePath.utf8.count
             guard item.byteSize >= 0,
@@ -671,7 +681,28 @@ public enum WiFiArchiveStreamer {
                     ]
                 )
             }
+            let (nextCentral, cdOverflow) = centralDirBytes.addingReportingOverflow(UInt64(46 + nameLen))
+            guard !cdOverflow, nextCentral <= UInt64(UInt32.max) else {
+                throw NSError(
+                    domain: "WiFiArchiveStreamer",
+                    code: 413,
+                    userInfo: [
+                        NSLocalizedDescriptionKey: "ZIP central directory exceeds 32-bit ZIP limit; please download as TAR instead."
+                    ]
+                )
+            }
             simulatedOffset = nextOffset
+            centralDirBytes = nextCentral
+        }
+        let (totalSize, totalOverflow) = simulatedOffset.addingReportingOverflow(centralDirBytes)
+        guard !totalOverflow, totalSize <= UInt64(UInt32.max) else {
+            throw NSError(
+                domain: "WiFiArchiveStreamer",
+                code: 413,
+                userInfo: [
+                    NSLocalizedDescriptionKey: "Total ZIP archive exceeds standard 32-bit ZIP limit (4 GiB); please download as TAR instead."
+                ]
+            )
         }
     }
 
@@ -728,6 +759,13 @@ public enum WiFiArchiveStreamer {
                 try emitChunk(chunk)
                 offset += UInt64(chunk.count)
                 remaining -= Int64(chunk.count)
+            }
+            guard remaining == 0 else {
+                throw NSError(
+                    domain: "WiFiArchiveStreamer",
+                    code: 500,
+                    userInfo: [NSLocalizedDescriptionKey: "File '\(item.archivePath)' changed size while archiving"]
+                )
             }
 
             records.append(ZIPCentralRecord(

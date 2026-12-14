@@ -27,6 +27,8 @@ struct AddServerView: View {
     @State private var validationTask: Task<Void, Never>?
     @State private var directCloudProvider: CloudDriveProvider?
     @State private var showAddNetworkStorage = false
+    @State private var pendingDismissAfterCloudSignIn = false
+    @State private var pendingShareProviderFromStorage = false
 
     let appModel: PlozziOSAppModel
     private let initialProvider: ProviderKind?
@@ -88,19 +90,29 @@ struct AddServerView: View {
                 .navigationDestination(item: $chosenProvider) { selected in
                     connectionContent(for: selected)
                 }
-                .sheet(item: $directCloudProvider) { provider in
+                .sheet(item: $directCloudProvider, onDismiss: {
+                    if pendingDismissAfterCloudSignIn {
+                        pendingDismissAfterCloudSignIn = false
+                        dismiss()
+                    }
+                }) { provider in
                     NavigationStack {
                         CloudDriveSignInSheet(provider: provider) { _ in
-                            dismiss()
+                            pendingDismissAfterCloudSignIn = true
                         }
                     }
                 }
-                .sheet(isPresented: $showAddNetworkStorage) {
+                .sheet(isPresented: $showAddNetworkStorage, onDismiss: {
+                    if pendingShareProviderFromStorage {
+                        pendingShareProviderFromStorage = false
+                        chosenProvider = .mediaShare
+                    }
+                }) {
                     NavigationStack {
                         AddNetworkStorageView(
                             onSelectNativeShare: {
+                                pendingShareProviderFromStorage = true
                                 showAddNetworkStorage = false
-                                chosenProvider = .mediaShare
                             },
                             onSelectNativeServer: {
                                 showAddNetworkStorage = false

@@ -25,6 +25,46 @@ public actor CloudDriveAccountStore {
         self.defaultsBox = SendableUserDefaultsBox(defaults)
     }
 
+    /// Saves an authenticated account while replacing stale duplicates for the same provider/user.
+    public func saveDeduplicated(account: CloudDriveAccount, tokens: CloudDriveTokens) throws {
+        let existing = accounts(for: account.provider)
+        let matching = existing.first { candidate in
+            if let remoteName = account.userName, !remoteName.isEmpty, candidate.userName == remoteName {
+                return true
+            }
+            return candidate.userName == nil && candidate.displayName == account.displayName
+        }
+        let targetAccount: CloudDriveAccount
+        if let matching {
+            targetAccount = CloudDriveAccount(
+                id: matching.id,
+                provider: account.provider,
+                displayName: account.displayName,
+                userName: account.userName ?? matching.userName,
+                rootPath: account.rootPath
+            )
+        } else {
+            targetAccount = account
+        }
+
+        try save(account: targetAccount, tokens: tokens)
+
+        // Remove only same-user duplicates or accounts that have no usable credentials.
+        let updatedAccounts = accounts(for: account.provider)
+        for candidate in updatedAccounts where candidate.id != targetAccount.id {
+            let candidateTokens = self.tokens(for: candidate.id)
+            let isSameUser = (account.userName != nil && candidate.userName == account.userName)
+            let hasNoUsableCreds = candidateTokens == nil
+                || ((candidateTokens?.cookieHeaderValue?.isEmpty ?? true)
+                    && (candidateTokens?.refreshToken?.isEmpty ?? true)
+                    && (candidateTokens?.accessToken.isEmpty ?? true))
+            if isSameUser || hasNoUsableCreds {
+                removeAccount(id: candidate.id)
+            }
+        }
+        _ = setActiveAccount(id: targetAccount.id, for: targetAccount.provider)
+    }
+
     public func accounts() -> [CloudDriveAccount] {
         guard let data = defaultsBox.defaults.data(forKey: accountsKey),
               let decoded = try? JSONDecoder().decode([CloudDriveAccount].self, from: data) else {

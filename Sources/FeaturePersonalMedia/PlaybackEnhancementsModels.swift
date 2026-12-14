@@ -317,7 +317,7 @@ public struct VideoPictureAdjustmentsStrip: View {
                             .padding(.horizontal, 12)
                             .padding(.vertical, 6)
                             .background(
-                                isSelected ? Color.accentColor : Color.secondary.opacity(0.16),
+                                isSelected ? PersonalMediaButtonTheme.primaryBlue : Color.secondary.opacity(0.16),
                                 in: Capsule()
                             )
                             .foregroundStyle(isSelected ? .white : .primary)

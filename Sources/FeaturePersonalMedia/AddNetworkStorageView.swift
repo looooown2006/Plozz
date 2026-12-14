@@ -1,5 +1,6 @@
 import SwiftUI
 import UniformTypeIdentifiers
+import MediaTransportCore
 import MediaTransportCloudDrive
 import MediaTransportLocal
 import ProviderFnOS
@@ -54,6 +55,9 @@ public struct AddNetworkStorageView: View {
         #endif
         .task {
             await reloadAccounts()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .plozzCloudAccountsDidChange)) { _ in
+            Task { await reloadAccounts() }
         }
         .sheet(isPresented: $showingQuarkSignIn) {
             NavigationStack {
@@ -304,9 +308,11 @@ public struct AddNetworkStorageView: View {
             }
             if importedCount > 0 && failedCount == 0 {
                 statusBanner = "已导入 \(importedCount) 项到本机媒体库"
+                NotificationCenter.default.post(name: .plozzCloudAccountsDidChange, object: nil)
                 await reloadAccounts()
             } else if importedCount > 0 {
                 statusBanner = "已导入 \(importedCount) 项，\(failedCount) 项失败"
+                NotificationCenter.default.post(name: .plozzCloudAccountsDidChange, object: nil)
                 await reloadAccounts()
             } else if failedCount > 0 {
                 statusBanner = "导入失败，请检查文件权限"
@@ -342,6 +348,7 @@ public struct CloudDriveSignInSheet: View {
     @State private var manualRefreshToken = ""
     @State private var isSubmitting = false
     @State private var errorMessage: String?
+    @State private var pendingWebConnectedAccount: CloudDriveAccount?
 
     private var supportsBuiltInWebLogin: Bool {
         CloudDriveWebLoginProfile.profile(for: provider) != nil
@@ -473,15 +480,20 @@ public struct CloudDriveSignInSheet: View {
         .onChange(of: loginMode) { _, _ in
             errorMessage = nil
         }
-        .sheet(isPresented: $showingWebLogin) {
+        .sheet(isPresented: $showingWebLogin, onDismiss: {
+            if let account = pendingWebConnectedAccount {
+                pendingWebConnectedAccount = nil
+                onConnected(account)
+                dismiss()
+            }
+        }) {
             NavigationStack {
                 CloudDriveWebLoginSheet(
                     provider: provider,
                     displayName: displayName,
                     rootPath: rootPath
                 ) { account in
-                    onConnected(account)
-                    dismiss()
+                    pendingWebConnectedAccount = account
                 }
             }
         }
@@ -558,6 +570,7 @@ public struct CloudDriveSignInSheet: View {
                 customClientID: trimmedClientID.isEmpty ? nil : trimmedClientID
             )
             try await CloudDriveAccountStore.shared.save(account: account, tokens: tokens)
+            NotificationCenter.default.post(name: .plozzCloudAccountsDidChange, object: nil)
             onConnected(account)
             dismiss()
         } catch {
@@ -659,8 +672,12 @@ public struct WiFiTransferSheetView: View {
             }
         }
         .onDisappear {
+            let hadUploads = !server.uploadedFiles.isEmpty
             if server.isRunning {
                 server.stop()
+            }
+            if hadUploads {
+                NotificationCenter.default.post(name: .plozzCloudAccountsDidChange, object: nil)
             }
         }
     }
@@ -749,6 +766,7 @@ public struct FnOSSignInSheetView: View {
                 username: trimmedUser
             )
             try await FnOSAccountStore.shared.save(account: account, token: token)
+            NotificationCenter.default.post(name: .plozzCloudAccountsDidChange, object: nil)
             onConnected(account)
             dismiss()
         } catch {

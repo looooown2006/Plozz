@@ -91,6 +91,9 @@ public struct CloudFolderPickerSheet: View {
                 }
             }
         }
+        .onChange(of: selectedAccountID) { _, _ in
+            currentRelativePath = ""
+        }
         .task(id: "\(selectedAccountID)|\(currentRelativePath)") {
             await loadSubfolders()
         }
@@ -247,6 +250,8 @@ public struct CloudFolderPickerSheet: View {
     private func loadSubfolders() async {
         guard let account = selectedAccount,
               let tokens = await CloudDriveAccountStore.shared.tokens(for: account.id) else {
+            errorMessage = "账号凭证已过期，请重新登录"
+            subfolders = []
             return
         }
         isLoading = true
@@ -259,12 +264,15 @@ public struct CloudFolderPickerSheet: View {
                 rootPath: account.rootPath,
                 tokens: tokens
             )
+            guard !Task.isCancelled else { return }
             subfolders = entries
                 .filter { $0.kind == .directory }
                 .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
         } catch {
-            errorMessage = "目录读取失败：\(error.localizedDescription)"
-            subfolders = []
+            if !Task.isCancelled {
+                errorMessage = "目录读取失败：\(error.localizedDescription)"
+                subfolders = []
+            }
         }
     }
 

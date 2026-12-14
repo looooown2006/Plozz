@@ -900,6 +900,7 @@ let package = Package(
             dependencies: [
                 "CoreModels",
                 "CoreUI",
+                "MediaTransportCore",
                 "MediaTransportCloudDrive",
                 "MediaTransportLocal",
                 "ProviderFnOS",
@@ -1023,6 +1024,7 @@ let package = Package(
                 "AppRuntime",
                 "CoreModels",
                 "CoreNetworking",
+                "CoreSecureStore",
                 "CoreUI",
                 "CrashReporting",
                 "EnginePlozzigen",
@@ -1031,6 +1033,7 @@ let package = Package(
                 "FeatureHomeCore",
                 "HeroUI",
                 "FeatureLiveTV",
+                "FeatureLiveTVCore",
                 "FeaturePlayback",
                 "FeatureProfiles",
                 "FeatureSearchCore",

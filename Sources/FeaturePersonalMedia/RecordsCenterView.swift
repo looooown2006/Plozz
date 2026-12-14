@@ -542,7 +542,7 @@ public struct RecordsCenterView: View {
                 .font(.caption.weight(.medium))
                 .padding(.horizontal, 10)
                 .padding(.vertical, 5)
-                .background(isSelected ? Color.accentColor : Color.secondary.opacity(0.14), in: Capsule())
+                .background(isSelected ? PersonalMediaButtonTheme.primaryBlue : Color.secondary.opacity(0.14), in: Capsule())
                 .foregroundStyle(isSelected ? .white : .primary)
         }
         .buttonStyle(.plain)

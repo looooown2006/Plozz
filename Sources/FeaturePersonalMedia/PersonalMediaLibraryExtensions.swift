@@ -1142,7 +1142,7 @@ public struct PosterWallFilterBar: View {
         .font(.caption.weight(.medium))
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
-        .background(active ? Color.accentColor : Color.secondary.opacity(0.14), in: Capsule())
+        .background(active ? PersonalMediaButtonTheme.primaryBlue : Color.secondary.opacity(0.14), in: Capsule())
         .foregroundStyle(active ? .white : .primary)
     }
 }

@@ -1118,6 +1118,7 @@ private struct PlozziOSSettingsCompactMenu: View {
     @State private var showMetadata = false
     @State private var showHubDownloads = false
     @State private var showHubSync = false
+    @State private var showHubTrakt = false
     @State private var showHubPrivacy = false
     @State private var searchSelection: SettingsSearchEntry?
     @State private var isHeaderCollapsed = false
@@ -1283,6 +1284,7 @@ private struct PlozziOSSettingsCompactMenu: View {
                             PersonalMediaSettingsHubView(
                                 onOpenDownloads: { showHubDownloads = true },
                                 onOpenSync: { showHubSync = true },
+                                onOpenTrakt: { showHubTrakt = true },
                                 onOpenPrivacy: { showHubPrivacy = true },
                                 onOpenAddStorage: onAddServer
                             )
@@ -1509,6 +1511,9 @@ private struct PlozziOSSettingsCompactMenu: View {
         }
         .navigationDestination(isPresented: $showHubSync) {
             PlozziOSSyncSetupSettingsView(appModel: appModel)
+        }
+        .navigationDestination(isPresented: $showHubTrakt) {
+            PlozziOSTrackerSettingsView(appModel: appModel)
         }
         .navigationDestination(isPresented: $showHubPrivacy) {
             PrivacyLockSettingsView()

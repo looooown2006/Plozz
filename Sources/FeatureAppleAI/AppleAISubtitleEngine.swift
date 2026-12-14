@@ -908,7 +908,8 @@ public final class AppleAISubtitleManager: ObservableObject {
         // commit the previous active cue with an exact endTimestamp before starting the next cue.
         if let lastActivity = lastSpeechActivityDate,
            now.timeIntervalSince(lastActivity) >= settings.silenceGapSeconds,
-           let pending = activeCue {
+           let pending = activeCue,
+           pending.endTimestamp == nil {
             let finalized = AISubtitleCue(
                 id: pending.id,
                 originalText: pending.originalText,

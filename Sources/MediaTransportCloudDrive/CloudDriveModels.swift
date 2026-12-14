@@ -290,19 +290,22 @@ public struct CloudDriveDownloadDescriptor: Hashable, Sendable {
     public let headers: [String: String]
     public let expiresAt: Date?
     public let etag: String?
+    public let sendIfRangeHeader: Bool
 
     public init(
         url: URL,
         byteSize: Int64,
         headers: [String: String] = [:],
         expiresAt: Date? = nil,
-        etag: String? = nil
+        etag: String? = nil,
+        sendIfRangeHeader: Bool = true
     ) {
         self.url = url
         self.byteSize = byteSize
         self.headers = headers
         self.expiresAt = expiresAt
         self.etag = etag
+        self.sendIfRangeHeader = sendIfRangeHeader
     }
 
     public func isNearExpiry(leadTime: TimeInterval = 30, now: Date = Date()) -> Bool {

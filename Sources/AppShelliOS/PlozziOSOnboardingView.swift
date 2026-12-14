@@ -21,6 +21,8 @@ struct PlozziOSOnboardingView: View {
     @State private var showAddNetworkStorage = false
     @State private var directCloudProvider: CloudDriveProvider?
     @State private var showMediaServers = false
+    @State private var pendingEnterAfterCloudSheet = false
+    @State private var pendingShowAddShareAfterStorage = false
 
     init(
         appModel: PlozziOSAppModel,
@@ -60,20 +62,31 @@ struct PlozziOSOnboardingView: View {
         .plozzFullScreenCover(isPresented: $showAddShare) {
             PlozziOSUnifiedAddShareView(appModel: appModel)
         }
-        .sheet(item: $directCloudProvider) { provider in
+        .sheet(item: $directCloudProvider, onDismiss: {
+            if pendingEnterAfterCloudSheet {
+                pendingEnterAfterCloudSheet = false
+                onEnterPersonalMedia(false)
+            }
+        }) { provider in
             NavigationStack {
                 CloudDriveSignInSheet(provider: provider) { _ in
-                    onEnterPersonalMedia(false)
+                    pendingEnterAfterCloudSheet = true
                 }
             }
         }
         .sheet(isPresented: $showAddNetworkStorage, onDismiss: {
+            if pendingShowAddShareAfterStorage {
+                pendingShowAddShareAfterStorage = false
+                showAddShare = true
+                return
+            }
             Task {
                 async let clouds = CloudDriveAccountStore.shared.accounts()
                 async let locals = LocalMediaSourceStore.shared.sources()
                 async let fnos = FnOSAccountStore.shared.accounts()
                 let (c, l, f) = await (clouds, locals, fnos)
-                if !c.isEmpty || !l.isEmpty || !f.isEmpty {
+                let hasUserLocalFolder = l.contains { $0.id != "local-inbox" }
+                if !c.isEmpty || hasUserLocalFolder || !f.isEmpty {
                     onEnterPersonalMedia(false)
                 }
             }
@@ -81,8 +94,8 @@ struct PlozziOSOnboardingView: View {
             NavigationStack {
                 AddNetworkStorageView(
                     onSelectNativeShare: {
+                        pendingShowAddShareAfterStorage = true
                         showAddNetworkStorage = false
-                        showAddShare = true
                     },
                     onSelectNativeServer: {
                         showAddNetworkStorage = false

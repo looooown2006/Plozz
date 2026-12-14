@@ -632,8 +632,8 @@ public struct PanResourceSearchService: Sendable {
         configuration.httpMaximumConnectionsPerHost = 16
         configuration.waitsForConnectivity = false
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
-        configuration.timeoutIntervalForRequest = 6
-        configuration.timeoutIntervalForResource = 6
+        configuration.timeoutIntervalForRequest = 8
+        configuration.timeoutIntervalForResource = 8
         return URLSession(configuration: configuration)
     }()
 
@@ -764,7 +764,7 @@ public struct PanResourceSearchService: Sendable {
             }
             await withTaskGroup(of: ([PanSearchResultItem], PanSearchSourceStatus).self) { group in
                 var next = 0
-                while next < min(12, passSources.count) {
+                while next < min(8, passSources.count) {
                     let source = passSources[next]
                     group.addTask { await querySingleSource(source: source, query: searchQuery, cloudFilter: cloudFilter) }
                     next += 1

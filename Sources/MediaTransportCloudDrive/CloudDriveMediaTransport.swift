@@ -343,9 +343,20 @@ public actor CloudDriveMediaFileSystem: MediaTransportFileSystem {
         let tokens = try await validTokens(forceRefresh: false, failedAccessToken: nil)
         do {
             return try await operation(tokens)
-        } catch let error as MediaTransportError {
-            guard case .authentication = error else { throw error }
-            let refreshed = try await validTokens(forceRefresh: true, failedAccessToken: tokens.accessToken)
+        } catch let originalError as MediaTransportError {
+            guard case .authentication = originalError else { throw originalError }
+            let refreshed: CloudDriveTokens
+            do {
+                refreshed = try await validTokens(forceRefresh: true, failedAccessToken: tokens.accessToken)
+            } catch let refreshError as MediaTransportError {
+                if case .authentication(let reason) = refreshError,
+                   reason.contains("refresh token unavailable") {
+                    throw originalError
+                }
+                throw refreshError
+            } catch {
+                throw error
+            }
             return try await operation(refreshed)
         }
     }
