@@ -372,13 +372,35 @@ public struct CloudDriveOAuthClient: Sendable {
             throw MediaTransportError.authentication(reason: "百度网盘登录状态已过期，请重新一键登录")
         }
         var headers = currentTokens.extraHeaders
-        var cookies = CloudDriveCookieAuthHelper.parseCookieDictionary(headers["Cookie"] ?? currentTokens.accessToken)
-        if let http = response as? HTTPURLResponse, let fields = http.allHeaderFields as? [String: String] {
-            for cookie in HTTPCookie.cookies(withResponseHeaderFields: fields, for: request.url!) { cookies[cookie.name] = cookie.value }
+        let cookieSource = (headers["Cookie"]?.isEmpty == false)
+            ? (headers["Cookie"] ?? "")
+            : (currentTokens.accessToken.uppercased().contains("BDUSS=") ? currentTokens.accessToken : "")
+        var cookies = CloudDriveCookieAuthHelper.parseCookieDictionary(cookieSource)
+        if let http = response as? HTTPURLResponse,
+           let responseURL = http.url,
+           responseURL.scheme?.lowercased() == "https",
+           let host = responseURL.host?.lowercased(),
+           host == "baidu.com" || host.hasSuffix(".baidu.com") {
+            var fields: [String: String] = [:]
+            for (key, value) in http.allHeaderFields {
+                if let keyString = key as? String {
+                    fields[keyString] = String(describing: value)
+                }
+            }
+            for cookie in HTTPCookie.cookies(withResponseHeaderFields: fields, for: responseURL) where !cookie.name.isEmpty && !cookie.value.isEmpty {
+                let domain = cookie.domain.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
+                if domain == "baidu.com" || domain.hasSuffix(".baidu.com") {
+                    cookies[cookie.name] = cookie.value
+                }
+            }
         }
-        headers["Cookie"] = cookies.keys.sorted().map { "\($0)=\(cookies[$0] ?? "")" }.joined(separator: "; ")
-        let updatedTokens = BaiduPanClient.buildCookieTokens(cookieHeader: headers["Cookie"] ?? "")
-        if !(headers["Cookie"] ?? "").uppercased().contains("STOKEN=") {
+        let nextCookieHeader = cookies.keys.sorted().map { "\($0)=\(cookies[$0] ?? "")" }.joined(separator: "; ")
+        let updatedTokens = BaiduPanClient.buildCookieTokens(
+            cookieHeader: nextCookieHeader,
+            preservingHeaders: currentTokens.extraHeaders,
+            expiresAt: currentTokens.expiresAt
+        )
+        if cookies["STOKEN"]?.isEmpty != false {
             return await BaiduPanClient(session: session, retryPolicy: retryPolicy).ensureWebSessionSTOKEN(tokens: updatedTokens)
         }
         return updatedTokens
@@ -400,11 +422,16 @@ public struct CloudDriveOAuthClient: Sendable {
         )
         try QuarkPanClient.checkQuarkResponse(json)
 
-        // Merge any refreshed Set-Cookie values (e.g. rotated `__puus`) back into the stored Cookie header.
+        // Merge any refreshed Set-Cookie values only from HTTPS Quark responses.
         var merged = CloudDriveCookieAuthHelper.parseCookieDictionary(existingCookie)
-        let updated = QuarkPanQRLoginService.extractCookies(from: http)
-        for (k, v) in updated {
-            merged[k] = v
+        if let responseURL = http.url,
+           responseURL.scheme?.lowercased() == "https",
+           let host = responseURL.host?.lowercased(),
+           ["quark.cn", "uc.cn", "myquark.cn"].contains(where: { host == $0 || host.hasSuffix(".\($0)") }) {
+            let updated = QuarkPanQRLoginService.extractCookies(from: http)
+            for (k, v) in updated where !v.isEmpty {
+                merged[k] = v
+            }
         }
         let mergedCookie = QuarkPanQRLoginService.formatCookieHeader(merged)
         return CloudDriveCookieAuthHelper.buildCookieTokens(

@@ -331,15 +331,26 @@ public struct DanmakuService: Sendable {
         }
 
         let (data, etag, notModified) = try await fetchBoundedDataWithETag(from: url, ifNoneMatch: storedETag)
-        if notModified, let cache = diskCache,
-           let cached = await cache.load(forKey: cacheKey, allowExpired: true) {
-            await cache.touch(forKey: cacheKey, etag: etag)
-            return cached.comments
+        let responseData: Data
+        let responseETag: String?
+        if notModified {
+            if let cache = diskCache,
+               let cached = await cache.load(forKey: cacheKey, allowExpired: true) {
+                await cache.touch(forKey: cacheKey, etag: etag)
+                return cached.comments
+            }
+            // Cache entry was evicted or unreadable despite 304: re-fetch unconditioned.
+            let (freshData, freshETag, _) = try await fetchBoundedDataWithETag(from: url, ifNoneMatch: nil)
+            responseData = freshData
+            responseETag = freshETag
+        } else {
+            responseData = data
+            responseETag = etag
         }
-        guard !data.isEmpty else { return [] }
-        let parsed = Self.parsePayload(data)
+        guard !responseData.isEmpty else { return [] }
+        let parsed = Self.parsePayload(responseData)
         if !parsed.isEmpty, let cache = diskCache {
-            await cache.save(DanmakuDiskCacheEntry(key: cacheKey, etag: etag, comments: parsed))
+            await cache.save(DanmakuDiskCacheEntry(key: cacheKey, etag: responseETag, comments: parsed))
         }
         return parsed
     }
@@ -536,7 +547,7 @@ public struct DanmakuService: Sendable {
                     NSLocalizedDescriptionKey: "弹幕接口返回 HTTP \(http.statusCode)"
                 ])
             } catch {
-                if error is CancellationError || Task.isCancelled {
+                if error is CancellationError || (error as? URLError)?.code == .cancelled || Task.isCancelled {
                     throw error
                 }
                 lastError = error

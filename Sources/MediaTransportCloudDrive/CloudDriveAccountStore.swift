@@ -121,7 +121,9 @@ public actor CloudDriveAccountStore {
                 provider: account.provider,
                 displayName: account.displayName,
                 userName: account.userName ?? matching.userName,
-                rootPath: account.rootPath
+                rootPath: account.rootPath,
+                customClientID: account.customClientID ?? matching.customClientID,
+                createdAt: matching.createdAt
             )
         } else {
             targetAccount = account
@@ -130,15 +132,17 @@ public actor CloudDriveAccountStore {
         try save(account: targetAccount, tokens: tokens)
 
         // Remove only same-user duplicates or accounts that have no usable credentials.
+        let remoteUserName = account.userName.flatMap { $0.isEmpty ? nil : $0 }
         let updatedAccounts = accounts(for: account.provider)
         for candidate in updatedAccounts where candidate.id != targetAccount.id {
             let candidateTokens = self.tokens(for: candidate.id)
-            let isSameUser = (account.userName != nil && candidate.userName == account.userName)
+            let isSameUser = remoteUserName.map { candidate.userName == $0 } ?? false
+            let isSameLegacyUser = candidate.userName == nil && candidate.displayName == account.displayName
             let hasNoUsableCreds = candidateTokens == nil
                 || ((candidateTokens?.cookieHeaderValue?.isEmpty ?? true)
                     && (candidateTokens?.refreshToken?.isEmpty ?? true)
                     && (candidateTokens?.accessToken.isEmpty ?? true))
-            if isSameUser || hasNoUsableCreds {
+            if isSameUser || isSameLegacyUser || hasNoUsableCreds {
                 removeAccount(id: candidate.id)
             }
         }
@@ -240,6 +244,41 @@ public actor CloudDriveAccountStore {
         }
         try saveTokens(tokens, for: accountID)
         return true
+    }
+
+    /// Atomically merges rotated cookie key-value pairs into an existing account's tokens without suspension races.
+    @discardableResult
+    public func mergeCookieUpdates(
+        _ updated: [String: String],
+        forAccountID accountID: String,
+        requiredProvider: CloudDriveProvider? = nil
+    ) -> Bool {
+        guard !updated.isEmpty,
+              !accountID.isEmpty,
+              let account = account(id: accountID),
+              requiredProvider == nil || account.provider == requiredProvider,
+              let current = tokens(for: accountID) else {
+            return false
+        }
+        let existingHeader = current.cookieHeaderValue
+            ?? (current.accessToken.contains("=") ? current.accessToken : "")
+        var merged = CloudDriveCookieAuthHelper.parseCookieDictionary(existingHeader)
+        var changed = false
+        for (key, value) in updated where !value.isEmpty {
+            if merged[key] != value {
+                merged[key] = value
+                changed = true
+            }
+        }
+        guard changed else { return false }
+        let nextHeader = merged.keys.sorted().map { "\($0)=\(merged[$0] ?? "")" }.joined(separator: "; ")
+        let nextTokens = CloudDriveCookieAuthHelper.buildCookieTokens(
+            provider: account.provider,
+            cookieString: nextHeader,
+            expiresAt: current.expiresAt,
+            additionalHeaders: current.extraHeaders
+        )
+        return (try? saveTokensIfAccountExists(nextTokens, for: accountID)) ?? false
     }
 
     // MARK: - Multi-Account Active Selection (N005)

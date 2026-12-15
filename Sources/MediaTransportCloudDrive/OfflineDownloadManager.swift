@@ -265,7 +265,7 @@ private final class RingBufferDiskWriter: @unchecked Sendable {
         }
     }
 
-    func abort() {
+    func abort() async {
         lock.withLock {
             producerFinished = true
             writeError = MediaTransportError.cancelled
@@ -276,8 +276,11 @@ private final class RingBufferDiskWriter: @unchecked Sendable {
             for w in sw { w.resume(throwing: MediaTransportError.cancelled) }
             for w in dw { w.resume() }
         }
-        writerTask?.cancel()
-        writerTask = nil
+        if let task = writerTask {
+            task.cancel()
+            _ = await task.result
+            writerTask = nil
+        }
     }
 
     private func dequeueSlot() async -> Slot? {
@@ -693,19 +696,19 @@ public actor OfflineDownloadManager {
                 )
                 await byteSource.shutdown()
             } catch {
-                writer.abort()
+                await writer.abort()
                 await byteSource.shutdown()
                 throw error
             }
 
             guard activeWorkers[id]?.token == workerToken, records[id]?.state == .downloading else {
-                writer.abort()
+                await writer.abort()
                 return
             }
 
             // Verify completeness before finalizing (fixes B017 premature truncated completion).
             if totalSize > 0 && finalDownloadedBytes < totalSize {
-                writer.abort()
+                await writer.abort()
                 throw MediaTransportError.protocolViolation(
                     reason: "incomplete download (\(finalDownloadedBytes)/\(totalSize) bytes)"
                 )
@@ -716,15 +719,24 @@ public actor OfflineDownloadManager {
 
             guard activeWorkers[id]?.token == workerToken, records[id]?.state == .downloading else { return }
             var finalDestURL = initialRecord.destinationURL
-            if FileManager.default.fileExists(atPath: finalDestURL.path) {
-                let reserved = reservedDestinationPaths(excluding: id)
-                finalDestURL = Self.uniqueDestinationURL(
-                    in: downloadDirectory,
-                    fileName: initialRecord.fileName,
-                    reservedPaths: reserved
-                )
+            for attempt in 0..<8 {
+                if attempt > 0 || FileManager.default.fileExists(atPath: finalDestURL.path) {
+                    let reserved = reservedDestinationPaths(excluding: id)
+                    finalDestURL = Self.uniqueDestinationURL(
+                        in: downloadDirectory,
+                        fileName: initialRecord.fileName,
+                        reservedPaths: reserved
+                    )
+                }
+                do {
+                    try FileManager.default.moveItem(at: partURL, to: finalDestURL)
+                    break
+                } catch let nsError as NSError where nsError.domain == NSCocoaErrorDomain
+                    && nsError.code == CocoaError.fileWriteFileExists.rawValue
+                    && attempt < 7 {
+                    continue
+                }
             }
-            try FileManager.default.moveItem(at: partURL, to: finalDestURL)
 
             updateRecord(id: id) { rec in
                 rec.destinationURL = finalDestURL
@@ -741,16 +753,20 @@ public actor OfflineDownloadManager {
             persistManifest()
             broadcastSnapshot()
         } catch is CancellationError {
-            writer.abort()
+            await writer.abort()
             persistManifest()
             broadcastSnapshot()
         } catch MediaTransportError.cancelled {
-            writer.abort()
+            await writer.abort()
+            persistManifest()
+            broadcastSnapshot()
+        } catch let urlError as URLError where urlError.code == .cancelled {
+            await writer.abort()
             persistManifest()
             broadcastSnapshot()
         } catch {
             plozzDebugLog("下载", level: "error", "下载失败", meta: ["error": error.localizedDescription])
-            writer.abort()
+            await writer.abort()
             if activeWorkers[id]?.token == workerToken {
                 updateRecord(id: id) { rec in
                     if rec.state == .downloading {

@@ -7,9 +7,9 @@ import MediaTransportLocal
 import ProviderFnOS
 import SwiftUI
 
-/// iOS/iPadOS first-run onboarding: surfaces cloud drives (Quark / Baidu / 123 / Local / fnOS),
-/// built-in Pan search, and a direct Skip entry right at the top, while keeping Emby/Jellyfin/Plex
-/// and device-to-device pairing cleanly accessible below.
+/// iOS/iPadOS first-run onboarding — preserves Plozz's clean native provider
+/// list look while adding Cloud Drives (Quark / Baidu / 123 / Local / fnOS)
+/// alongside Emby / Jellyfin / Plex / MediaShare.
 @MainActor
 struct PlozziOSOnboardingView: View {
     @Environment(\.themePalette) private var palette
@@ -20,9 +20,10 @@ struct PlozziOSOnboardingView: View {
     @State private var showAddShare = false
     @State private var showAddNetworkStorage = false
     @State private var directCloudProvider: CloudDriveProvider?
-    @State private var showMediaServers = false
     @State private var pendingEnterAfterCloudSheet = false
     @State private var pendingShowAddShareAfterStorage = false
+    @State private var baselineStorageCountBeforeSheet: Int?
+    @State private var storagePresentationToken: UUID = UUID()
 
     init(
         appModel: PlozziOSAppModel,
@@ -37,13 +38,12 @@ struct PlozziOSOnboardingView: View {
             AppBackground(palette: palette)
             GeometryReader { geo in
                 ScrollView {
-                    VStack(spacing: 24) {
-                        Spacer(minLength: geo.size.height * (AppReleaseChannel.current.isBeta ? 0.02 : 0.05))
+                    VStack(spacing: 28) {
+                        Spacer(minLength: geo.size.height * (AppReleaseChannel.current.isBeta ? 0.02 : 0.06))
                         header
-                        cloudDriveQuickSection
-                        skipButton
-                        mediaServersDisclosure
-                        receiveButton
+                        cloudProviderChoices
+                        providerList
+                        actionFooter
                         Spacer(minLength: 28)
                     }
                     .frame(maxWidth: 640)
@@ -69,8 +69,14 @@ struct PlozziOSOnboardingView: View {
             }
         }) { provider in
             NavigationStack {
-                CloudDriveSignInSheet(provider: provider) { _ in
-                    pendingEnterAfterCloudSheet = true
+                if provider == .quarkPan {
+                    QuarkPanSignInSheet { _ in
+                        pendingEnterAfterCloudSheet = true
+                    }
+                } else {
+                    CloudDriveSignInSheet(provider: provider) { _ in
+                        pendingEnterAfterCloudSheet = true
+                    }
                 }
             }
         }
@@ -80,15 +86,22 @@ struct PlozziOSOnboardingView: View {
                 showAddShare = true
                 return
             }
-            Task {
+            let expectedToken = storagePresentationToken
+            let baseline = baselineStorageCountBeforeSheet
+            Task { @MainActor in
                 async let clouds = CloudDriveAccountStore.shared.accounts()
                 async let locals = LocalMediaSourceStore.shared.sources()
                 async let fnos = FnOSAccountStore.shared.accounts()
                 let (c, l, f) = await (clouds, locals, fnos)
-                let hasUserLocalFolder = l.contains { $0.id != "local-inbox" }
-                if !c.isEmpty || hasUserLocalFolder || !f.isEmpty {
-                    onEnterPersonalMedia(false)
+                let userLocalCount = l.filter { $0.id != "local-inbox" }.count
+                let totalNow = c.count + userLocalCount + f.count
+                guard !showAddNetworkStorage,
+                      storagePresentationToken == expectedToken,
+                      let baseline,
+                      totalNow > baseline else {
+                    return
                 }
+                onEnterPersonalMedia(false)
             }
         }) {
             NavigationStack {
@@ -99,7 +112,6 @@ struct PlozziOSOnboardingView: View {
                     },
                     onSelectNativeServer: {
                         showAddNetworkStorage = false
-                        showMediaServers = true
                     }
                 )
                 .toolbar {
@@ -112,150 +124,106 @@ struct PlozziOSOnboardingView: View {
     }
 
     private var header: some View {
-        VStack(spacing: 12) {
+        VStack(spacing: 14) {
             PlozzBrandArtwork(.neutral)
-                .frame(width: 80, height: 80)
+                .frame(width: 88, height: 88)
             PlozzBrandArtwork(.wordmark)
-                .frame(height: 34)
+                .frame(height: 38)
                 .foregroundStyle(palette.primaryText)
-            Text("网盘直连 · 本地媒体 · 全网搜盘")
+            Text("Free forever and open source.")
                 .font(.subheadline)
                 .foregroundStyle(palette.secondaryText)
         }
     }
 
-    private var cloudDriveQuickSection: some View {
-        VStack(spacing: 10) {
-            cloudActionButton(
-                title: "夸克网盘",
-                subtitle: "一键登录 / 扫码 · 支持转存直看",
-                systemImage: "cloud.bolt.fill",
-                prominent: true
-            ) {
+    private var cloudProviderChoices: some View {
+        SettingsSectionGroup {
+            cloudRow(title: "夸克网盘", systemImage: "cloud.bolt.fill", tint: .blue) {
                 directCloudProvider = .quarkPan
             }
-
-            cloudActionButton(
-                title: "百度网盘",
-                subtitle: "网页一键登录 · 免配置直连播放",
-                systemImage: "cloud.fill",
-                prominent: false
-            ) {
+            cloudRow(title: "百度网盘", systemImage: "cloud.fill", tint: .cyan) {
                 directCloudProvider = .baiduPan
             }
-
-            HStack(spacing: 10) {
-                Button {
-                    directCloudProvider = .cloud123
-                } label: {
-                    Label("123 云盘", systemImage: "externaldrive.badge.icloud")
-                        .font(.subheadline.weight(.medium))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 12)
-                }
-                .buttonStyle(.bordered)
-                .tint(palette.primaryText)
-
-                Button {
-                    showAddNetworkStorage = true
-                } label: {
-                    Label("更多网盘 / 本机", systemImage: "folder.badge.plus")
-                        .font(.subheadline.weight(.medium))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 12)
-                }
-                .buttonStyle(.bordered)
-                .tint(palette.primaryText)
+            cloudRow(title: "123 云盘", systemImage: "externaldrive.badge.icloud", tint: .indigo) {
+                directCloudProvider = .cloud123
             }
+            cloudRow(title: "更多网盘 / 本机 / 飞牛", systemImage: "folder.badge.plus", tint: .teal) {
+                storagePresentationToken = UUID()
+                let token = storagePresentationToken
+                Task { @MainActor in
+                    async let clouds = CloudDriveAccountStore.shared.accounts()
+                    async let locals = LocalMediaSourceStore.shared.sources()
+                    async let fnos = FnOSAccountStore.shared.accounts()
+                    let (c, l, f) = await (clouds, locals, fnos)
+                    guard storagePresentationToken == token else { return }
+                    baselineStorageCountBeforeSheet = c.count + l.filter { $0.id != "local-inbox" }.count + f.count
+                    showAddNetworkStorage = true
+                }
+            }
+        }
+    }
 
+    private func cloudRow(
+        title: String,
+        systemImage: String,
+        tint: Color,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 16) {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(tint.opacity(0.16))
+                    .frame(width: 40, height: 40)
+                    .overlay {
+                        Image(systemName: systemImage)
+                            .font(.body.weight(.semibold))
+                            .foregroundStyle(tint)
+                    }
+                Text(verbatim: title)
+                    .font(.headline)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 8)
+                Image(systemName: "chevron.forward")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+            }
+            .frame(minHeight: 44)
+        }
+    }
+
+    private var providerList: some View {
+        ServerProviderChoices { provider in
+            if provider == .mediaShare {
+                showAddShare = true
+            } else {
+                addProvider = OnboardingProvider(kind: provider)
+            }
+        }
+    }
+
+    private var actionFooter: some View {
+        VStack(spacing: 12) {
             Button {
-                onEnterPersonalMedia(true)
+                showReceive = true
             } label: {
-                Label("全网搜盘", systemImage: "sparkle.magnifyingglass")
+                Label("Set Up from Another Device", systemImage: "qrcode")
                     .plozzPageActionLabel()
             }
             .plozzPageActionButton(role: .secondary)
             .controlSize(.large)
             .tint(palette.accent)
-        }
-    }
 
-    private func cloudActionButton(
-        title: String,
-        subtitle: String,
-        systemImage: String,
-        prominent: Bool,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            HStack(spacing: 14) {
-                Image(systemName: systemImage)
-                    .font(.title3)
-                    .frame(width: 28)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(title)
-                        .font(.headline)
-                    Text(subtitle)
-                        .font(.caption)
-                        .opacity(0.8)
-                }
-                Spacer()
-                Image(systemName: "chevron.right")
-                    .font(.caption.weight(.semibold))
-                    .opacity(0.6)
+            Button {
+                onEnterPersonalMedia(false)
+            } label: {
+                Text("跳过，先进入首页")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(palette.secondaryText)
+                    .padding(.vertical, 6)
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 14)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .buttonStyle(.plain)
         }
-        .buttonStyle(.borderedProminent)
-        .tint(prominent ? PersonalMediaButtonTheme.primaryBlue : palette.primaryText.opacity(0.16))
-        .foregroundStyle(prominent ? Color.white : palette.primaryText)
-    }
-
-    private var skipButton: some View {
-        Button {
-            onEnterPersonalMedia(false)
-        } label: {
-            Text("跳过，直接进入")
-                .font(.subheadline.weight(.semibold))
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 10)
-        }
-        .buttonStyle(.plain)
-        .foregroundStyle(PersonalMediaButtonTheme.primaryBlue)
-    }
-
-    private var mediaServersDisclosure: some View {
-        DisclosureGroup(isExpanded: $showMediaServers) {
-            ServerProviderChoices { provider in
-                if provider == .mediaShare {
-                    showAddShare = true
-                } else {
-                    addProvider = OnboardingProvider(kind: provider)
-                }
-            }
-            .padding(.top, 12)
-        } label: {
-            Label("媒体服务器与局域网（Emby / Jellyfin / Plex / SMB）", systemImage: "server.rack")
-                .font(.subheadline.weight(.medium))
-                .foregroundStyle(palette.primaryText)
-        }
-        .tint(palette.secondaryText)
-        .padding(.horizontal, 14)
-        .padding(.vertical, 12)
-        .background(palette.primaryText.opacity(0.06), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-    }
-
-    private var receiveButton: some View {
-        Button {
-            showReceive = true
-        } label: {
-            Label("从其他设备迁移设置", systemImage: "qrcode")
-                .font(.footnote.weight(.medium))
-        }
-        .buttonStyle(.plain)
-        .foregroundStyle(palette.secondaryText)
     }
 }
 

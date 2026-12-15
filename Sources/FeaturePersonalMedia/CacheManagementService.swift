@@ -62,6 +62,7 @@ public actor CacheManagementService {
 
     private var cachedSnapshot: CacheUsageSnapshot?
     private var inFlightScanTask: Task<CacheUsageSnapshot, Never>?
+    private var scanGeneration: UInt64 = 0
 
     public init(
         cachesDirectory: URL? = nil,
@@ -136,11 +137,14 @@ public actor CacheManagementService {
             )
         }
 
+        let gen = scanGeneration
         inFlightScanTask = task
         let snapshot = await task.value
-        inFlightScanTask = nil
-        if !Task.isCancelled {
-            cachedSnapshot = snapshot
+        if scanGeneration == gen {
+            inFlightScanTask = nil
+            if !Task.isCancelled {
+                cachedSnapshot = snapshot
+            }
         }
         return snapshot
     }
@@ -151,6 +155,9 @@ public actor CacheManagementService {
         guard !categories.isEmpty else {
             return await scanSizes(forceRefresh: false)
         }
+        scanGeneration &+= 1
+        inFlightScanTask?.cancel()
+        inFlightScanTask = nil
 
         let cachesDir = cachesDirectory
         let localDir = localMetadataDirectory
@@ -222,6 +229,7 @@ public actor CacheManagementService {
 
     /// Invalidates the TTL-memoized usage snapshot so the next scan reads fresh sizes.
     public func invalidateCache() {
+        scanGeneration &+= 1
         cachedSnapshot = nil
         inFlightScanTask?.cancel()
         inFlightScanTask = nil

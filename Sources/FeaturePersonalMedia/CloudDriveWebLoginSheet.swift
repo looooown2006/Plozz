@@ -213,10 +213,11 @@ public struct CloudDriveWebLoginSheet: View {
     }
 
     private func manualCaptureNow() async {
+        guard !isFinalizing else { return }
         errorMessage = nil
         statusText = "正在读取登录凭证…"
-        if let tokens = await coordinator.extractCredentialsOnce(allowPartialBaidu: true) {
-            guard !Task.isCancelled else { return }
+        if let tokens = await coordinator.extractManualCredentialsIfReady() {
+            guard !Task.isCancelled, !isFinalizing else { return }
             await finalizeLogin(tokens: tokens)
         } else {
             guard !Task.isCancelled else { return }
@@ -319,6 +320,7 @@ private final class CloudWebLoginCoordinator: NSObject, ObservableObject, WKNavi
 
     func resetFailedCredentialKey() {
         lastFailedCredentialKey = nil
+        didEmitTokens = false
     }
 
     func markCredentialFailed(_ tokens: CloudDriveTokens) {
@@ -377,6 +379,21 @@ private final class CloudWebLoginCoordinator: NSObject, ObservableObject, WKNavi
         didEmitTokens = true
         onTokensCaptured?(tokens)
         return true
+    }
+
+    func extractManualCredentialsIfReady() async -> CloudDriveTokens? {
+        guard !isExtracting, !didEmitTokens else { return nil }
+        isExtracting = true
+        defer { isExtracting = false }
+        guard let tokens = await extractCredentialsOnce(allowPartialBaidu: true), !didEmitTokens else {
+            return nil
+        }
+        let fingerprint = Self.credentialFingerprint(tokens)
+        if let failed = lastFailedCredentialKey, failed == fingerprint {
+            return nil
+        }
+        didEmitTokens = true
+        return tokens
     }
 
     private static func credentialFingerprint(_ tokens: CloudDriveTokens) -> String {
@@ -479,11 +496,15 @@ private final class CloudWebLoginCoordinator: NSObject, ObservableObject, WKNavi
             let cleaned = (rawToken ?? "")
                 .trimmingCharacters(in: CharacterSet(charactersIn: "\"' \n\r\t"))
             guard cleaned.count > 20 else { return nil }
-            let panCookies = cookies.filter {
-                let d = $0.domain.lowercased()
-                return d.contains("123pan.") || d.contains("123865.") || d.contains("123684.")
+            let pan123BaseDomains = ["123pan.com", "123pan.cn", "123865.com", "123684.com"]
+            let now = Date()
+            let panCookies = cookies.filter { cookie in
+                guard !cookie.name.isEmpty, !cookie.value.isEmpty else { return false }
+                if let expires = cookie.expiresDate, expires <= now { return false }
+                let domain = cookie.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+                return pan123BaseDomains.contains { domain == $0 || domain.hasSuffix(".\($0)") }
             }
-            let cookieHeader = Self.deduplicatedCookieHeader(from: panCookies)
+            let cookieHeader = Self.serializeScopedCookies(panCookies)
             return Cloud123Client.buildWebSessionTokens(
                 bearerToken: cleaned,
                 cookieHeader: cookieHeader.isEmpty ? nil : cookieHeader
@@ -512,9 +533,12 @@ private final class CloudWebLoginCoordinator: NSObject, ObservableObject, WKNavi
     }
 
     private static func applicableCookieHeader(from cookies: [HTTPCookie], for targetURL: URL) -> String {
-        let matched = matchingCookies(from: cookies, for: targetURL)
+        serializeScopedCookies(matchingCookies(from: cookies, for: targetURL))
+    }
+
+    private static func serializeScopedCookies(_ cookies: [HTTPCookie]) -> String {
         // Sort ascending by domain specificity & path length so most-specific cookies win last.
-        let ordered = matched.sorted { lhs, rhs in
+        let ordered = cookies.sorted { lhs, rhs in
             let lDom = lhs.domain.trimmingCharacters(in: CharacterSet(charactersIn: ".")).count
             let rDom = rhs.domain.trimmingCharacters(in: CharacterSet(charactersIn: ".")).count
             if lDom != rDom { return lDom < rDom }

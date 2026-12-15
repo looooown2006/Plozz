@@ -11,8 +11,9 @@ import ProviderFnOS
 /// 3. 局域网存储 (SMB / FTP / NFS / SFTP)
 /// 4. 媒体服务器 (Emby / Jellyfin / Plex / fnOS)
 public struct AddNetworkStorageView: View {
-    public var onSelectNativeShare: () -> Void
-    public var onSelectNativeServer: () -> Void
+    @Environment(\.dismiss) private var dismiss
+    public var onSelectNativeShare: (() -> Void)?
+    public var onSelectNativeServer: (() -> Void)?
 
     @State private var selectedCloudProvider: CloudDriveProvider?
     @State private var showingQuarkSignIn = false
@@ -27,8 +28,8 @@ public struct AddNetworkStorageView: View {
     @State private var statusBanner: String?
 
     public init(
-        onSelectNativeShare: @escaping () -> Void = {},
-        onSelectNativeServer: @escaping () -> Void = {}
+        onSelectNativeShare: (() -> Void)? = nil,
+        onSelectNativeServer: (() -> Void)? = nil
     ) {
         self.onSelectNativeShare = onSelectNativeShare
         self.onSelectNativeServer = onSelectNativeServer
@@ -152,7 +153,7 @@ public struct AddNetworkStorageView: View {
             quarkFeaturedCard
 
             Button {
-                onSelectNativeShare()
+                triggerNativeShare()
             } label: {
                 Label("WebDAV", systemImage: "globe")
             }
@@ -227,13 +228,13 @@ public struct AddNetworkStorageView: View {
     private var lanStorageSection: some View {
         Section("局域网存储") {
             Button {
-                onSelectNativeShare()
+                triggerNativeShare()
             } label: {
                 Label("SMB（电脑 / NAS 共享文件夹）", systemImage: "externaldrive.connected.to.line.below")
             }
 
             Button {
-                onSelectNativeShare()
+                triggerNativeShare()
             } label: {
                 Label("FTP / SFTP / NFS", systemImage: "network")
             }
@@ -243,7 +244,7 @@ public struct AddNetworkStorageView: View {
     private var mediaServerSection: some View {
         Section("媒体服务器") {
             Button {
-                onSelectNativeServer()
+                triggerNativeServer()
             } label: {
                 Label("Emby / Jellyfin / Plex", systemImage: "play.tv")
             }
@@ -265,6 +266,24 @@ public struct AddNetworkStorageView: View {
     }
 
     // MARK: - Actions
+
+    private func triggerNativeShare() {
+        if let onSelectNativeShare {
+            onSelectNativeShare()
+        } else {
+            dismiss()
+            NotificationCenter.default.post(name: .plozzRequestAddNativeSource, object: "share")
+        }
+    }
+
+    private func triggerNativeServer() {
+        if let onSelectNativeServer {
+            onSelectNativeServer()
+        } else {
+            dismiss()
+            NotificationCenter.default.post(name: .plozzRequestAddNativeSource, object: "server")
+        }
+    }
 
     private func reloadAccounts() async {
         let clouds = await CloudDriveAccountStore.shared.accounts()

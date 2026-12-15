@@ -1873,6 +1873,7 @@ public final class WiFiTransferServer: ObservableObject {
     }
 
     nonisolated private static func parseByteRange(_ header: String, fileSize: Int64) -> ClosedRange<Int64>? {
+        guard fileSize > 0 else { return nil }
         let trimmed = header.trimmingCharacters(in: .whitespaces)
         guard trimmed.lowercased().hasPrefix("bytes=") else { return nil }
         let spec = String(trimmed.dropFirst(6)).split(separator: ",").first.map(String.init) ?? ""

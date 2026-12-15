@@ -91,6 +91,7 @@ public struct CloudShareTransferOrchestrator: Sendable {
     private let quarkShareService: QuarkPanShareService
     private let baiduClient: BaiduPanClient
     private let baiduShareService: BaiduPanShareService
+    private let oauthClient: CloudDriveOAuthClient
 
     public static let playableVideoExtensions: Set<String> = [
         "mp4", "mkv", "mov", "m4v", "ts", "m2ts", "avi", "flv", "webm", "rmvb", "wmv", "mpg", "mpeg", "iso"
@@ -103,13 +104,44 @@ public struct CloudShareTransferOrchestrator: Sendable {
     public init(
         accountStore: CloudDriveAccountStore = .shared,
         quarkClient: QuarkPanClient = QuarkPanClient(),
-        baiduClient: BaiduPanClient = BaiduPanClient()
+        baiduClient: BaiduPanClient = BaiduPanClient(),
+        oauthClient: CloudDriveOAuthClient = CloudDriveOAuthClient()
     ) {
         self.accountStore = accountStore
         self.quarkClient = quarkClient
         self.quarkShareService = QuarkPanShareService(client: quarkClient)
         self.baiduClient = baiduClient
         self.baiduShareService = BaiduPanShareService(client: baiduClient)
+        self.oauthClient = oauthClient
+    }
+
+    private func withAutoRefresh<T>(
+        for account: CloudDriveAccount,
+        operation: (CloudDriveTokens) async throws -> T
+    ) async throws -> T {
+        guard var tokens = await accountStore.tokens(for: account.id) else {
+            throw MediaTransportError.authentication(reason: "\(account.displayName) 登录凭证已失效，请重新登录")
+        }
+        if account.provider == .baiduPan && BaiduPanClient.isWebCookieAuth(tokens) {
+            let bootstrapped = await baiduClient.ensureWebSessionSTOKEN(tokens: tokens)
+            if BaiduPanShareService.extractCookieHeader(from: bootstrapped) != BaiduPanShareService.extractCookieHeader(from: tokens) {
+                _ = try? await accountStore.saveTokensIfAccountExists(bootstrapped, for: account.id)
+                tokens = bootstrapped
+            }
+        }
+        do {
+            return try await operation(tokens)
+        } catch MediaTransportError.authentication {
+            let refreshed = try await CloudDriveRefreshCoordinator.shared.refresh(
+                accountID: account.id,
+                provider: account.provider,
+                store: accountStore,
+                oauth: oauthClient,
+                fallbackConfig: CloudDriveOAuthConfig.fromBundle(provider: account.provider),
+                failedAccessToken: tokens.accessToken
+            )
+            return try await operation(refreshed)
+        }
     }
 
     /// Saves a share link into `destinationRelativePath` inside `account`, auto-creating missing folders.
@@ -146,45 +178,47 @@ public struct CloudShareTransferOrchestrator: Sendable {
             guard let parsed = QuarkPanShareService.parseShareLink(shareInput) else {
                 throw MediaTransportError.invalidInput(reason: "无法识别夸克网盘分享链接")
             }
-            plozzDebugLog("转存", "获取夸克分享凭证")
-            let session = try await quarkShareService.fetchShareToken(
-                pwdID: parsed.pwdID,
-                passcode: parsed.passcode ?? extractionCode,
-                tokens: tokens
-            )
-            let itemsToSave: [QuarkPanShareFileItem]
-            if let selectedQuarkItems, !selectedQuarkItems.isEmpty {
-                itemsToSave = selectedQuarkItems
-            } else {
-                itemsToSave = try await fetchAllQuarkShareRootItems(
+            return try await withAutoRefresh(for: targetAccount) { activeTokens in
+                plozzDebugLog("转存", "获取夸克分享凭证")
+                let session = try await quarkShareService.fetchShareToken(
+                    pwdID: parsed.pwdID,
+                    passcode: parsed.passcode ?? extractionCode,
+                    tokens: activeTokens
+                )
+                let itemsToSave: [QuarkPanShareFileItem]
+                if let selectedQuarkItems, !selectedQuarkItems.isEmpty {
+                    itemsToSave = selectedQuarkItems
+                } else {
+                    itemsToSave = try await fetchAllQuarkShareRootItems(
+                        pwdID: parsed.pwdID,
+                        stoken: session.stoken,
+                        tokens: activeTokens
+                    )
+                }
+                plozzDebugLog("转存", "夸克分享文件列表已读取", meta: ["count": String(itemsToSave.count)])
+                let destFID = try await quarkClient.ensureFolderPath(
+                    relativePath: cleanDest,
+                    rootPath: targetAccount.rootPath,
+                    tokens: activeTokens
+                )
+                plozzDebugLog("转存", "夸克目标目录已就绪", meta: ["destFID": destFID])
+                let result = try await quarkShareService.saveSharedFiles(
                     pwdID: parsed.pwdID,
                     stoken: session.stoken,
-                    tokens: tokens
+                    items: itemsToSave,
+                    toParentFID: destFID,
+                    tokens: activeTokens,
+                    pollUntilComplete: true
+                )
+                plozzDebugLog("转存", "夸克转存完成", meta: ["savedCount": String(result.savedCount), "savedFileIDs": String(result.savedFileIDs.count)])
+                return .saved(
+                    provider: .quarkPan,
+                    account: targetAccount,
+                    folderPath: cleanDest.isEmpty ? "/" : "/\(cleanDest)",
+                    savedCount: result.savedCount,
+                    savedFileIDs: result.savedFileIDs
                 )
             }
-            plozzDebugLog("转存", "夸克分享文件列表已读取", meta: ["count": String(itemsToSave.count)])
-            let destFID = try await quarkClient.ensureFolderPath(
-                relativePath: cleanDest,
-                rootPath: targetAccount.rootPath,
-                tokens: tokens
-            )
-            plozzDebugLog("转存", "夸克目标目录已就绪", meta: ["destFID": destFID])
-            let result = try await quarkShareService.saveSharedFiles(
-                pwdID: parsed.pwdID,
-                stoken: session.stoken,
-                items: itemsToSave,
-                toParentFID: destFID,
-                tokens: tokens,
-                pollUntilComplete: true
-            )
-            plozzDebugLog("转存", "夸克转存完成", meta: ["savedCount": String(result.savedCount), "savedFileIDs": String(result.savedFileIDs.count)])
-            return .saved(
-                provider: .quarkPan,
-                account: targetAccount,
-                folderPath: cleanDest.isEmpty ? "/" : "/\(cleanDest)",
-                savedCount: result.savedCount,
-                savedFileIDs: result.savedFileIDs
-            )
 
         case .baiduPan:
             guard BaiduPanShareService.hasWebTransferCookies(in: tokens) else {
@@ -195,20 +229,22 @@ public struct CloudShareTransferOrchestrator: Sendable {
                     reason: "百度网盘 OAuth 模式暂不支持静默转存；已自动复制提取码，可外部打开保存或在账号设置补充 Cookie 开启应用内一键直存。"
                 )
             }
-            let result = try await baiduShareService.transferShare(
-                shareInput: shareInput,
-                toRelativePath: cleanDest,
-                rootPath: targetAccount.rootPath,
-                tokens: tokens
-            )
-            plozzDebugLog("转存", "百度转存完成", meta: ["savedCount": String(result.transferredCount)])
-            return .saved(
-                provider: .baiduPan,
-                account: targetAccount,
-                folderPath: result.destinationPath,
-                savedCount: result.transferredCount,
-                savedFileIDs: []
-            )
+            return try await withAutoRefresh(for: targetAccount) { activeTokens in
+                let result = try await baiduShareService.transferShare(
+                    shareInput: shareInput,
+                    toRelativePath: cleanDest,
+                    rootPath: targetAccount.rootPath,
+                    tokens: activeTokens
+                )
+                plozzDebugLog("转存", "百度转存完成", meta: ["savedCount": String(result.transferredCount)])
+                return .saved(
+                    provider: .baiduPan,
+                    account: targetAccount,
+                    folderPath: result.destinationPath,
+                    savedCount: result.transferredCount,
+                    savedFileIDs: []
+                )
+            }
 
         default:
             return .requiresExternalOpen(
@@ -234,7 +270,25 @@ public struct CloudShareTransferOrchestrator: Sendable {
             throw MediaTransportError.authentication(reason: "\(account.displayName) 登录凭证已失效，请重新登录")
         }
 
-        // Create a clean subfolder per instant-play save when requested so newly saved episodes are isolated and easy to resolve.
+        let cleanDest = try Self.sanitizeRelativePath(destinationRelativePath)
+
+        // Snapshot pre-existing files so instant-play selects newly saved media instead of stale leftover items.
+        let preSnapshot: [RemoteFileEntry]
+        switch account.provider {
+        case .quarkPan:
+            preSnapshot = (try? await withAutoRefresh(for: account) { activeTokens in
+                try await collectPlayableEntries(client: quarkClient, folderRelativePath: cleanDest, rootPath: account.rootPath, tokens: activeTokens, maxDepth: 2)
+            }) ?? []
+        case .baiduPan:
+            preSnapshot = (try? await withAutoRefresh(for: account) { activeTokens in
+                try await collectPlayableEntries(client: baiduClient, folderRelativePath: cleanDest, rootPath: account.rootPath, tokens: activeTokens, maxDepth: 2)
+            }) ?? []
+        default:
+            preSnapshot = []
+        }
+        let preExistingPaths = Set(preSnapshot.map(\.relativePath))
+        let preExistingIDs = Set(preSnapshot.compactMap(\.stableFileID))
+
         let saveOutcome = try await saveToFolder(
             shareURL: shareURL,
             extractionCode: extractionCode,
@@ -251,30 +305,38 @@ public struct CloudShareTransferOrchestrator: Sendable {
             throw MediaTransportError.transport(code: 500)
         }
 
-        let cleanDest = try Self.sanitizeRelativePath(destinationRelativePath)
+        let activeTokens = (await accountStore.tokens(for: savedAccount.id)) ?? tokens
 
         switch provider {
         case .quarkPan:
             plozzDebugLog("转存", "扫描夸克可播文件")
-            let entries = try await collectPlayableEntries(
-                client: quarkClient,
-                folderRelativePath: cleanDest,
-                rootPath: savedAccount.rootPath,
-                tokens: tokens,
-                maxDepth: 4
+            let entries = try await withAutoRefresh(for: savedAccount) { refreshedTokens in
+                try await collectPlayableEntries(
+                    client: quarkClient,
+                    folderRelativePath: cleanDest,
+                    rootPath: savedAccount.rootPath,
+                    tokens: refreshedTokens,
+                    maxDepth: 4
+                )
+            }
+            let prioritized = prioritizeSavedEntries(
+                entries,
+                savedFileIDs: savedFileIDs,
+                excludingPaths: preExistingPaths,
+                excludingFileIDs: preExistingIDs
             )
-            let prioritized = prioritizeSavedEntries(entries, savedFileIDs: savedFileIDs)
             guard let firstEntry = prioritized.first else {
-                // Fallback: resolve directly by savedFileID if list lag occurred.
-                if let fid = savedFileIDs.first, !fid.isEmpty {
-                    let desc = try await quarkClient.resolveDownloadByFID(fid: fid, tokens: tokens)
+                // Fallback: only resolve directly by FID if `selectedQuarkItems` confirms a non-folder media file.
+                if let fid = savedFileIDs.first, !fid.isEmpty,
+                   let matchingFile = selectedQuarkItems?.first(where: { !$0.isDirectory && Self.isPlayableMediaFile($0.fileName) }) {
+                    let desc = try await quarkClient.resolveDownloadByFID(fid: fid, tokens: activeTokens)
                     let media = buildPlayableMedia(
-                        entryName: "云盘视频",
-                        relativePath: cleanDest,
+                        entryName: matchingFile.fileName,
+                        relativePath: cleanDest.isEmpty ? matchingFile.fileName : "\(cleanDest)/\(matchingFile.fileName)",
                         stableFileID: fid,
                         descriptor: desc,
                         account: savedAccount,
-                        tokens: tokens,
+                        tokens: activeTokens,
                         savedFolderPath: folderPath
                     )
                     return CloudShareInstantPlayOutcome(saveOutcome: saveOutcome, primaryMedia: media, playlist: [media])
@@ -287,7 +349,7 @@ public struct CloudShareTransferOrchestrator: Sendable {
                 entry: firstEntry,
                 client: quarkClient,
                 rootPath: savedAccount.rootPath,
-                tokens: tokens
+                tokens: activeTokens
             )
             let primaryMedia = buildPlayableMedia(
                 entryName: firstEntry.name,
@@ -295,17 +357,16 @@ public struct CloudShareTransferOrchestrator: Sendable {
                 stableFileID: firstEntry.stableFileID,
                 descriptor: primaryDesc,
                 account: savedAccount,
-                tokens: tokens,
+                tokens: activeTokens,
                 savedFolderPath: folderPath
             )
-            // Keep remaining episodes lightweight (resolve on demand or eagerly for up to 3 next items? Keep primary ready).
             var playlist: [CloudSharePlayableMedia] = [primaryMedia]
             for sibling in prioritized.dropFirst().prefix(5) {
                 if let siblingDesc = try? await resolveEntryDescriptor(
                     entry: sibling,
                     client: quarkClient,
                     rootPath: savedAccount.rootPath,
-                    tokens: tokens
+                    tokens: activeTokens
                 ) {
                     playlist.append(buildPlayableMedia(
                         entryName: sibling.name,
@@ -313,7 +374,7 @@ public struct CloudShareTransferOrchestrator: Sendable {
                         stableFileID: sibling.stableFileID,
                         descriptor: siblingDesc,
                         account: savedAccount,
-                        tokens: tokens,
+                        tokens: activeTokens,
                         savedFolderPath: folderPath
                     ))
                 }
@@ -325,23 +386,30 @@ public struct CloudShareTransferOrchestrator: Sendable {
             )
 
         case .baiduPan:
-            let entries = try await collectPlayableEntries(
-                client: baiduClient,
-                folderRelativePath: cleanDest,
-                rootPath: savedAccount.rootPath,
-                tokens: tokens,
-                maxDepth: 4
+            let entries = try await withAutoRefresh(for: savedAccount) { refreshedTokens in
+                try await collectPlayableEntries(
+                    client: baiduClient,
+                    folderRelativePath: cleanDest,
+                    rootPath: savedAccount.rootPath,
+                    tokens: refreshedTokens,
+                    maxDepth: 4
+                )
+            }
+            let prioritized = prioritizeSavedEntries(
+                entries,
+                savedFileIDs: savedFileIDs,
+                excludingPaths: preExistingPaths,
+                excludingFileIDs: preExistingIDs
             )
-            let sorted = Self.sortPlayableEntries(entries)
-            plozzDebugLog("播放", "百度转存后扫描可播视频", meta: ["count": String(sorted.count), "folder": cleanDest])
-            guard let firstEntry = sorted.first else {
+            plozzDebugLog("播放", "百度转存后扫描可播视频", meta: ["count": String(prioritized.count), "folder": cleanDest])
+            guard let firstEntry = prioritized.first else {
                 plozzDebugLog("播放", level: "error", "百度转存目录未发现可播视频", meta: ["folder": cleanDest])
                 throw MediaTransportError.protocolViolation(reason: "转存成功但目录内未找到可播放视频文件")
             }
             let primaryDesc = try await baiduClient.resolveDownload(
                 relativePath: firstEntry.relativePath,
                 rootPath: savedAccount.rootPath,
-                tokens: tokens
+                tokens: activeTokens
             )
             plozzDebugLog("播放", "百度直链解析完成", meta: ["file": firstEntry.name])
             let primaryMedia = buildPlayableMedia(
@@ -350,7 +418,7 @@ public struct CloudShareTransferOrchestrator: Sendable {
                 stableFileID: firstEntry.stableFileID,
                 descriptor: primaryDesc,
                 account: savedAccount,
-                tokens: tokens,
+                tokens: activeTokens,
                 savedFolderPath: folderPath
             )
             return CloudShareInstantPlayOutcome(
@@ -456,7 +524,9 @@ public struct CloudShareTransferOrchestrator: Sendable {
 
     private func prioritizeSavedEntries(
         _ entries: [RemoteFileEntry],
-        savedFileIDs: [String]
+        savedFileIDs: [String],
+        excludingPaths: Set<String> = [],
+        excludingFileIDs: Set<String> = []
     ) -> [RemoteFileEntry] {
         let idSet = Set(savedFileIDs)
         let directHits = entries.filter { entry in
@@ -465,6 +535,14 @@ public struct CloudShareTransferOrchestrator: Sendable {
         }
         if !directHits.isEmpty {
             return Self.sortPlayableEntries(directHits)
+        }
+        let newlyAdded = entries.filter { entry in
+            if excludingPaths.contains(entry.relativePath) { return false }
+            if let fid = entry.stableFileID, excludingFileIDs.contains(fid) { return false }
+            return true
+        }
+        if !newlyAdded.isEmpty {
+            return Self.sortPlayableEntries(newlyAdded)
         }
         // Otherwise pick entries sorted by recency group (newest batch within 120s) then natural episode order.
         if let newestDate = entries.compactMap(\.modifiedAt).max() {
@@ -501,9 +579,15 @@ public struct CloudShareTransferOrchestrator: Sendable {
         savedFolderPath: String
     ) -> CloudSharePlayableMedia {
         var headers = descriptor.headers
-        if account.provider == .quarkPan, let extra = try? QuarkPanClient.downloadHeaders(for: tokens) {
-            for (k, v) in extra where headers[k] == nil {
-                headers[k] = v
+        if account.provider == .quarkPan,
+           let extra = try? QuarkPanClient.scopedDownloadHeaders(for: descriptor.url, tokens: tokens) {
+            for (k, v) in extra {
+                if k.caseInsensitiveCompare("Cookie") == .orderedSame {
+                    let existingCookie = headers[k] ?? headers["cookie"] ?? ""
+                    headers[k] = existingCookie.isEmpty ? v : QuarkPanClient.mergeCookieHeader(v, updated: CloudDriveCookieAuthHelper.parseCookieDictionary(existingCookie))
+                } else {
+                    headers[k] = v
+                }
             }
         } else if account.provider == .baiduPan, headers["User-Agent"] == nil {
             headers["User-Agent"] = BaiduPanClient.requiredUserAgent

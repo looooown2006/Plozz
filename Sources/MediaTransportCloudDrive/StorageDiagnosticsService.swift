@@ -152,6 +152,7 @@ public actor StorageDiagnosticsService {
         if remaining <= 60 {
             let canRefresh = (tokens.refreshToken?.isEmpty == false)
                 || (tokens.clientID?.isEmpty == false && tokens.clientSecret?.isEmpty == false)
+                || tokens.hasCookieCredentials
             return (canRefresh ? .expiredRefreshable : .expiredNoRefresh, remaining)
         }
         if remaining <= 3600 {
@@ -413,6 +414,7 @@ public actor CloudDriveTokenPreWarner {
             let canRefresh = (tokens?.refreshToken?.isEmpty == false)
                 || (account.provider == .cloud123 && tokens?.clientID != nil && tokens?.clientSecret != nil)
                 || (account.provider == .quarkPan && tokens?.hasCookieCredentials == true)
+                || (account.provider == .baiduPan && tokens.map { BaiduPanClient.isWebCookieAuth($0) } == true)
 
             let action: String
             switch status {
@@ -439,29 +441,37 @@ public actor CloudDriveTokenPreWarner {
         return warnings.sorted { ($0.expiresInSeconds ?? -.infinity) < ($1.expiresInSeconds ?? -.infinity) }
     }
 
-    /// Proactively refreshes all expiring/expired refreshable accounts concurrently and returns refreshed account IDs.
+    /// Proactively refreshes all expiring/expired refreshable accounts concurrently via `CloudDriveRefreshCoordinator`.
     @discardableResult
     public func preWarmRefreshableAccounts(leadTimeSeconds: TimeInterval = 3600) async -> [String] {
         let warnings = await scanWarnings(leadTimeSeconds: leadTimeSeconds)
         let refreshable = warnings.filter(\.canAutoRefresh)
         guard !refreshable.isEmpty else { return [] }
 
-        var refreshedIDs: [String] = []
-        for warning in refreshable {
-            guard let tokens = await accountStore.tokens(for: warning.accountID) else { continue }
-            do {
-                let refreshed = try await oauthClient.refreshToken(
-                    provider: warning.provider,
-                    currentTokens: tokens,
-                    fallbackConfig: CloudDriveOAuthConfig.fromBundle(provider: warning.provider)
-                )
-                if try await accountStore.saveTokensIfAccountExists(refreshed, for: warning.accountID) {
-                    refreshedIDs.append(warning.accountID)
+        let store = self.accountStore
+        let oauth = self.oauthClient
+        return await withTaskGroup(of: String?.self) { group in
+            for warning in refreshable {
+                group.addTask {
+                    do {
+                        _ = try await CloudDriveRefreshCoordinator.shared.refresh(
+                            accountID: warning.accountID,
+                            provider: warning.provider,
+                            store: store,
+                            oauth: oauth,
+                            fallbackConfig: CloudDriveOAuthConfig.fromBundle(provider: warning.provider)
+                        )
+                        return warning.accountID
+                    } catch {
+                        return nil
+                    }
                 }
-            } catch {
-                continue
             }
+            var refreshedIDs: [String] = []
+            for await id in group {
+                if let id { refreshedIDs.append(id) }
+            }
+            return refreshedIDs
         }
-        return refreshedIDs
     }
 }

@@ -106,7 +106,7 @@ public enum ShareLinkImportParser {
             // Prefer extraction code appearing near this URL if multiple links exist.
             let tailStart = swiftRange.upperBound
             let tailEnd = trimmed.index(tailStart, offsetBy: min(48, trimmed.distance(from: tailStart, to: trimmed.endIndex)))
-            let localCode = extractCodeFromText(String(trimmed[tailStart..<tailEnd])) ?? globalCode
+            let localCode = extractCodeFromText(String(trimmed[tailStart..<tailEnd])) ?? (matches.count == 1 ? globalCode : nil)
 
             if let parsed = classify(url: url, originalInput: trimmed, fallbackExtractionCode: localCode) {
                 results.append(parsed)
@@ -147,7 +147,7 @@ public enum ShareLinkImportParser {
         }
 
         // 5. 123 Pan share URLs (`123pan.com/s/...`, `123684.com/s/...`, `123865.com/s/...`, `123pan.cn/s/...`)
-        if host.contains("123pan.") || host.contains("123684.") || host.contains("123865.") || host.contains("123912.") {
+        if hostMatches(host, baseDomains: ["123pan.com", "123pan.cn", "123684.com", "123865.com", "123912.com"]) {
             let shareID = extractSegmentAfter("/s/", in: comps.path)
             let code = queryValue("pwd", in: comps) ?? queryValue("code", in: comps) ?? fallbackExtractionCode
             return ParsedShareLinkConfig(
@@ -166,7 +166,7 @@ public enum ShareLinkImportParser {
         }
 
         // 6. Guangya Cloud share URLs
-        if host.contains("guangya.") {
+        if hostMatches(host, baseDomains: ["guangya.cloud", "guangyapan.com"]) {
             let shareID = extractSegmentAfter("/s/", in: comps.path) ?? comps.path.split(separator: "/").last.map(String.init)
             let code = queryValue("pwd", in: comps) ?? queryValue("code", in: comps) ?? fallbackExtractionCode
             return ParsedShareLinkConfig(
@@ -204,7 +204,7 @@ public enum ShareLinkImportParser {
         }
 
         // 8. OneDrive share URLs (`1drv.ms`, `onedrive.live.com`, `*.sharepoint.com`)
-        if host == "1drv.ms" || host.contains("onedrive.live.com") || host.hasSuffix(".sharepoint.com") {
+        if hostMatches(host, baseDomains: ["1drv.ms", "onedrive.live.com", "sharepoint.com"]) {
             let shareID = comps.path.split(separator: "/").last.map(String.init) ?? queryValue("resid", in: comps)
             return ParsedShareLinkConfig(
                 kind: .cloudShare,
@@ -221,7 +221,7 @@ public enum ShareLinkImportParser {
         }
 
         // 9. Dropbox share URLs (`dropbox.com/s/...`, `dropbox.com/scl/fi/...`)
-        if host.hasSuffix("dropbox.com") {
+        if hostMatches(host, baseDomains: ["dropbox.com"]) {
             let shareID = extractSegmentAfter("/s/", in: comps.path)
                 ?? extractSegmentAfter("/fi/", in: comps.path)
                 ?? extractSegmentAfter("/fo/", in: comps.path)
@@ -293,7 +293,11 @@ public enum ShareLinkImportParser {
     ) -> ParsedShareLinkConfig {
         var shareID = extractSegmentAfter("/s/", in: comps.path)
         if shareID == nil, let surl = queryValue("surl", in: comps), !surl.isEmpty {
-            shareID = surl.hasPrefix("1") ? surl : "1\(surl)"
+            if comps.path == "/share/init" {
+                shareID = (surl.count == 23 && surl.hasPrefix("1")) ? surl : "1\(surl)"
+            } else {
+                shareID = surl.hasPrefix("1") ? surl : "1\(surl)"
+            }
         }
         let code = queryValue("pwd", in: comps) ?? fallbackCode
 
@@ -407,5 +411,9 @@ public enum ShareLinkImportParser {
 
     private static func queryValue(_ name: String, in comps: URLComponents) -> String? {
         comps.queryItems?.first(where: { $0.name.caseInsensitiveCompare(name) == .orderedSame })?.value
+    }
+
+    private static func hostMatches(_ host: String, baseDomains: [String]) -> Bool {
+        baseDomains.contains { host == $0 || host.hasSuffix(".\($0)") }
     }
 }

@@ -41,6 +41,7 @@ public struct MediaBackupPayload: Codable, Equatable, Sendable {
 public enum MediaBackupError: LocalizedError, Sendable {
     case unsupportedSchemaVersion(Int)
     case invalidUTF8
+    case invalidPayload
 
     public var errorDescription: String? {
         switch self {
@@ -48,6 +49,8 @@ public enum MediaBackupError: LocalizedError, Sendable {
             return "不支持的备份版本（v\(v)）"
         case .invalidUTF8:
             return "备份数据编码无效"
+        case .invalidPayload:
+            return "备份数据包含非法或损坏的播放进度字段"
         }
     }
 }
@@ -83,6 +86,9 @@ public enum MediaBackupExportService {
         let payload = try decoder.decode(MediaBackupPayload.self, from: data)
         guard payload.schemaVersion >= 1, payload.schemaVersion <= MediaBackupPayload.currentSchemaVersion else {
             throw MediaBackupError.unsupportedSchemaVersion(payload.schemaVersion)
+        }
+        guard payload.history.allSatisfy({ $0.positionSeconds.isFinite && $0.positionSeconds >= 0 && $0.durationSeconds.isFinite && $0.durationSeconds >= 0 }) else {
+            throw MediaBackupError.invalidPayload
         }
         return payload
     }
@@ -230,6 +236,8 @@ public enum SyncConflictResolver {
         remote: PlaybackProgressRecord,
         strategy: SyncMergeStrategy
     ) -> PlaybackProgressRecord {
+        let localPos = local.positionSeconds.isFinite ? max(0, local.positionSeconds) : 0
+        let remotePos = remote.positionSeconds.isFinite ? max(0, remote.positionSeconds) : 0
         switch strategy {
         case .latestTimestamp:
             if remote.updatedAt > local.updatedAt {
@@ -238,12 +246,12 @@ public enum SyncConflictResolver {
             if local.updatedAt > remote.updatedAt {
                 return local
             }
-            return remote.positionSeconds > local.positionSeconds ? remote : local
+            return remotePos > localPos ? remote : local
         case .furthestProgress:
-            if remote.positionSeconds > local.positionSeconds {
+            if remotePos > localPos {
                 return remote
             }
-            if local.positionSeconds > remote.positionSeconds {
+            if localPos > remotePos {
                 return local
             }
             return remote.updatedAt >= local.updatedAt ? remote : local

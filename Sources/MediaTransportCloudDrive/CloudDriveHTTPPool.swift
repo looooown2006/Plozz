@@ -309,6 +309,8 @@ public enum CloudDriveHTTPExecutor {
         providerName: String,
         retryPolicy: CloudDriveRetryPolicy = .default
     ) async throws -> (Data, HTTPURLResponse) {
+        let canRetryRequest = Set(["GET", "HEAD", "PUT", "DELETE", "OPTIONS"])
+            .contains((request.httpMethod ?? "GET").uppercased())
         var attempt = 0
         while true {
             do {
@@ -326,6 +328,7 @@ public enum CloudDriveHTTPExecutor {
 
                 switch http.statusCode {
                 case 200...299:
+                    try Task.checkCancellation()
                     return (data, http)
                 case 401:
                     throw MediaTransportError.authentication(reason: "\(providerName) token expired")
@@ -334,7 +337,7 @@ public enum CloudDriveHTTPExecutor {
                 case 404:
                     throw MediaTransportError.transport(code: 404)
                 case 408:
-                    if attempt < retryPolicy.maxAttempts {
+                    if canRetryRequest && attempt < retryPolicy.maxAttempts {
                         attempt += 1
                         try await sleepRespectingCancellation(retryPolicy.delayNanoseconds(forAttempt: attempt))
                         continue
@@ -342,14 +345,14 @@ public enum CloudDriveHTTPExecutor {
                     throw MediaTransportError.timeout
                 case 429:
                     let retryAfter = http.value(forHTTPHeaderField: "Retry-After")
-                    if attempt < retryPolicy.maxAttempts {
+                    if canRetryRequest && attempt < retryPolicy.maxAttempts {
                         attempt += 1
                         try await sleepRespectingCancellation(retryPolicy.delayNanoseconds(forAttempt: attempt, retryAfterHeader: retryAfter))
                         continue
                     }
                     throw MediaTransportError.resourceBusy
                 case 500...599:
-                    if attempt < retryPolicy.maxAttempts {
+                    if canRetryRequest && attempt < retryPolicy.maxAttempts {
                         attempt += 1
                         try await sleepRespectingCancellation(retryPolicy.delayNanoseconds(forAttempt: attempt))
                         continue
@@ -359,7 +362,7 @@ public enum CloudDriveHTTPExecutor {
                     throw MediaTransportError.transport(code: http.statusCode)
                 }
             } catch let error as MediaTransportError {
-                // Retry transient network errors matching CloudDriveRetryPolicy (fixes B003, B004).
+                // Retry transient network errors matching CloudDriveRetryPolicy for idempotent methods (fixes B003, B004).
                 let isNetworkRetryable: Bool
                 switch error {
                 case .timeout:
@@ -373,7 +376,7 @@ public enum CloudDriveHTTPExecutor {
                 default:
                     isNetworkRetryable = false
                 }
-                guard isNetworkRetryable, attempt < retryPolicy.maxAttempts else {
+                guard isNetworkRetryable, canRetryRequest, attempt < retryPolicy.maxAttempts else {
                     throw error
                 }
                 attempt += 1

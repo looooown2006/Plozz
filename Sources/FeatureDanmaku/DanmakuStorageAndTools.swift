@@ -79,6 +79,7 @@ public actor DanmakuLocalDiskCache {
             if allowExpired || !cached.isExpired(now: now) {
                 return cached
             }
+            return nil
         }
 
         let fileURL = fileURL(forSafeKey: safeKey)

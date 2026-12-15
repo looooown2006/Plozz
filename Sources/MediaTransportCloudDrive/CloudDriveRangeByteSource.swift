@@ -345,6 +345,7 @@ public final class CloudDriveRangeByteSource: MediaTransportByteSource, @uncheck
     private struct State {
         var currentDescriptor: CloudDriveDownloadDescriptor
         var descriptorGeneration: UInt64 = 0
+        var contentVersion: UInt64 = 0
         var cache: O1ChunkLRUCache
         var inFlightChunks: [Int64: ChunkFlight] = [:]
         var prefetchTasks: [Int64: PrefetchFlight] = [:]
@@ -656,11 +657,12 @@ public final class CloudDriveRangeByteSource: MediaTransportByteSource, @uncheck
             return pinned
         }
 
-        var (descriptor, generation) = stateLock.withLock {
-            (state.currentDescriptor, state.descriptorGeneration)
+        var (descriptor, generation, capturedVersion) = stateLock.withLock {
+            (state.currentDescriptor, state.descriptorGeneration, state.contentVersion)
         }
         if descriptor.isNearExpiry(leadTime: 30) {
             (descriptor, generation) = try await coalescedRefreshDescriptor(failedGeneration: generation)
+            capturedVersion = stateLock.withLock { state.contentVersion }
         }
 
         let fetched: Data
@@ -669,6 +671,7 @@ public final class CloudDriveRangeByteSource: MediaTransportByteSource, @uncheck
         } catch let error as MediaTransportError {
             if case .authentication = error {
                 let (refreshed, _) = try await coalescedRefreshDescriptor(failedGeneration: generation)
+                capturedVersion = stateLock.withLock { state.contentVersion }
                 fetched = try await performRangeRequestWithRetry(descriptor: refreshed, start: start, end: end)
             } else {
                 throw error
@@ -676,15 +679,19 @@ public final class CloudDriveRangeByteSource: MediaTransportByteSource, @uncheck
         }
 
         let pinned = PinnedChunkBuffer(fetched)
-        stateLock.withLock {
+        let shouldWriteL2: Bool = stateLock.withLock {
             state.networkFetches += 1
             state.bytesDownloaded += Int64(pinned.count)
-            if !state.isClosed && pinned.count > 0 {
+            guard !state.isClosed, state.contentVersion == capturedVersion else {
+                return false
+            }
+            if pinned.count > 0 {
                 state.cache.put(index, value: pinned)
             }
+            return pinned.count > 0
         }
 
-        if let l2 = l2DiskCache, pinned.count > 0 {
+        if let l2 = l2DiskCache, shouldWriteL2 {
             let ns = l2CacheNamespace
             let size = chunkSize
             let copyForDisk = fetched
@@ -787,11 +794,29 @@ public final class CloudDriveRangeByteSource: MediaTransportByteSource, @uncheck
             let refreshFn = self.refreshDescriptor
             let newTask = Task<CloudDriveDownloadDescriptor, Error> {
                 let refreshed = try await refreshFn()
+                var stalePrefetches: [Task<Void, Never>] = []
+                var sourceChangedError: MediaTransportError?
                 self.stateLock.withLock {
-                    if !self.state.isClosed {
-                        self.state.currentDescriptor = refreshed
-                        self.state.descriptorGeneration &+= 1
+                    guard !self.state.isClosed else { return }
+                    let sizeChanged = self.byteSize > 0 && refreshed.byteSize > 0 && refreshed.byteSize != self.byteSize
+                    let etagChanged: Bool = {
+                        guard let oldTag = self.state.currentDescriptor.etag,
+                              let newTag = refreshed.etag else { return false }
+                        return oldTag != newTag
+                    }()
+                    self.state.currentDescriptor = refreshed
+                    self.state.descriptorGeneration &+= 1
+                    if sizeChanged || etagChanged {
+                        self.state.contentVersion &+= 1
+                        self.state.cache.removeAll()
+                        stalePrefetches = self.state.prefetchTasks.values.map(\.task)
+                        self.state.prefetchTasks.removeAll()
+                        sourceChangedError = MediaTransportError.sourceChanged(reason: "remote file changed during descriptor refresh")
                     }
+                }
+                stalePrefetches.forEach { $0.cancel() }
+                if let sourceChangedError {
+                    throw sourceChangedError
                 }
                 return refreshed
             }
@@ -931,20 +956,45 @@ public final class CloudDriveRangeByteSource: MediaTransportByteSource, @uncheck
             }
             return (PinnedChunkBuffer(data).zeroCopySlice(offset: 0, length: expectedMaxLen), nil)
         case 200:
+            let slice: Data
             if start == 0 {
                 if data.count <= expectedMaxLen {
-                    return (data, nil)
+                    slice = data
+                } else {
+                    slice = PinnedChunkBuffer(data).zeroCopySlice(offset: 0, length: expectedMaxLen)
                 }
-                return (PinnedChunkBuffer(data).zeroCopySlice(offset: 0, length: expectedMaxLen), nil)
+            } else {
+                let dataCount64 = Int64(data.count)
+                guard start < dataCount64, start <= Int64(Int.max) else {
+                    throw MediaTransportError.protocolViolation(reason: "truncated 200 response at offset \(start)/\(data.count)")
+                }
+                let clampedUpper64 = min(dataCount64, start + Int64(expectedMaxLen))
+                let sliceLength = Int(max(0, clampedUpper64 - start))
+                guard sliceLength > 0 else {
+                    throw MediaTransportError.protocolViolation(reason: "empty 200 slice at offset \(start)")
+                }
+                slice = PinnedChunkBuffer(data).zeroCopySlice(offset: Int(start), length: sliceLength)
             }
-            let dataCount64 = Int64(data.count)
-            guard start < dataCount64 else { return (Data(), nil) }
-            let clampedUpper64 = min(dataCount64, start + Int64(expectedMaxLen))
-            let sliceLength = Int(max(0, clampedUpper64 - start))
-            guard sliceLength > 0, start <= Int64(Int.max) else { return (Data(), nil) }
-            return (PinnedChunkBuffer(data).zeroCopySlice(offset: Int(start), length: sliceLength), nil)
+            if byteSize > 0 && slice.count < expectedMaxLen && start + Int64(slice.count) < byteSize {
+                throw MediaTransportError.protocolViolation(reason: "truncated 200 response (\(slice.count) < \(expectedMaxLen))")
+            }
+            return (slice, nil)
         case 416:
-            return (Data(), nil)
+            let totalFromHeader: Int64? = http.value(forHTTPHeaderField: "Content-Range").flatMap { header in
+                let parts = header.trimmingCharacters(in: .whitespaces).split(separator: "/", maxSplits: 1)
+                guard parts.count == 2 else { return nil }
+                return Int64(String(parts[1]).trimmingCharacters(in: .whitespaces))
+            }
+            if let totalFromHeader, byteSize > 0, totalFromHeader != byteSize {
+                throw MediaTransportError.sourceChanged(reason: "remote size changed from \(byteSize) to \(totalFromHeader)")
+            }
+            if let totalFromHeader, start >= totalFromHeader {
+                return (Data(), nil)
+            }
+            if totalFromHeader == nil && byteSize > 0 && start >= byteSize {
+                return (Data(), nil)
+            }
+            throw MediaTransportError.protocolViolation(reason: "unexpected HTTP 416 at offset \(start)/\(byteSize)")
         case 401, 403, 410:
             throw MediaTransportError.authentication(reason: "cloud download link expired (\(http.statusCode))")
         case 429:

@@ -97,6 +97,12 @@ public struct PanResourceSearchView: View {
                     Task { connectedAccounts = await CloudDriveAccountStore.shared.accounts() }
                 }
                 .onDisappear {
+                    guard !showingAddStorage,
+                          !showingSettings,
+                          !showingLiveDebug,
+                          folderPickerItem == nil,
+                          previewShareItem == nil,
+                          activePlaybackPresentation == nil else { return }
                     searchTask?.cancel()
                     searchGeneration &+= 1
                     isSearching = false
@@ -163,7 +169,16 @@ public struct PanResourceSearchView: View {
                 Task { connectedAccounts = await CloudDriveAccountStore.shared.accounts() }
             }) {
                 NavigationStack {
-                    AddNetworkStorageView()
+                    AddNetworkStorageView(
+                        onSelectNativeShare: {
+                            showingAddStorage = false
+                            NotificationCenter.default.post(name: .plozzRequestAddNativeSource, object: "share")
+                        },
+                        onSelectNativeServer: {
+                            showingAddStorage = false
+                            NotificationCenter.default.post(name: .plozzRequestAddNativeSource, object: "server")
+                        }
+                    )
                         .toolbar {
                             ToolbarItem(placement: .cancellationAction) {
                                 Button("关闭") { showingAddStorage = false }
@@ -745,7 +760,7 @@ public struct PanResourceSearchView: View {
         guard busyItemID == nil else { return }
         if let account = preferredAccount(for: item), item.cloudKind.supportsInAppTransferAndPlay {
             let folder = buildInstantPlayDestination(for: item)
-            launchTransfer { generation in
+            launchTransfer(itemID: item.id) { generation in
                 await instantSaveAndPlay(
                     item: item,
                     account: account,
@@ -773,10 +788,13 @@ public struct PanResourceSearchView: View {
         }
     }
 
-    private func launchTransfer(_ operation: @escaping @MainActor (UInt64) async -> Void) {
+    private func launchTransfer(itemID: String? = nil, _ operation: @escaping @MainActor (UInt64) async -> Void) {
         transferTask?.cancel()
         transferGeneration &+= 1
         let generation = transferGeneration
+        if let itemID {
+            busyItemID = itemID
+        }
         transferTask = Task {
             await operation(generation)
         }
@@ -825,6 +843,7 @@ public struct PanResourceSearchView: View {
                 openURL(shareURL)
             }
         } catch {
+            if error is CancellationError || (error as? URLError)?.code == .cancelled { return }
             guard !Task.isCancelled, transferGeneration == generation else { return }
             plozzDebugLog("转存", level: "error", "指定目录转存失败", meta: ["error": error.localizedDescription])
             if isPasscodeError(error) {
@@ -876,6 +895,7 @@ public struct PanResourceSearchView: View {
             statusBanner = "已转存至 \(result.primaryMedia.savedFolderPath)，正在起播 \(primary.title)"
             activePlaybackPresentation = PanPlaybackPresentation(primary: primary, playlist: playlist)
         } catch {
+            if error is CancellationError || (error as? URLError)?.code == .cancelled { return }
             guard !Task.isCancelled, transferGeneration == generation else { return }
             plozzDebugLog("转存", level: "error", "转存并播放失败", meta: ["error": error.localizedDescription])
             if isPasscodeError(error) {

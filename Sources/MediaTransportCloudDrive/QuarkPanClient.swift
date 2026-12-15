@@ -321,6 +321,56 @@ public enum QuarkPanQRStatus: Hashable, Sendable {
     case failed(String)
 }
 
+/// Caches Quark social file download tokens (`drive-social-api.quark.cn/1/clouddrive/chat/conv/file/acquire_dl_token`)
+/// per account fingerprint and `fid` with a 60-second safety margin before expiration (`kownload` pattern).
+public actor QuarkSocialTokenCache {
+    private struct Entry {
+        let token: String
+        let expiresAt: Date
+    }
+
+    private var entries: [String: Entry] = [:]
+    private let expiryMarginSeconds: TimeInterval
+
+    public init(expiryMarginSeconds: TimeInterval = 60) {
+        self.expiryMarginSeconds = max(0, expiryMarginSeconds)
+    }
+
+    public func cachedToken(
+        for fid: String,
+        tokens: CloudDriveTokens,
+        now: Date = Date()
+    ) -> String? {
+        let key = "\(CloudDriveCredentialFingerprint.make(for: tokens))|\(fid)"
+        guard let entry = entries[key] else { return nil }
+        if entry.expiresAt.addingTimeInterval(-expiryMarginSeconds) > now {
+            return entry.token
+        }
+        entries.removeValue(forKey: key)
+        return nil
+    }
+
+    public func store(
+        token: String,
+        expiresAt: Date,
+        for fid: String,
+        tokens: CloudDriveTokens
+    ) {
+        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let key = "\(CloudDriveCredentialFingerprint.make(for: tokens))|\(fid)"
+        entries[key] = Entry(token: trimmed, expiresAt: expiresAt)
+    }
+
+    public func invalidate(fid: String? = nil) {
+        if let fid {
+            entries = entries.filter { !$0.key.hasSuffix("|\(fid)") }
+        } else {
+            entries.removeAll()
+        }
+    }
+}
+
 // MARK: - Quark Pan Client
 
 /// Full Quark Pan (夸克网盘) backend client (`drive-pc.quark.cn/1/clouddrive/*`).
@@ -350,17 +400,20 @@ public struct QuarkPanClient: CloudDriveMutableBackendClient, Sendable {
     private let folderTrie: CloudDriveFolderTrieCache
     private let listCoalescer = CloudDriveRequestCoalescer<String, [RemoteFileEntry]>()
     private let resolveCoalescer = CloudDriveRequestCoalescer<String, CloudDriveDownloadDescriptor>()
+    private let socialTokenCache: QuarkSocialTokenCache
 
     public init(
         baseURL: URL = QuarkPanClient.defaultBaseURL,
         session: URLSession = CloudDriveHTTPPool.shared.apiSession,
         retryPolicy: CloudDriveRetryPolicy = .default,
-        folderTrie: CloudDriveFolderTrieCache = CloudDriveFolderTrieCache()
+        folderTrie: CloudDriveFolderTrieCache = CloudDriveFolderTrieCache(),
+        socialTokenCache: QuarkSocialTokenCache = QuarkSocialTokenCache()
     ) {
         self.baseURL = baseURL
         self.session = session
         self.retryPolicy = retryPolicy
         self.folderTrie = folderTrie
+        self.socialTokenCache = socialTokenCache
     }
 
     // MARK: - Account, Cookie Validation, Quota & SVIP
@@ -577,11 +630,107 @@ public struct QuarkPanClient: CloudDriveMutableBackendClient, Sendable {
         )
     }
 
-    public func resolveVideoPlayStreams(fid: String, tokens: CloudDriveTokens) async throws -> [QuarkPanPlayableStream] {
-        let url = try buildDriveURL(path: "/1/clouddrive/file/v2/play", queryItems: [URLQueryItem(name: "pr", value: "ucpro"), URLQueryItem(name: "fr", value: "pc")])
-        let body: [String: Any] = ["fid": fid, "resolutions": "normal,low,high,super,2k,4k", "supports": "fmp4,m3u8"]
-        let (json, response) = try await performPOST(url: url, jsonBody: body, tokens: tokens)
+    /// Acquires and caches a Quark social download token (`drive-social-api.quark.cn`) with a 60-second expiry margin.
+    public func acquireSocialDownloadToken(
+        fid: String,
+        tokens: CloudDriveTokens,
+        now: Date = Date(),
+        forceRefresh: Bool = false
+    ) async throws -> String {
+        let trimmedFID = fid.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedFID.isEmpty else {
+            throw MediaTransportError.invalidInput(reason: "Quark Pan fid missing")
+        }
+        if !forceRefresh,
+           let cached = await socialTokenCache.cachedToken(for: trimmedFID, tokens: tokens, now: now) {
+            return cached
+        }
+
+        var comps = URLComponents(string: "https://drive-social-api.quark.cn/1/clouddrive/chat/conv/file/acquire_dl_token")!
+        comps.queryItems = [
+            URLQueryItem(name: "pr", value: "ucpro"),
+            URLQueryItem(name: "fr", value: "pc")
+        ]
+        guard let url = comps.url else {
+            throw MediaTransportError.invalidInput(reason: "invalid Quark social token URL")
+        }
+        let body: [String: Any] = ["fid": trimmedFID]
+        let (json, _) = try await performPOST(url: url, jsonBody: body, tokens: tokens)
         try Self.checkQuarkResponse(json)
+
+        let data = (json["data"] as? [String: Any]) ?? json
+        guard let dlToken = ((data["dl_token"] as? String) ?? (data["token"] as? String))?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              !dlToken.isEmpty else {
+            throw MediaTransportError.protocolViolation(reason: "Quark social dl_token missing")
+        }
+
+        let expiresAt: Date
+        if let expRaw = (data["expired_at"] as? NSNumber)?.doubleValue {
+            let seconds = expRaw > 10_000_000_000 ? expRaw / 1000.0 : expRaw
+            expiresAt = Date(timeIntervalSince1970: seconds)
+        } else if let ttl = (data["ttl"] as? NSNumber)?.doubleValue, ttl > 0 {
+            expiresAt = now.addingTimeInterval(ttl)
+        } else {
+            expiresAt = now.addingTimeInterval(300)
+        }
+
+        await socialTokenCache.store(token: dlToken, expiresAt: expiresAt, for: trimmedFID, tokens: tokens)
+        return dlToken
+    }
+
+    public func resolveVideoPlayStreams(fid: String, tokens: CloudDriveTokens) async throws -> [QuarkPanPlayableStream] {
+        let primaryStreams = try await fetchVideoPlayStreams(
+            path: "/1/clouddrive/file/v2/play",
+            supports: "fmp4,m3u8",
+            resolutions: "normal,low,high,super,2k,4k",
+            fid: fid,
+            tokens: tokens,
+            allowProjectFallbackOnError: true
+        )
+        if let primaryStreams, !primaryStreams.isEmpty {
+            plozzDebugLog("播放", "夸克转码流解析完成", meta: ["count": String(primaryStreams.count)])
+            return primaryStreams
+        }
+
+        // Fallback to `/file/v2/play/project` (OpenList pattern) with Dolby Vision & fmp4_av support.
+        let fallbackStreams = try await fetchVideoPlayStreams(
+            path: "/1/clouddrive/file/v2/play/project",
+            supports: "fmp4_av,m3u8,dolby_vision",
+            resolutions: "low,normal,high,super,2k,4k",
+            fid: fid,
+            tokens: tokens,
+            allowProjectFallbackOnError: false
+        ) ?? []
+        plozzDebugLog("播放", "夸克转码流解析完成", meta: ["count": String(fallbackStreams.count), "endpoint": "project"])
+        return fallbackStreams
+    }
+
+    private func fetchVideoPlayStreams(
+        path: String,
+        supports: String,
+        resolutions: String,
+        fid: String,
+        tokens: CloudDriveTokens,
+        allowProjectFallbackOnError: Bool
+    ) async throws -> [QuarkPanPlayableStream]? {
+        let url = try buildDriveURL(path: path, queryItems: [URLQueryItem(name: "pr", value: "ucpro"), URLQueryItem(name: "fr", value: "pc")])
+        let body: [String: Any] = ["fid": fid, "resolutions": resolutions, "supports": supports]
+        let json: [String: Any]
+        let response: HTTPURLResponse
+        do {
+            (json, response) = try await performPOST(url: url, jsonBody: body, tokens: tokens)
+            try Self.checkQuarkResponse(json)
+        } catch {
+            if error is CancellationError || (error as? URLError)?.code == .cancelled || Task.isCancelled {
+                throw error
+            }
+            if let mtError = error as? MediaTransportError, case .authentication = mtError { throw error }
+            if allowProjectFallbackOnError {
+                return nil
+            }
+            throw error
+        }
         let refreshedTokens = Self.mergingSetCookies(from: response, into: tokens)
         let videoList = (json["data"] as? [String: Any])?["video_list"]
         let list = videoList as? [[String: Any]] ?? []
@@ -595,11 +744,10 @@ public struct QuarkPanClient: CloudDriveMutableBackendClient, Sendable {
                 resolution: item["resolution"] as? String ?? "normal",
                 url: streamURL,
                 format: item["format"] as? String ?? "",
-                sizeBytes: (item["size"] as? NSNumber)?.int64Value ?? 0,
+                sizeBytes: (item["size"] as? NSNumber)?.int64Value ?? (info?["size"] as? NSNumber)?.int64Value ?? 0,
                 headers: streamHeaders
             )
         }.sorted { order.firstIndex(of: $0.resolution.lowercased()) ?? order.count < order.firstIndex(of: $1.resolution.lowercased()) ?? order.count }
-        plozzDebugLog("播放", "夸克转码流解析完成", meta: ["count": String(streams.count)])
         return streams
     }
 
@@ -1132,7 +1280,8 @@ public struct QuarkPanClient: CloudDriveMutableBackendClient, Sendable {
             let total = (metadata?["_total"] as? NSNumber)?.intValue
 
             for item in list {
-                guard let name = item["file_name"] as? String, !name.isEmpty else { continue }
+                guard let rawName = item["file_name"] as? String, !rawName.isEmpty else { continue }
+                let name = Self.unescapeHTMLEntities(rawName)
                 let fid = (item["fid"] as? String) ?? (item["fid"] as? NSNumber).map { String($0.int64Value) }
                 let isDir = (item["dir"] as? Bool) ?? ((item["file_type"] as? NSNumber)?.intValue == 0)
                 let rel = cleanBase.isEmpty ? name : "\(cleanBase)/\(name)"
@@ -1239,11 +1388,35 @@ public struct QuarkPanClient: CloudDriveMutableBackendClient, Sendable {
         )
     }
 
-    /// Merges any `Set-Cookie` headers (such as rotated `__puus`) from `response` into a copy of `tokens`.
+    /// Merges any `Set-Cookie` headers (such as rotated `__puus` / `__pus`) from `response` into a copy of `tokens`.
     public static func mergingSetCookies(from response: HTTPURLResponse, into tokens: CloudDriveTokens) -> CloudDriveTokens {
-        let updated = QuarkPanQRLoginService.extractCookies(from: response)
+        let updated = extractRotatedAuthCookies(from: response)
         guard !updated.isEmpty else { return tokens }
         let existing = (try? extractCookieHeader(from: tokens)) ?? ""
+        let mergedHeader = mergeCookieHeader(existing, updated: updated)
+        guard !mergedHeader.isEmpty, mergedHeader != existing else { return tokens }
+        return CloudDriveCookieAuthHelper.buildCookieTokens(
+            provider: .quarkPan,
+            cookieString: mergedHeader,
+            expiresAt: tokens.expiresAt,
+            additionalHeaders: tokens.extraHeaders
+        )
+    }
+
+    /// Extracts rotated Quark auth cookies (`__puus`, `__pus`, `ctoken`, `b-user-id`) from any API or CDN response.
+    public static func extractRotatedAuthCookies(from response: HTTPURLResponse) -> [String: String] {
+        let parsed = QuarkPanQRLoginService.extractCookies(from: response)
+        let authKeys: Set<String> = ["__puus", "__pus", "ctoken", "b-user-id"]
+        var filtered: [String: String] = [:]
+        for (key, value) in parsed where authKeys.contains(key.lowercased()) && !value.isEmpty {
+            filtered[key] = value
+        }
+        return filtered
+    }
+
+    /// Merges rotated cookie key-value pairs into an existing `Cookie` header string.
+    public static func mergeCookieHeader(_ existing: String, updated: [String: String]) -> String {
+        guard !updated.isEmpty else { return existing }
         var merged = CloudDriveCookieAuthHelper.parseCookieDictionary(existing)
         var changed = false
         for (key, value) in updated where !value.isEmpty {
@@ -1252,14 +1425,44 @@ public struct QuarkPanClient: CloudDriveMutableBackendClient, Sendable {
                 changed = true
             }
         }
-        guard changed else { return tokens }
-        let cookieString = QuarkPanQRLoginService.formatCookieHeader(merged)
-        return CloudDriveCookieAuthHelper.buildCookieTokens(
-            provider: .quarkPan,
-            cookieString: cookieString.isEmpty ? existing : cookieString,
-            expiresAt: tokens.expiresAt,
-            additionalHeaders: tokens.extraHeaders
-        )
+        guard changed else { return existing }
+        return QuarkPanQRLoginService.formatCookieHeader(merged)
+    }
+
+    /// Persists rotated `__puus`/`__pus` cookies back into `CloudDriveAccountStore` atomically (only for Quark accounts).
+    public static func persistRotatedCookies(
+        _ rotated: [String: String],
+        accountID: String,
+        store: CloudDriveAccountStore = .shared
+    ) async {
+        guard !rotated.isEmpty, !accountID.isEmpty else { return }
+        _ = await store.mergeCookieUpdates(rotated, forAccountID: accountID, requiredProvider: .quarkPan)
+    }
+
+    /// Decodes HTML entities commonly returned in Quark file listings (`&amp;`, `&lt;`, `&#39;`, etc.).
+    public static func unescapeHTMLEntities(_ text: String) -> String {
+        guard text.contains("&") else { return text }
+        var out = text
+            .replacingOccurrences(of: "&quot;", with: "\"")
+            .replacingOccurrences(of: "&apos;", with: "'")
+            .replacingOccurrences(of: "&#39;", with: "'")
+            .replacingOccurrences(of: "&lt;", with: "<")
+            .replacingOccurrences(of: "&gt;", with: ">")
+        if let regex = try? NSRegularExpression(pattern: #"&#(x?[0-9A-Fa-f]+);"#) {
+            let ns = out as NSString
+            let matches = regex.matches(in: out, range: NSRange(location: 0, length: ns.length))
+            for match in matches.reversed() {
+                guard match.numberOfRanges >= 2 else { continue }
+                let token = ns.substring(with: match.range(at: 1))
+                let scalarVal: UInt32? = token.hasPrefix("x") || token.hasPrefix("X")
+                    ? UInt32(token.dropFirst(), radix: 16)
+                    : UInt32(token, radix: 10)
+                if let val = scalarVal, let scalar = UnicodeScalar(val) {
+                    out = (out as NSString).replacingCharacters(in: match.range, with: String(scalar))
+                }
+            }
+        }
+        return out.replacingOccurrences(of: "&amp;", with: "&")
     }
 
     /// Builds destination-scoped headers for Quark CDN downloads and HLS transcode playback.
@@ -1519,9 +1722,10 @@ public struct QuarkPanShareService: Sendable {
         let result = list.compactMap { (item: [String: Any]) -> QuarkPanShareFileItem? in
             guard let fid = (item["fid"] as? String) ?? (item["fid"] as? NSNumber).map({ String($0.int64Value) }),
                   let shareToken = item["share_fid_token"] as? String,
-                  let name = item["file_name"] as? String else {
+                  let rawName = item["file_name"] as? String else {
                 return nil
             }
+            let name = QuarkPanClient.unescapeHTMLEntities(rawName)
             let isDir = (item["dir"] as? Bool) ?? ((item["file_type"] as? NSNumber)?.intValue == 0)
             let size = (item["size"] as? NSNumber)?.int64Value ?? 0
             let updatedAt = QuarkPanClient.parseQuarkTimestamp(item["updated_at"])
@@ -1592,10 +1796,13 @@ public struct QuarkPanShareService: Sendable {
         if let taskID, !taskID.isEmpty, pollUntilComplete {
             let status = try await client.pollTask(taskID: taskID, tokens: tokens)
             await client.invalidateFolderCache(tokens: tokens)
+            let resolvedSavedCount = status.finished
+                ? (status.affectedCount > 0 ? status.affectedCount : status.savedFileIDs.count)
+                : status.affectedCount
             return QuarkPanSaveTaskResult(
                 taskID: taskID,
                 completed: status.finished,
-                savedCount: max(status.affectedCount, items.count),
+                savedCount: resolvedSavedCount,
                 destinationFolderID: toParentFID,
                 savedFileIDs: status.savedFileIDs,
                 message: status.message

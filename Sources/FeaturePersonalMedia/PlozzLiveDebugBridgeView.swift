@@ -31,10 +31,15 @@ public final class PlozzLiveDebugServer: ObservableObject {
     @Published public private(set) var isRunning = false
     @Published public private(set) var port: UInt16 = 8765
     @Published public private(set) var ipAddress = "127.0.0.1"
+    @Published public private(set) var sessionToken: String = Self.makeSessionToken()
     @Published public private(set) var lastError: String?
 
     private var listener: NWListener?
     private var listenerGeneration = 0
+
+    private static func makeSessionToken() -> String {
+        String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16))
+    }
 
     private init() {
         ipAddress = Self.wifiAddress() ?? "127.0.0.1"
@@ -44,6 +49,7 @@ public final class PlozzLiveDebugServer: ObservableObject {
         guard listener == nil else { return }
         lastError = nil
         ipAddress = Self.wifiAddress() ?? "127.0.0.1"
+        sessionToken = Self.makeSessionToken()
         start(port: 8765)
     }
 
@@ -57,11 +63,12 @@ public final class PlozzLiveDebugServer: ObservableObject {
             let server = try NWListener(using: .tcp, on: nwPort)
             listenerGeneration += 1
             let generation = listenerGeneration
+            let token = sessionToken
             listener = server
             port = candidate
             server.newConnectionHandler = { connection in
                 connection.start(queue: .global(qos: .utility))
-                Self.handle(connection)
+                Self.handle(connection, expectedToken: token, buffer: Data())
             }
             server.stateUpdateHandler = { [weak self] state in
                 switch state {
@@ -73,7 +80,7 @@ public final class PlozzLiveDebugServer: ObservableObject {
                         self.port = candidate
                         self.isRunning = true
                         self.lastError = nil
-                        plozzDebugLog("调试", "局域网实时调试服务已启动", meta: ["url": "http://\(resolvedIP):\(candidate)/logs"])
+                        plozzDebugLog("调试", "局域网实时调试服务已启动", meta: ["port": String(candidate)])
                     }
                 case .failed(let error):
                     let message = error.localizedDescription
@@ -115,17 +122,56 @@ public final class PlozzLiveDebugServer: ObservableObject {
         isRunning = false
     }
 
-    nonisolated private static func handle(_ connection: NWConnection) {
-        connection.receive(minimumIncompleteLength: 1, maximumLength: 32_768) { data, _, _, _ in
-            guard let data,
-                  let request = String(data: data, encoding: .utf8),
-                  let first = request.components(separatedBy: "\r\n").first else {
+    nonisolated private static func handle(_ connection: NWConnection, expectedToken: String, buffer: Data) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 32_768) { data, _, isComplete, error in
+            var accumulated = buffer
+            if let data {
+                accumulated.append(data)
+            }
+            guard error == nil, accumulated.count <= 32_768 else {
+                connection.cancel()
+                return
+            }
+            let delimiter = Data("\r\n\r\n".utf8)
+            guard let headerEnd = accumulated.range(of: delimiter) else {
+                if isComplete {
+                    connection.cancel()
+                } else {
+                    handle(connection, expectedToken: expectedToken, buffer: accumulated)
+                }
+                return
+            }
+
+            let headString = String(decoding: accumulated[..<headerEnd.lowerBound], as: UTF8.self)
+            let lines = headString.components(separatedBy: "\r\n")
+            guard let first = lines.first else {
                 connection.cancel()
                 return
             }
             let parts = first.split(separator: " ")
             let method = parts.first.map(String.init) ?? "GET"
             let path = parts.dropFirst().first.map(String.init) ?? "/"
+
+            let comps = URLComponents(string: "http://local\(path)")
+            let query = comps?.queryItems ?? []
+            func queryValue(_ key: String) -> String? { query.first(where: { $0.name == key })?.value }
+
+            let headerToken = lines.dropFirst().compactMap { line -> String? in
+                let kv = line.split(separator: ":", maxSplits: 1)
+                guard kv.count == 2,
+                      kv[0].trimmingCharacters(in: .whitespaces).caseInsensitiveCompare("X-Plozz-Debug-Token") == .orderedSame else {
+                    return nil
+                }
+                return kv[1].trimmingCharacters(in: .whitespaces)
+            }.first
+
+            let suppliedToken = queryValue("token") ?? headerToken
+            guard suppliedToken == expectedToken else {
+                let denied = Data("{\"error\":\"unauthorized\"}".utf8)
+                let header = "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: \(denied.count)\r\nConnection: close\r\n\r\n"
+                connection.send(content: Data(header.utf8) + denied, completion: .contentProcessed { _ in connection.cancel() })
+                return
+            }
 
             Task {
                 let encoder = JSONEncoder()
@@ -150,12 +196,10 @@ public final class PlozzLiveDebugServer: ObservableObject {
                     body = Data("{\"status\":\"cleared\"}".utf8)
                     contentType = "application/json; charset=utf-8"
                 } else if path.hasPrefix("/logs") {
-                    let query = URLComponents(string: "http://local\(path)")?.queryItems ?? []
-                    func value(_ key: String) -> String? { query.first(where: { $0.name == key })?.value }
                     let entries = await PlozzDebugLogStore.shared.entries(
-                        since: Int(value("since") ?? "0") ?? 0,
-                        category: value("category"),
-                        limit: Int(value("limit") ?? "200") ?? 200
+                        since: Int(queryValue("since") ?? "0") ?? 0,
+                        category: queryValue("category"),
+                        limit: Int(queryValue("limit") ?? "200") ?? 200
                     )
                     let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "unknown"
                     let payload = PlozzDebugLogsResponse(
@@ -168,19 +212,20 @@ public final class PlozzLiveDebugServer: ObservableObject {
                     body = (try? encoder.encode(payload)) ?? Data("{}".utf8)
                     contentType = "application/json; charset=utf-8"
                 } else {
+                    let escapedToken = expectedToken
                     let html = """
                     <!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width">
                     <style>body{background:#111;color:#eee;font:14px/1.5 ui-monospace,monospace;padding:16px}button{background:#247bfa;color:#fff;border:0;border-radius:6px;padding:6px 12px;cursor:pointer}pre{white-space:pre-wrap;word-break:break-word}</style>
                     <h2>Plozz Live Debug</h2>
-                    <button onclick="fetch('/clear',{method:'POST'}).then(u)">清空日志</button>
+                    <button onclick="fetch('/clear?token=\(escapedToken)',{method:'POST'}).then(u)">清空日志</button>
                     <pre id="l">Loading...</pre>
-                    <script>async function u(){try{let r=await fetch('/logs');let x=await r.json();l.textContent=x.entries.map(e=>'['+e.seq+'] '+e.timestamp+' ['+e.category+'/'+e.level+'] '+e.message+(Object.keys(e.meta||{}).length?' | '+JSON.stringify(e.meta):'')).join('\\n')||'暂无日志';}catch(err){l.textContent=String(err);}}u();setInterval(u,2000);</script>
+                    <script>const tok='\(escapedToken)';async function u(){try{let r=await fetch('/logs?token='+encodeURIComponent(tok));let x=await r.json();l.textContent=x.entries.map(e=>'['+e.seq+'] '+e.timestamp+' ['+e.category+'/'+e.level+'] '+e.message+(Object.keys(e.meta||{}).length?' | '+JSON.stringify(e.meta):'')).join('\\n')||'暂无日志';}catch(err){l.textContent=String(err);}}u();setInterval(u,2000);</script>
                     """
                     body = Data(html.utf8)
                     contentType = "text/html; charset=utf-8"
                 }
 
-                let header = "HTTP/1.1 200 OK\r\nContent-Type: \(contentType)\r\nContent-Length: \(body.count)\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n"
+                let header = "HTTP/1.1 200 OK\r\nContent-Type: \(contentType)\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
                 let response = Data(header.utf8) + body
                 connection.send(content: response, completion: .contentProcessed { _ in
                     connection.cancel()
@@ -230,7 +275,7 @@ public struct PlozzLiveDebugSheet: View {
     public init() {}
 
     private var lanLogsURL: String {
-        "http://\(server.ipAddress):\(server.port)/logs"
+        "http://\(server.ipAddress):\(server.port)/logs?token=\(server.sessionToken)"
     }
 
     public var body: some View {

@@ -708,6 +708,9 @@ public actor FnOSAuthRefreshCoordinator {
         failedToken: String,
         performRefresh: @escaping @Sendable () async throws -> String
     ) async throws -> String {
+        if let latest = latestTokens[accountID], latest != failedToken {
+            return latest
+        }
         if let existing = inFlight[accountID], existing.failedToken == failedToken {
             return try await existing.task.value
         }

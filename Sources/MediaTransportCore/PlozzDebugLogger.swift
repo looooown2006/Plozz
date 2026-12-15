@@ -158,4 +158,5 @@ public func plozzDebugLog(_ category: String, level: String, _ message: String, 
 
 public extension Notification.Name {
     static let plozzCloudAccountsDidChange = Notification.Name("PlozzCloudAccountsDidChange")
+    static let plozzRequestAddNativeSource = Notification.Name("PlozzRequestAddNativeSource")
 }

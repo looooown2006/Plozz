@@ -25,6 +25,11 @@ private func applyExtraHeaders(_ tokens: CloudDriveTokens, to request: inout URL
     }
 }
 
+private func nonCredentialHeaders(from extraHeaders: [String: String]) -> [String: String] {
+    let blocked: Set<String> = ["authorization", "cookie", "x-plozz-auth-mode"]
+    return extraHeaders.filter { !blocked.contains($0.key.lowercased()) }
+}
+
 // MARK: - 123 Cloud Drive
 
 /// 123 Cloud Drive (123 云盘) Open API client with cursor pagination, business error checks,
@@ -159,6 +164,7 @@ public struct Cloud123Client: CloudDriveBackendClient, Sendable {
                     providerName: "123 Pan",
                     retryPolicy: self.retryPolicy
                 )
+                try Self.validateResponseCode(json)
                 guard let data = json["data"] as? [String: Any],
                       let dl = (data["DownloadUrl"] as? String) ?? (data["downloadUrl"] as? String),
                       !dl.isEmpty else {
@@ -178,6 +184,13 @@ public struct Cloud123Client: CloudDriveBackendClient, Sendable {
             let downloadURL = try CloudDriveURLValidator.validateDownloadURL(downloadURLString, provider: "123 Pan")
             var headers = tokens.extraHeaders
             headers.removeValue(forKey: "X-Plozz-Auth-Mode")
+            let allowedDomains = ["123pan.com", "123pan.cn", "123684.com", "123865.com", "123912.com"]
+            let host = downloadURL.host?.lowercased() ?? ""
+            let is123PanHost = allowedDomains.contains { host == $0 || host.hasSuffix("." + $0) }
+            if !is123PanHost {
+                let sensitiveHeaders: Set<String> = ["cookie", "platform", "app-version", "referer", "authorization"]
+                headers = headers.filter { !sensitiveHeaders.contains($0.key.lowercased()) }
+            }
             return CloudDriveDownloadDescriptor(
                 url: downloadURL,
                 byteSize: entry.size ?? 0,
@@ -321,8 +334,16 @@ public struct Cloud123Client: CloudDriveBackendClient, Sendable {
             }
 
             if webMode {
-                let nextVal = (data?["Next"] as? String) ?? "-1"
-                if nextVal == "-1" || list.count < 100 {
+                let nextValue = data?["Next"]
+                let nextVal: String
+                if let value = nextValue as? String {
+                    nextVal = value
+                } else if let value = nextValue as? NSNumber {
+                    nextVal = value.stringValue
+                } else {
+                    nextVal = "-1"
+                }
+                if nextVal == "-1" || list.isEmpty {
                     break
                 }
                 page += 1
@@ -362,6 +383,11 @@ public struct Cloud123Client: CloudDriveBackendClient, Sendable {
             providerName: "123 Pan",
             retryPolicy: retryPolicy
         )
+        try Self.validateResponseCode(json)
+        return json
+    }
+
+    private static func validateResponseCode(_ json: [String: Any]) throws {
         if let code = (json["code"] as? NSNumber)?.intValue, code != 0 {
             switch code {
             case 401, 403:
@@ -374,7 +400,6 @@ public struct Cloud123Client: CloudDriveBackendClient, Sendable {
                 throw MediaTransportError.transport(code: code)
             }
         }
-        return json
     }
 }
 
@@ -447,7 +472,7 @@ public struct GuangyaCloudClient: CloudDriveBackendClient, Sendable {
                 let isDir = (item["is_dir"] as? Bool) ?? ((item["type"] as? String) == "folder")
                 let rel = cleanBase.isEmpty ? name : "\(cleanBase)/\(name)"
                 let size = isDir ? nil : (item["size"] as? NSNumber)?.int64Value
-                let id = (item["id"] as? String) ?? (item["file_id"] as? String) ?? (item["id"] as? NSNumber).map { String($0.int64Value) }
+                let id = (item["id"] as? String) ?? (item["file_id"] as? String) ?? (item["id"] as? NSNumber)?.stringValue
                 let mtime = parseProviderISO8601Date(item["updated_at"] as? String)
                     ?? (item["mtime"] as? NSNumber).map { Date(timeIntervalSince1970: $0.doubleValue) }
                 if let entry = try? RemoteFileEntry(
@@ -522,7 +547,7 @@ public struct GuangyaCloudClient: CloudDriveBackendClient, Sendable {
             return CloudDriveDownloadDescriptor(
                 url: url,
                 byteSize: entry.size ?? 0,
-                headers: tokens.extraHeaders,
+                headers: nonCredentialHeaders(from: tokens.extraHeaders),
                 expiresAt: Date().addingTimeInterval(3600),
                 etag: entry.strongETag
             )
@@ -710,7 +735,7 @@ public struct OneDriveClient: CloudDriveBackendClient, Sendable {
             return CloudDriveDownloadDescriptor(
                 url: downloadURL,
                 byteSize: size,
-                headers: tokens.extraHeaders,
+                headers: nonCredentialHeaders(from: tokens.extraHeaders),
                 expiresAt: Date().addingTimeInterval(3000),
                 etag: etag
             )
@@ -1146,7 +1171,7 @@ public struct DropboxClient: CloudDriveBackendClient, Sendable {
             return CloudDriveDownloadDescriptor(
                 url: linkURL,
                 byteSize: size,
-                headers: tokens.extraHeaders,
+                headers: nonCredentialHeaders(from: tokens.extraHeaders),
                 expiresAt: Date().addingTimeInterval(3 * 3600),
                 etag: etag
             )

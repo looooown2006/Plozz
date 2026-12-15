@@ -274,6 +274,12 @@ public struct PlozziOSRootView: View {
                 }
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: .plozzRequestAddNativeSource).receive(on: DispatchQueue.main)) { _ in
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                showAddServer()
+            }
+        }
         .onAppear {
             SiriVideoCatalog.shared.source = appModel
             AdaptiveNetworkQualityPolicy.shared.startMonitoring()
@@ -338,7 +344,6 @@ public struct PlozziOSRootView: View {
             if !appModel.canEnterApp {
                 PlozziOSOnboardingView(appModel: appModel) { openPanSearch in
                     if appModel.enterPersonalMediaMode() {
-                        requestedPersonalTab = .cloudLibrary
                         if openPanSearch {
                             panSearchInitialQuery = ""
                             showingPanSearchSheet = true
@@ -1701,21 +1706,15 @@ struct PlozziOSTabShell: View {
         _requestedTab = requestedTab
         self.systemColorScheme = systemColorScheme
         let visible = Self.configuredDestinations(appModel: appModel)
-        let initial: PlozziOSDestination
-        if appModel.accountsProviders.accounts.isEmpty,
-           PersonalMediaPreferencesStore.shared.appearance.showLibraryTab {
-            initial = .cloudLibrary
-        } else {
-            initial = AppAdmissionNavigation.initialSelection(
-                current: .home,
-                visible: visible,
-                liveTV: .liveTV,
-                fallback: .settings,
-                admission: appModel.admissionContext,
-                hasPendingLiveTVEntry: appModel.pendingStandaloneLiveTVEntry,
-                prefersLiveTV: Self.navigationAvailability(appModel: appModel).prefersLiveTV
-            )
-        }
+        let initial = AppAdmissionNavigation.initialSelection(
+            current: .home,
+            visible: visible,
+            liveTV: .liveTV,
+            fallback: .settings,
+            admission: appModel.admissionContext,
+            hasPendingLiveTVEntry: appModel.pendingStandaloneLiveTVEntry,
+            prefersLiveTV: Self.navigationAvailability(appModel: appModel).prefersLiveTV
+        )
         _selectedDestination = State(initialValue: initial)
         _lastContentDestination = State(initialValue: initial)
     }

@@ -338,7 +338,7 @@ public struct QuarkPanSignInSheet: View {
                 userName: member.nickname,
                 rootPath: trimmedRoot.isEmpty ? "/" : trimmedRoot
             )
-            try await CloudDriveAccountStore.shared.save(account: account, tokens: tokens)
+            try await CloudDriveAccountStore.shared.saveDeduplicated(account: account, tokens: tokens)
             NotificationCenter.default.post(name: .plozzCloudAccountsDidChange, object: nil)
             statusText = "已连接 \(member.nickname ?? label)（\(member.vipTier.displayName)）"
             onConnected(account)
@@ -681,7 +681,7 @@ public struct QuarkPanShareImportSheet: View {
                previewBoundInput == shareInput,
                previewBoundAccountID == account.id {
                 let chosen = previewItems.filter { selectedFIDs.contains($0.fid) }
-                let destFID = try await client.resolveFolderID(
+                let destFID = try await client.ensureFolderPath(
                     relativePath: cleanedTarget,
                     rootPath: account.rootPath,
                     tokens: tokens

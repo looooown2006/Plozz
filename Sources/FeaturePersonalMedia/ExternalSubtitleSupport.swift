@@ -1,7 +1,7 @@
 import Foundation
 
 /// Single parsed external subtitle cue from `.srt` or `.vtt` files (P15).
-public struct ExternalSubtitleCue: Equatable, Hashable, Identifiable, Sendable {
+public struct ExternalSubtitleCue: Codable, Equatable, Hashable, Identifiable, Sendable {
     public let id: Int
     public let startSeconds: TimeInterval
     public let endSeconds: TimeInterval

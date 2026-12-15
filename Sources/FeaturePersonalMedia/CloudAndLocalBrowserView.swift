@@ -130,7 +130,16 @@ public struct CloudAndLocalBrowserView: View {
             Task { await reloadSources() }
         }) {
             NavigationStack {
-                AddNetworkStorageView()
+                AddNetworkStorageView(
+                    onSelectNativeShare: {
+                        showingAddStorage = false
+                        NotificationCenter.default.post(name: .plozzRequestAddNativeSource, object: "share")
+                    },
+                    onSelectNativeServer: {
+                        showingAddStorage = false
+                        NotificationCenter.default.post(name: .plozzRequestAddNativeSource, object: "server")
+                    }
+                )
                     .toolbar {
                         ToolbarItem(placement: .cancellationAction) {
                             Button("关闭") { showingAddStorage = false }
@@ -546,7 +555,7 @@ struct CloudDirectoryListingView: View {
             } else if displayedEntries.isEmpty {
                 ContentUnavailableView(debouncedSearch.isEmpty ? "空目录" : "无匹配文件", systemImage: "folder")
             } else {
-                ForEach(Array(displayedEntries.enumerated()), id: \.offset) { _, entry in
+                ForEach(displayedEntries, id: \.relativePath) { entry in
                     cloudEntryRow(entry)
                 }
             }
@@ -556,7 +565,7 @@ struct CloudDirectoryListingView: View {
     private var gridContentView: some View {
         ScrollView {
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 110), spacing: 12)], spacing: 14) {
-                ForEach(Array(displayedEntries.enumerated()), id: \.offset) { _, entry in
+                ForEach(displayedEntries, id: \.relativePath) { entry in
                     if entry.kind == .directory {
                         NavigationLink {
                             CloudDirectoryListingView(account: account, relativePath: entry.relativePath, onPlayURL: onPlayURL)
@@ -714,23 +723,25 @@ struct CloudDirectoryListingView: View {
     }
 
     private func openCloudFile(_ entry: RemoteFileEntry) async {
-        guard let tokens = await CloudDriveAccountStore.shared.tokens(for: account.id) else {
+        guard let initialTokens = await CloudDriveAccountStore.shared.tokens(for: account.id) else {
             errorMessage = "登录凭证已过期，请重新登录"
             plozzDebugLog("播放", level: "error", "云盘文件播放失败", meta: ["provider": account.provider.rawValue, "file": entry.name, "error": "credentials missing"])
             return
         }
         let client = CloudDriveClientFactory.makeClient(for: account.provider)
+        let fs = CloudDriveMediaFileSystem(account: account, client: client)
         do {
-            let desc = try await client.resolveDownload(
-                relativePath: entry.relativePath,
-                rootPath: account.rootPath,
-                tokens: tokens
-            )
+            let desc = try await fs.resolveDownload(relativePath: entry.relativePath)
             guard !Task.isCancelled else { return }
+            let latestTokens = (await CloudDriveAccountStore.shared.tokens(for: account.id)) ?? initialTokens
             var headers = desc.headers
-            if account.provider == .quarkPan {
-                if let quarkHeaders = try? QuarkPanClient.downloadHeaders(for: tokens) {
-                    for (k, v) in quarkHeaders where headers[k] == nil {
+            if account.provider == .quarkPan,
+               let quarkHeaders = try? QuarkPanClient.scopedDownloadHeaders(for: desc.url, tokens: latestTokens) {
+                for (k, v) in quarkHeaders {
+                    if k.caseInsensitiveCompare("Cookie") == .orderedSame {
+                        let existingCookie = headers[k] ?? headers["cookie"] ?? ""
+                        headers[k] = existingCookie.isEmpty ? v : QuarkPanClient.mergeCookieHeader(v, updated: CloudDriveCookieAuthHelper.parseCookieDictionary(existingCookie))
+                    } else {
                         headers[k] = v
                     }
                 }
@@ -1008,7 +1019,7 @@ struct LocalDirectoryListingView: View {
             if !isLoading && displayedEntries.isEmpty {
                 ContentUnavailableView(debouncedSearch.isEmpty ? "空目录" : "无匹配文件", systemImage: "folder")
             } else {
-                ForEach(Array(displayedEntries.enumerated()), id: \.offset) { _, entry in
+                ForEach(displayedEntries, id: \.relativePath) { entry in
                     if entry.kind == .directory {
                         NavigationLink {
                             LocalDirectoryListingView(
@@ -1077,7 +1088,7 @@ struct LocalDirectoryListingView: View {
         let rootURL = source.resolveURL()
         return ScrollView {
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 110), spacing: 12)], spacing: 14) {
-                ForEach(Array(displayedEntries.enumerated()), id: \.offset) { _, entry in
+                ForEach(displayedEntries, id: \.relativePath) { entry in
                     if entry.kind == .directory {
                         NavigationLink {
                             LocalDirectoryListingView(source: source, relativePath: entry.relativePath, onPlayURL: onPlayURL)

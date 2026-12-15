@@ -62,19 +62,28 @@ public struct BaiduPanClient: CloudDriveBackendClient, Sendable {
         return false
     }
 
-    /// Constructs canonical Web Cookie tokens for Baidu Pan (works for listing, streaming, folder creation, and share transfer).
-    public static func buildCookieTokens(cookieHeader: String) -> CloudDriveTokens {
+    /// Constructs canonical Web Cookie tokens for Baidu Pan while optionally preserving extra headers/expiry.
+    public static func buildCookieTokens(
+        cookieHeader: String,
+        preservingHeaders: [String: String] = [:],
+        expiresAt: Date? = nil
+    ) -> CloudDriveTokens {
         let trimmed = cookieHeader.trimmingCharacters(in: .whitespacesAndNewlines)
+        var mergedHeaders = preservingHeaders
+        mergedHeaders.removeValue(forKey: "cookie")
+        mergedHeaders["Cookie"] = trimmed
+        if mergedHeaders["Referer"]?.isEmpty != false {
+            mergedHeaders["Referer"] = defaultReferer
+        }
+        if mergedHeaders["User-Agent"]?.isEmpty != false {
+            mergedHeaders["User-Agent"] = webBrowserUserAgent
+        }
+        mergedHeaders["X-Plozz-Auth-Mode"] = "cookie"
         return CloudDriveTokens(
             accessToken: trimmed,
             refreshToken: nil,
-            expiresAt: nil,
-            extraHeaders: [
-                "Cookie": trimmed,
-                "Referer": defaultReferer,
-                "User-Agent": webBrowserUserAgent,
-                "X-Plozz-Auth-Mode": "cookie"
-            ]
+            expiresAt: expiresAt,
+            extraHeaders: mergedHeaders
         )
     }
 
@@ -178,8 +187,8 @@ public struct BaiduPanClient: CloudDriveBackendClient, Sendable {
         var activeTokens = tokens
         let cookieMode = Self.isWebCookieAuth(activeTokens)
         if cookieMode {
-            let cookieHeader = BaiduPanShareService.extractCookieHeader(from: activeTokens)
-            if !cookieHeader.uppercased().contains("STOKEN=") {
+            let cookieDict = CloudDriveCookieAuthHelper.parseCookieDictionary(BaiduPanShareService.extractCookieHeader(from: activeTokens))
+            if cookieDict["STOKEN"]?.isEmpty != false {
                 activeTokens = await ensureWebSessionSTOKEN(tokens: activeTokens)
             }
         }
@@ -189,6 +198,7 @@ public struct BaiduPanClient: CloudDriveBackendClient, Sendable {
         var page = 1
         let pageSize = 1000
         var collected: [RemoteFileEntry] = []
+        var seenPaths: Set<String> = []
 
         for _ in 0..<Self.maxPaginationPages {
             try Task.checkCancellation()
@@ -257,10 +267,11 @@ public struct BaiduPanClient: CloudDriveBackendClient, Sendable {
             try checkBaiduErrno(json)
 
             let items = (json["list"] as? [[String: Any]]) ?? []
+            var addedThisPage = 0
             for item in items {
                 guard let path = item["path"] as? String else { continue }
                 let rel = relativePathFromAbsolute(path, rootPath: rootPath)
-                guard !rel.isEmpty else { continue }
+                guard !rel.isEmpty, seenPaths.insert(rel).inserted else { continue }
                 let isDir = ((item["isdir"] as? NSNumber)?.intValue ?? 0) == 1
                 let size = isDir ? nil : (item["size"] as? NSNumber)?.int64Value
                 let fsID = (item["fs_id"] as? NSNumber).map { String($0.uint64Value) }
@@ -279,13 +290,14 @@ public struct BaiduPanClient: CloudDriveBackendClient, Sendable {
                     strongETag: etag
                 ) {
                     collected.append(entry)
+                    addedThisPage += 1
                 }
             }
 
-            if items.count < pageSize {
+            if items.isEmpty || addedThisPage == 0 || (cookieMode && items.count < 100) || (!cookieMode && items.count < pageSize) {
                 break
             }
-            start += pageSize
+            start += items.count
             page += 1
         }
 
@@ -322,16 +334,20 @@ public struct BaiduPanClient: CloudDriveBackendClient, Sendable {
         rootPath: String,
         tokens: CloudDriveTokens
     ) async throws -> CloudDriveDownloadDescriptor {
-        let entry = try await stat(relativePath: relativePath, rootPath: rootPath, tokens: tokens)
+        let effectiveTokens = await ensureWebSessionSTOKEN(tokens: tokens)
+        let entry = try await stat(relativePath: relativePath, rootPath: rootPath, tokens: effectiveTokens)
         guard entry.kind == .file, let fsIDString = entry.stableFileID, let fsID = UInt64(fsIDString) else {
             throw MediaTransportError.transport(code: 404)
         }
 
-        let cookieMode = Self.isWebCookieAuth(tokens)
-        let json: [String: Any]
+        let cookieMode = Self.isWebCookieAuth(effectiveTokens)
+        let dlink: String
+        let size: Int64
+
         if cookieMode {
-            var comps = URLComponents(string: "https://pan.baidu.com/api/filemetas")!
-            comps.queryItems = [
+            let fullPath = normalizedAbsolutePath(rootPath: rootPath, relativePath: relativePath)
+            var fileMetas = URLComponents(string: "https://pan.baidu.com/api/filemetas")!
+            fileMetas.queryItems = [
                 URLQueryItem(name: "fsids", value: "[\(fsID)]"),
                 URLQueryItem(name: "dlink", value: "1"),
                 URLQueryItem(name: "thumb", value: "0"),
@@ -343,24 +359,87 @@ public struct BaiduPanClient: CloudDriveBackendClient, Sendable {
                 URLQueryItem(name: "app_id", value: "250528"),
                 URLQueryItem(name: "clienttype", value: "0")
             ]
-            json = try await performGETJSON(url: comps.url!, tokens: tokens, useWebUA: true)
+
+            var mediaInfo = URLComponents(string: "https://pan.baidu.com/api/mediainfo")!
+            mediaInfo.queryItems = [
+                URLQueryItem(name: "type", value: "VideoURL"),
+                URLQueryItem(name: "path", value: fullPath),
+                URLQueryItem(name: "fs_id", value: "\(fsID)"),
+                URLQueryItem(name: "devuid", value: "0%1"),
+                URLQueryItem(name: "clienttype", value: "1"),
+                URLQueryItem(name: "channel", value: "android_15_25010PN30C_bd-netdisk_1523a"),
+                URLQueryItem(name: "nom3u8", value: "1"),
+                URLQueryItem(name: "dlink", value: "1"),
+                URLQueryItem(name: "media", value: "1"),
+                URLQueryItem(name: "origin", value: "dlna")
+            ]
+
+            var resolved: (dlink: String, size: Int64)?
+            for endpoint in [fileMetas, mediaInfo] {
+                try Task.checkCancellation()
+                do {
+                    let json = try await performGETJSON(
+                        url: endpoint.url!,
+                        tokens: effectiveTokens,
+                        useWebUA: true
+                    )
+                    try checkBaiduErrno(json)
+                    let meta = (json["info"] as? [[String: Any]])?.first
+                        ?? (json["list"] as? [[String: Any]])?.first
+                        ?? (json["info"] as? [String: Any])
+                    guard let meta,
+                          let candidate = meta["dlink"] as? String,
+                          !candidate.isEmpty else {
+                        continue
+                    }
+                    _ = try CloudDriveURLValidator.validateDownloadURL(candidate, provider: "Baidu Pan")
+                    resolved = (candidate, (meta["size"] as? NSNumber)?.int64Value ?? entry.size ?? 0)
+                    break
+                } catch {
+                    if error is CancellationError || (error as? URLError)?.code == .cancelled || Task.isCancelled {
+                        throw error
+                    }
+                    if let transportError = error as? MediaTransportError,
+                       case .authentication = transportError {
+                        throw error
+                    }
+                }
+            }
+
+            try Task.checkCancellation()
+            if let resolved {
+                dlink = resolved.dlink
+                size = resolved.size
+            } else {
+                // Fallback to legacy PCS download endpoint when web filemetas/mediainfo yields sign errors (e.g. 31362).
+                var pcs = URLComponents(string: "https://d.pcs.baidu.com/rest/2.0/pcs/file")!
+                pcs.queryItems = [
+                    URLQueryItem(name: "method", value: "download"),
+                    URLQueryItem(name: "app_id", value: "250528"),
+                    URLQueryItem(name: "path", value: fullPath)
+                ]
+                dlink = pcs.url!.absoluteString
+                size = entry.size ?? 0
+            }
         } else {
             var comps = URLComponents(string: "https://pan.baidu.com/rest/2.0/xpan/multimedia")!
             comps.queryItems = [
                 URLQueryItem(name: "method", value: "filemetas"),
                 URLQueryItem(name: "fsids", value: "[\(fsID)]"),
                 URLQueryItem(name: "dlink", value: "1"),
-                URLQueryItem(name: "access_token", value: tokens.accessToken)
+                URLQueryItem(name: "access_token", value: effectiveTokens.accessToken)
             ]
-            json = try await performGETJSON(url: comps.url!, tokens: tokens)
-        }
-        try checkBaiduErrno(json)
+            let json = try await performGETJSON(url: comps.url!, tokens: effectiveTokens)
+            try checkBaiduErrno(json)
 
-        let metaList = (json["info"] as? [[String: Any]]) ?? (json["list"] as? [[String: Any]]) ?? []
-        guard let meta = metaList.first,
-              let dlink = meta["dlink"] as? String,
-              !dlink.isEmpty else {
-            throw MediaTransportError.protocolViolation(reason: "Baidu Pan dlink missing")
+            let metaList = (json["info"] as? [[String: Any]]) ?? (json["list"] as? [[String: Any]]) ?? []
+            guard let meta = metaList.first,
+                  let candidate = meta["dlink"] as? String,
+                  !candidate.isEmpty else {
+                throw MediaTransportError.protocolViolation(reason: "Baidu Pan dlink missing")
+            }
+            dlink = candidate
+            size = (meta["size"] as? NSNumber)?.int64Value ?? entry.size ?? 0
         }
 
         // Validate dlink scheme/host BEFORE appending access_token to avoid leaking credentials into malformed URLs.
@@ -369,19 +448,21 @@ public struct BaiduPanClient: CloudDriveBackendClient, Sendable {
         if cookieMode {
             finalURL = validatedBase
         } else {
-            let finalURLString = Self.appendAccessTokenPreservingSignature(dlink: dlink, accessToken: tokens.accessToken)
+            let finalURLString = Self.appendAccessTokenPreservingSignature(dlink: dlink, accessToken: effectiveTokens.accessToken)
             finalURL = try CloudDriveURLValidator.validateDownloadURL(finalURLString, provider: "Baidu Pan")
         }
 
-        let size = (meta["size"] as? NSNumber)?.int64Value ?? entry.size ?? 0
-        var headers = tokens.extraHeaders
+        var headers = effectiveTokens.extraHeaders
         headers.removeValue(forKey: "X-Plozz-Auth-Mode")
         headers["User-Agent"] = Self.requiredUserAgent
         if headers["Referer"] == nil || headers["Referer"]?.isEmpty == true {
             headers["Referer"] = Self.defaultReferer
         }
-        if cookieMode && headers["Cookie"] == nil && tokens.accessToken.uppercased().contains("BDUSS=") {
-            headers["Cookie"] = tokens.accessToken
+        if cookieMode && (headers["Cookie"]?.isEmpty ?? true) {
+            let cookie = BaiduPanShareService.extractCookieHeader(from: effectiveTokens)
+            if !cookie.isEmpty {
+                headers["Cookie"] = cookie
+            }
         }
 
         let expiresAt = Self.inferDLinkExpiry(from: finalURL)
@@ -428,7 +509,8 @@ public struct BaiduPanClient: CloudDriveBackendClient, Sendable {
         guard Self.isWebCookieAuth(tokens) else { return tokens }
         let existingCookie = BaiduPanShareService.extractCookieHeader(from: tokens)
         guard !existingCookie.isEmpty else { return tokens }
-        if !force, existingCookie.uppercased().contains("STOKEN=") {
+        let cookieDict = CloudDriveCookieAuthHelper.parseCookieDictionary(existingCookie)
+        if !force, cookieDict["STOKEN"]?.isEmpty == false {
             return tokens
         }
         var request = URLRequest(url: URL(string: "https://pan.baidu.com/disk/home")!)
@@ -851,19 +933,19 @@ public struct BaiduPanShareService: Sendable {
         if !reachedEnd {
             throw MediaTransportError.protocolViolation(reason: "分享根目录文件数量过多（超过 \(maxSharePages * pageSize) 项），请打开分享链接分批转存")
         }
-        if shareID == nil || uk == nil {
+        if shareID == nil || uk == nil || fsIDs.isEmpty {
             var pageRequest = URLRequest(url: URL(string: "https://pan.baidu.com/s/1\(parsed.surl)")!)
             pageRequest.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
             pageRequest.setValue(Self.webUserAgent, forHTTPHeaderField: "User-Agent")
             plozzDebugLog("转存", "读取百度分享页元数据")
             let (pageData, _) = try await session.data(for: pageRequest)
             let page = String(decoding: pageData, as: UTF8.self)
-            func capture(_ pattern: String) -> String? {
-                guard let regex = try? NSRegularExpression(pattern: pattern), let match = regex.firstMatch(in: page, range: NSRange(page.startIndex..., in: page)), let range = Range(match.range(at: 1), in: page) else { return nil }
-                return String(page[range])
+            let parsedHTML = Self.parseShareHTMLMetadata(from: page)
+            shareID = shareID ?? parsedHTML.shareID
+            uk = uk ?? parsedHTML.uk
+            for id in parsedHTML.fsIDs where seenFSIDs.insert(id).inserted {
+                fsIDs.append(id)
             }
-            shareID = shareID ?? capture(#""(?:shareid|share_id)"\s*:\s*(\d+)"#)
-            uk = uk ?? capture(#""(?:share_uk|uk)"\s*:\s*"?(\d+)"#)
         }
         guard let shareID, let uk else {
             plozzDebugLog("转存", level: "error", "百度分享元数据缺失")
@@ -921,13 +1003,77 @@ public struct BaiduPanShareService: Sendable {
             plozzDebugLog("转存", level: "error", "百度转存失败", meta: ["errno": String(errno), "items": String(fsIDs.count)])
             throw MediaTransportError.protocolViolation(reason: Self.transferErrorMessage(errno))
         }
-        plozzDebugLog("转存", "百度转存完成", meta: ["items": String(fsIDs.count)])
+        var succeededCount = fsIDs.count
+        let taskID = (transferJSON["taskid"] as? NSNumber)?.stringValue ?? (transferJSON["taskid"] as? String)
+        if let taskID, !taskID.isEmpty {
+            succeededCount = try await pollShareTask(
+                taskID: taskID,
+                referer: "https://pan.baidu.com/s/1\(parsed.surl)",
+                cookieHeader: cookieHeader,
+                fallbackCount: fsIDs.count
+            )
+        }
+        plozzDebugLog("转存", "百度转存完成", meta: ["items": String(succeededCount)])
 
         return BaiduPanShareTransferResult(
             destinationPath: destAbsPath,
-            transferredCount: fsIDs.count,
-            message: "已转存 \(fsIDs.count) 项到 \(destAbsPath)"
+            transferredCount: succeededCount,
+            message: "已转存 \(succeededCount) 项到 \(destAbsPath)"
         )
+    }
+
+    private func pollShareTask(
+        taskID: String,
+        referer: String,
+        cookieHeader: String,
+        fallbackCount: Int
+    ) async throws -> Int {
+        for _ in 0..<15 {
+            try Task.checkCancellation()
+            var comps = URLComponents(string: "https://pan.baidu.com/share/taskquery")!
+            comps.queryItems = [
+                URLQueryItem(name: "taskid", value: taskID),
+                URLQueryItem(name: "channel", value: "chunlei"),
+                URLQueryItem(name: "web", value: "1"),
+                URLQueryItem(name: "app_id", value: "250528"),
+                URLQueryItem(name: "clienttype", value: "0")
+            ]
+            var req = URLRequest(url: comps.url!)
+            req.httpMethod = "GET"
+            req.timeoutInterval = 15
+            req.setValue(referer, forHTTPHeaderField: "Referer")
+            req.setValue(Self.webUserAgent, forHTTPHeaderField: "User-Agent")
+            req.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
+            let (json, _) = try await CloudDriveHTTPExecutor.performJSON(
+                request: req,
+                session: session,
+                providerName: "Baidu Pan Task",
+                retryPolicy: retryPolicy
+            )
+            let errno = (json["errno"] as? NSNumber)?.intValue ?? 0
+            if errno != 0 {
+                throw MediaTransportError.protocolViolation(reason: Self.transferErrorMessage(errno))
+            }
+            let status = (json["status"] as? String)?.lowercased() ?? ""
+            if status == "success" || status == "done" {
+                if let list = (json["list"] as? [[String: Any]]) ?? ((json["extra"] as? [String: Any])?["list"] as? [[String: Any]]),
+                   !list.isEmpty {
+                    let okCount = list.filter { (($0["errno"] as? NSNumber)?.intValue ?? 0) == 0 }.count
+                    if okCount == 0 {
+                        let firstErrno = (list.first?["errno"] as? NSNumber)?.intValue ?? -1
+                        throw MediaTransportError.protocolViolation(reason: Self.transferErrorMessage(firstErrno))
+                    }
+                    return okCount
+                }
+                return fallbackCount
+            }
+            if status == "failed" || status == "fail" {
+                let taskErrno = (json["task_errno"] as? NSNumber)?.intValue ?? -1
+                throw MediaTransportError.protocolViolation(reason: Self.transferErrorMessage(taskErrno))
+            }
+            try await CloudDriveHTTPExecutor.sleepRespectingCancellation(500_000_000)
+        }
+        return fallbackCount
     }
 
     private static func transferErrorMessage(_ errno: Int) -> String {
@@ -963,6 +1109,87 @@ public struct BaiduPanShareService: Sendable {
     }
 
     private static let webUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+
+    /// Extracts `shareid`, `share_uk`/`uk`, and embedded `file_list` `fs_id` values from Baidu share HTML (`locals.mset(...)`).
+    internal static func parseShareHTMLMetadata(from html: String) -> (shareID: String?, uk: String?, fsIDs: [UInt64]) {
+        func capture(_ pattern: String) -> String? {
+            guard let regex = try? NSRegularExpression(pattern: pattern),
+                  let match = regex.firstMatch(in: html, range: NSRange(html.startIndex..., in: html)),
+                  let range = Range(match.range(at: 1), in: html) else {
+                return nil
+            }
+            return String(html[range])
+        }
+
+        var shareID: String?
+        var uk: String?
+        var fsIDs: [UInt64] = []
+        var seen: Set<UInt64> = []
+
+        if let markerRange = html.range(of: "locals.mset("),
+           let jsonStart = html[markerRange.upperBound...].firstIndex(of: "{") {
+            var depth = 0
+            var inString = false
+            var escaped = false
+            var jsonEnd: String.Index?
+            var idx = jsonStart
+            while idx < html.endIndex {
+                let ch = html[idx]
+                if escaped {
+                    escaped = false
+                } else if ch == "\\" && inString {
+                    escaped = true
+                } else if ch == "\"" {
+                    inString.toggle()
+                } else if !inString {
+                    if ch == "{" {
+                        depth += 1
+                    } else if ch == "}" {
+                        depth -= 1
+                        if depth == 0 {
+                            jsonEnd = idx
+                            break
+                        }
+                    }
+                }
+                idx = html.index(after: idx)
+            }
+            if let jsonEnd,
+               let data = String(html[jsonStart...jsonEnd]).data(using: .utf8),
+               let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+                shareID = (obj["shareid"] as? NSNumber)?.stringValue
+                    ?? (obj["shareid"] as? String)
+                    ?? (obj["share_id"] as? NSNumber)?.stringValue
+                    ?? (obj["share_id"] as? String)
+                uk = (obj["share_uk"] as? NSNumber)?.stringValue
+                    ?? (obj["share_uk"] as? String)
+                    ?? (obj["uk"] as? NSNumber)?.stringValue
+                    ?? (obj["uk"] as? String)
+
+                let rawFiles: [[String: Any]]
+                if let direct = obj["file_list"] as? [[String: Any]] {
+                    rawFiles = direct
+                } else if let wrapper = obj["file_list"] as? [String: Any],
+                          let nested = wrapper["list"] as? [[String: Any]] {
+                    rawFiles = nested
+                } else {
+                    rawFiles = []
+                }
+                for entry in rawFiles {
+                    if let num = (entry["fs_id"] as? NSNumber)?.uint64Value, seen.insert(num).inserted {
+                        fsIDs.append(num)
+                    } else if let str = entry["fs_id"] as? String,
+                              let num = UInt64(str), seen.insert(num).inserted {
+                        fsIDs.append(num)
+                    }
+                }
+            }
+        }
+
+        shareID = shareID ?? capture(#""(?:shareid|share_id)"\s*:\s*"?(\d+)"?"#)
+        uk = uk ?? capture(#""(?:share_uk|uk)"\s*:\s*"?(\d+)"?"#)
+        return (shareID, uk, fsIDs)
+    }
 
     static func extractCookieHeader(from tokens: CloudDriveTokens) -> String {
         if let c = tokens.extraHeaders["Cookie"] ?? tokens.extraHeaders["cookie"], !c.isEmpty {
@@ -1040,14 +1267,30 @@ func parentRelativePath(of relativePath: String) -> String {
 
 private final class BaiduRedirectCookieCollector: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     private let lock = NSLock()
-    private var cookies: [String: String]
+    private var entries: [String: HTTPCookie] = [:]
 
     init(initialCookieHeader: String) {
-        self.cookies = CloudDriveCookieAuthHelper.parseCookieDictionary(initialCookieHeader)
         super.init()
+        let initial = CloudDriveCookieAuthHelper.parseCookieDictionary(initialCookieHeader)
+        for (name, value) in initial where !name.isEmpty && !value.isEmpty {
+            if let cookie = HTTPCookie(properties: [
+                .domain: ".pan.baidu.com",
+                .path: "/",
+                .name: name,
+                .value: value,
+                .secure: "TRUE"
+            ]) {
+                entries[Self.entryKey(for: cookie)] = cookie
+            }
+        }
     }
 
     func collect(from response: HTTPURLResponse, url: URL) {
+        guard url.scheme?.lowercased() == "https",
+              let host = url.host?.lowercased(),
+              host == "baidu.com" || host.hasSuffix(".baidu.com") else {
+            return
+        }
         var fields: [String: String] = [:]
         for (key, value) in response.allHeaderFields {
             if let keyString = key as? String {
@@ -1059,14 +1302,42 @@ private final class BaiduRedirectCookieCollector: NSObject, URLSessionTaskDelega
         lock.lock()
         defer { lock.unlock() }
         for cookie in parsed where !cookie.name.isEmpty && !cookie.value.isEmpty {
-            cookies[cookie.name] = cookie.value
+            let domain = cookie.domain.lowercased()
+            guard Self.hostMatches(host, cookieDomain: domain) else { continue }
+            entries[Self.entryKey(for: cookie)] = cookie
         }
     }
 
-    func cookieHeader() -> String {
+    func cookieHeader(for targetURL: URL = URL(string: "https://pan.baidu.com/disk/home")!) -> String {
+        guard targetURL.scheme?.lowercased() == "https",
+              let host = targetURL.host?.lowercased(),
+              host == "baidu.com" || host.hasSuffix(".baidu.com") else {
+            return ""
+        }
+        let path = targetURL.path.isEmpty ? "/" : targetURL.path
         lock.lock()
         defer { lock.unlock() }
-        return cookies.keys.sorted().map { "\($0)=\(cookies[$0] ?? "")" }.joined(separator: "; ")
+
+        var selected: [String: (cookie: HTTPCookie, domainLen: Int, pathLen: Int)] = [:]
+        for cookie in entries.values {
+            guard Self.hostMatches(host, cookieDomain: cookie.domain.lowercased()) else { continue }
+            let cookiePath = cookie.path.isEmpty ? "/" : cookie.path
+            guard path == cookiePath || cookiePath == "/" || path.hasPrefix(cookiePath.hasSuffix("/") ? cookiePath : cookiePath + "/") else {
+                continue
+            }
+            let domainLen = cookie.domain.trimmingCharacters(in: CharacterSet(charactersIn: ".")).count
+            let pathLen = cookiePath.count
+            if let current = selected[cookie.name] {
+                if domainLen > current.domainLen || (domainLen == current.domainLen && pathLen >= current.pathLen) {
+                    selected[cookie.name] = (cookie, domainLen, pathLen)
+                }
+            } else {
+                selected[cookie.name] = (cookie, domainLen, pathLen)
+            }
+        }
+        return selected.keys.sorted().compactMap { key in
+            selected[key].map { "\(key)=\($0.cookie.value)" }
+        }.joined(separator: "; ")
     }
 
     func urlSession(
@@ -1079,13 +1350,31 @@ private final class BaiduRedirectCookieCollector: NSObject, URLSessionTaskDelega
         collect(from: response, url: response.url ?? request.url ?? URL(string: "https://pan.baidu.com/disk/home")!)
         let original = task.originalRequest ?? request
         var mutated = CloudDriveRedirectHeaderPolicy.apply(original: original, redirected: request)
-        let targetHost = mutated.url?.host?.lowercased() ?? ""
-        if targetHost == "baidu.com" || targetHost.hasSuffix(".baidu.com") {
-            let header = cookieHeader()
+        if let targetURL = mutated.url,
+           targetURL.scheme?.lowercased() == "https" {
+            let header = cookieHeader(for: targetURL)
             if !header.isEmpty {
                 mutated.setValue(header, forHTTPHeaderField: "Cookie")
+            } else {
+                mutated.setValue(nil, forHTTPHeaderField: "Cookie")
             }
+        } else {
+            mutated.setValue(nil, forHTTPHeaderField: "Cookie")
         }
         completionHandler(mutated)
+    }
+
+    private static func entryKey(for cookie: HTTPCookie) -> String {
+        "\(cookie.name.lowercased())|\(cookie.domain.lowercased())|\(cookie.path)"
+    }
+
+    private static func hostMatches(_ host: String, cookieDomain: String) -> Bool {
+        let cleanDomain = cookieDomain.trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        guard !cleanDomain.isEmpty else { return false }
+        guard cleanDomain == "baidu.com" || cleanDomain.hasSuffix(".baidu.com") else { return false }
+        if cookieDomain.hasPrefix(".") {
+            return host == cleanDomain || host.hasSuffix(".\(cleanDomain)")
+        }
+        return host == cleanDomain || host.hasSuffix(".\(cleanDomain)")
     }
 }

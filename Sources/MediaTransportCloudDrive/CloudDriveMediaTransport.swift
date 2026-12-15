@@ -2,6 +2,56 @@ import Foundation
 import CoreModels
 import MediaTransportCore
 
+/// Coalesces rotating-token refreshes across filesystem instances for one account.
+internal actor CloudDriveRefreshCoordinator {
+    static let shared = CloudDriveRefreshCoordinator()
+
+    private var inFlightTasks: [String: Task<CloudDriveTokens, Error>] = [:]
+
+    func refresh<AccountID: Hashable & Sendable>(
+        accountID: AccountID,
+        provider: CloudDriveProvider,
+        store: CloudDriveAccountStore,
+        oauth: CloudDriveOAuthClient,
+        fallbackConfig: CloudDriveOAuthConfig?,
+        failedAccessToken: String? = nil
+    ) async throws -> CloudDriveTokens {
+        let key = "\(ObjectIdentifier(store))|\(String(describing: accountID))"
+        if let existingTask = inFlightTasks[key] {
+            return try await existingTask.value
+        }
+
+        // Register task synchronously before any `await` to eliminate actor re-entrancy races.
+        let task = Task<CloudDriveTokens, Error> {
+            guard let latest = await store.tokens(for: accountID) else {
+                throw MediaTransportError.authentication(reason: "cloud drive credentials missing")
+            }
+            if let failedAccessToken,
+               latest.accessToken != failedAccessToken,
+               !latest.isExpired {
+                return latest
+            }
+            let refreshed = try await oauth.refreshToken(
+                provider: provider,
+                currentTokens: latest,
+                fallbackConfig: fallbackConfig
+            )
+            let saved = try await store.saveTokensIfAccountExists(refreshed, for: accountID)
+            guard saved else {
+                throw MediaTransportError.authentication(reason: "cloud account was removed during token refresh")
+            }
+            return refreshed
+        }
+        inFlightTasks[key] = task
+        defer {
+            if inFlightTasks[key] == task {
+                inFlightTasks[key] = nil
+            }
+        }
+        return try await task.value
+    }
+}
+
 /// Unified `MediaTransportFileSystem` backed by any `CloudDriveBackendClient` (including Quark Pan).
 ///
 /// Performance & reliability features:
@@ -43,7 +93,6 @@ public actor CloudDriveMediaFileSystem: MediaTransportFileSystem {
     private var keysByPrefix: [String: Set<String>] = [:]
     private var inFlightListTasks: [String: Task<[RemoteFileEntry], Error>] = [:]
     private var backgroundRevalidations: Set<String> = []
-    private var inFlightRefreshTask: Task<CloudDriveTokens, Error>?
     private var cacheGeneration: UInt64 = 0
 
     public init(
@@ -362,10 +411,6 @@ public actor CloudDriveMediaFileSystem: MediaTransportFileSystem {
     }
 
     private func validTokens(forceRefresh: Bool = false, failedAccessToken: String? = nil) async throws -> CloudDriveTokens {
-        if let existingTask = inFlightRefreshTask {
-            return try await existingTask.value
-        }
-
         guard let current = await accountStore.tokens(for: account.id) else {
             throw MediaTransportError.authentication(reason: "cloud drive credentials missing")
         }
@@ -382,35 +427,14 @@ public actor CloudDriveMediaFileSystem: MediaTransportFileSystem {
             return current
         }
 
-        if let existingTask = inFlightRefreshTask {
-            return try await existingTask.value
-        }
-
-        let provider = account.provider
-        let accountID = account.id
-        let oauth = self.oauthClient
-        let store = self.accountStore
-
-        let refreshTask = Task<CloudDriveTokens, Error> {
-            let refreshed = try await oauth.refreshToken(
-                provider: provider,
-                currentTokens: current,
-                fallbackConfig: CloudDriveOAuthConfig.fromBundle(provider: provider)
-            )
-            // Conditional save prevents resurrecting deleted accounts in Keychain.
-            let saved = try await store.saveTokensIfAccountExists(refreshed, for: accountID)
-            guard saved else {
-                throw MediaTransportError.authentication(reason: "cloud account was removed during token refresh")
-            }
-            return refreshed
-        }
-        inFlightRefreshTask = refreshTask
-        defer {
-            if inFlightRefreshTask == refreshTask {
-                inFlightRefreshTask = nil
-            }
-        }
-        return try await refreshTask.value
+        return try await CloudDriveRefreshCoordinator.shared.refresh(
+            accountID: account.id,
+            provider: account.provider,
+            store: accountStore,
+            oauth: oauthClient,
+            fallbackConfig: CloudDriveOAuthConfig.fromBundle(provider: account.provider),
+            failedAccessToken: forceRefresh ? failedAccessToken : nil
+        )
     }
 }
 

@@ -177,7 +177,9 @@ public final class DirectMediaPlayerController: ObservableObject {
     private var subtitleLoaderTask: Task<Void, Never>?
     private var playbackSetupTask: Task<Void, Never>?
     private var transcodeSwitchTask: Task<Void, Never>?
+    private var directRefreshTask: Task<Void, Never>?
     private var attemptedQuarkFallbackIDs: Set<String> = []
+    private var attemptedDirectRefreshIDs: Set<String> = []
 
     public init() {}
 
@@ -215,9 +217,10 @@ public final class DirectMediaPlayerController: ObservableObject {
         }
         playbackSetupTask?.cancel()
         playbackSetupTask = Task { @MainActor [weak self] in
+            async let cachedSubtitleTask = PlozzSubtitleDiskCache.shared.load(for: item.id)
             var playbackURL = item.url
             if let scheme = item.url.scheme?.lowercased(), ["http", "https"].contains(scheme), item.url.host != "127.0.0.1", (!item.normalizedStreamingHeaders.isEmpty || item.sourceKind.contains("pan")) {
-                playbackURL = (try? await CloudMediaLoopbackProxy.shared.register(url: item.url, headers: item.normalizedStreamingHeaders, preferredFileName: item.fileName)) ?? item.url
+                playbackURL = (try? await CloudMediaLoopbackProxy.shared.register(url: item.url, headers: item.normalizedStreamingHeaders, preferredFileName: item.fileName, accountID: item.cloudAccountID)) ?? item.url
             }
             guard let self, !Task.isCancelled, self.playbackGeneration == generation else { return }
 #if os(iOS)
@@ -226,6 +229,14 @@ public final class DirectMediaPlayerController: ObservableObject {
             try? AVAudioSession.sharedInstance().setActive(true)
 #endif
             self.createPlayer(item: item, playbackURL: playbackURL, defaultSpeed: defaultSpeed, generation: generation)
+            if let cachedSub = await cachedSubtitleTask,
+               !Task.isCancelled,
+               self.playbackGeneration == generation,
+               self.externalSubtitles.isEmpty {
+                self.externalSubtitles = cachedSub.cues
+                self.externalSubtitleName = cachedSub.subtitleName
+                self.updateActiveSubtitle(at: self.currentTime)
+            }
         }
     }
 
@@ -271,9 +282,16 @@ public final class DirectMediaPlayerController: ObservableObject {
                     self.isPaused = true
                     plozzDebugLog("播放", level: "error", "播放器加载失败", meta: ["domain": errorDomain, "code": errorCode, "underlying": underlyingError, "description": errorDesc ?? ""])
                     if let active = self.activeItem,
-                       (active.cloudProvider == "quark_pan" || active.sourceKind == "quark_pan"),
-                       active.cloudFileID != nil, active.cloudAccountID != nil,
-                       !self.attemptedQuarkFallbackIDs.contains(active.id) {
+                       active.cloudAccountID != nil,
+                       active.cloudProvider != nil,
+                       !self.attemptedDirectRefreshIDs.contains(active.id),
+                       active.id.split(separator: "::", maxSplits: 1).count == 2 {
+                        self.triggerDirectCloudURLRefresh()
+                    } else if let active = self.activeItem,
+                              active.inferredCategory != .audio,
+                              (active.cloudProvider == "quark_pan" || active.sourceKind == "quark_pan"),
+                              active.cloudFileID != nil, active.cloudAccountID != nil,
+                              !self.attemptedQuarkFallbackIDs.contains(active.id) {
                         self.triggerQuarkTranscodeSwitch(force: false)
                     }
                 default:
@@ -383,6 +401,7 @@ public final class DirectMediaPlayerController: ObservableObject {
     private func performQuarkTranscodeSwitch(force: Bool) async {
         let generation = playbackGeneration
         guard let item = activeItem,
+              item.inferredCategory != .audio,
               (item.cloudProvider == "quark_pan" || item.sourceKind == "quark_pan"),
               let fileID = item.cloudFileID, let accountID = item.cloudAccountID else { return }
         if !force {
@@ -406,7 +425,7 @@ public final class DirectMediaPlayerController: ObservableObject {
             }()
             let baseName = URL(fileURLWithPath: item.fileName).deletingPathExtension().lastPathComponent
             let transcodeName = "\(baseName.isEmpty ? "transcode" : baseName).\(streamExt)"
-            let localURL = try await CloudMediaLoopbackProxy.shared.register(url: stream.url, headers: headers, preferredFileName: transcodeName)
+            let localURL = try await CloudMediaLoopbackProxy.shared.register(url: stream.url, headers: headers, preferredFileName: transcodeName, accountID: item.cloudAccountID)
             guard !Task.isCancelled, self.playbackGeneration == generation else { return }
             let fallbackItem = DirectPlaybackItem(id: item.id, title: item.title, fileName: transcodeName, url: localURL, startPosition: currentTime, httpHeaders: [:], sourceName: item.sourceName, sourceKind: item.sourceKind, byteSize: stream.sizeBytes, cloudProvider: item.cloudProvider, cloudAccountID: item.cloudAccountID, cloudFileID: item.cloudFileID)
             load(item: fallbackItem, recordsStore: recordsStore ?? .shared, defaultSpeed: playbackSpeed, forceReload: true)
@@ -417,12 +436,92 @@ public final class DirectMediaPlayerController: ObservableObject {
         }
     }
 
+    private func triggerDirectCloudURLRefresh() {
+        directRefreshTask?.cancel()
+        directRefreshTask = Task { @MainActor [weak self] in
+            await self?.performDirectCloudURLRefresh()
+        }
+    }
+
+    private func performDirectCloudURLRefresh() async {
+        let generation = playbackGeneration
+        guard let item = activeItem,
+              let accountID = item.cloudAccountID,
+              let providerRaw = item.cloudProvider,
+              let provider = CloudDriveProvider(rawValue: providerRaw),
+              let account = await CloudDriveAccountStore.shared.account(id: accountID) else {
+            return
+        }
+        let parts = item.id.split(separator: "::", maxSplits: 1)
+        guard parts.count == 2 else { return }
+        let relativePath = String(parts[1])
+        guard attemptedDirectRefreshIDs.insert(item.id).inserted else { return }
+        guard !Task.isCancelled, self.playbackGeneration == generation else { return }
+
+        do {
+            let client = CloudDriveClientFactory.makeClient(for: provider)
+            let fs = CloudDriveMediaFileSystem(account: account, client: client)
+            let desc = try await fs.resolveDownload(relativePath: relativePath)
+            guard !Task.isCancelled, self.playbackGeneration == generation else { return }
+            let latestTokens = await CloudDriveAccountStore.shared.tokens(for: accountID)
+            var headers = desc.headers
+            if provider == .quarkPan, let latestTokens,
+               let quarkHeaders = try? QuarkPanClient.scopedDownloadHeaders(for: desc.url, tokens: latestTokens) {
+                for (k, v) in quarkHeaders where k.caseInsensitiveCompare("Cookie") != .orderedSame {
+                    headers[k] = v
+                }
+            }
+            let refreshedItem = DirectPlaybackItem(
+                id: item.id,
+                title: item.title,
+                fileName: item.fileName,
+                url: desc.url,
+                startPosition: currentTime,
+                httpHeaders: headers,
+                sourceName: item.sourceName,
+                sourceKind: item.sourceKind,
+                byteSize: desc.byteSize > 0 ? desc.byteSize : item.byteSize,
+                cloudProvider: item.cloudProvider,
+                cloudAccountID: item.cloudAccountID,
+                cloudFileID: item.cloudFileID
+            )
+            plozzDebugLog("播放", "直链过期自动刷新成功", meta: ["provider": provider.rawValue, "file": item.fileName])
+            load(item: refreshedItem, recordsStore: recordsStore ?? .shared, defaultSpeed: playbackSpeed, forceReload: true)
+        } catch {
+            guard !Task.isCancelled, self.playbackGeneration == generation else { return }
+            if item.inferredCategory != .audio,
+               (item.cloudProvider == "quark_pan" || item.sourceKind == "quark_pan"),
+               item.cloudFileID != nil,
+               !attemptedQuarkFallbackIDs.contains(item.id) {
+                triggerQuarkTranscodeSwitch(force: false)
+            }
+        }
+    }
+
     public func retryCurrentItem() {
         guard let item = activeItem else { return }
-        let store = recordsStore ?? .shared
-        let speed = playbackSpeed
-        activeItem = nil
-        load(item: item, recordsStore: store, defaultSpeed: speed)
+        attemptedDirectRefreshIDs.remove(item.id)
+        attemptedQuarkFallbackIDs.remove(item.id)
+        let resumeItem = currentTime > 0 ? DirectPlaybackItem(
+            id: item.id,
+            title: item.title,
+            fileName: item.fileName,
+            url: item.url,
+            startPosition: currentTime,
+            httpHeaders: item.httpHeaders,
+            sourceName: item.sourceName,
+            sourceKind: item.sourceKind,
+            byteSize: item.byteSize,
+            cloudProvider: item.cloudProvider,
+            cloudAccountID: item.cloudAccountID,
+            cloudFileID: item.cloudFileID
+        ) : item
+        load(
+            item: resumeItem,
+            recordsStore: recordsStore ?? .shared,
+            defaultSpeed: playbackSpeed,
+            forceReload: true
+        )
     }
 
     public func togglePlayPause() {
@@ -517,6 +616,17 @@ public final class DirectMediaPlayerController: ObservableObject {
                 return (try? ExternalSubtitleParser.parse(url: url)) ?? []
             }.value
             guard !Task.isCancelled else { return }
+            let cacheMediaID = await MainActor.run { [weak self] () -> String? in
+                guard let self, self.playbackGeneration == generation else { return nil }
+                return self.activeItem?.id
+            }
+            if let cacheMediaID, !parsed.isEmpty {
+                await PlozzSubtitleDiskCache.shared.save(
+                    mediaID: cacheMediaID,
+                    subtitleName: url.lastPathComponent,
+                    cues: parsed
+                )
+            }
             await MainActor.run { [weak self] in
                 guard let self, self.playbackGeneration == generation, !parsed.isEmpty else { return }
                 self.externalSubtitles = parsed
@@ -563,6 +673,8 @@ public final class DirectMediaPlayerController: ObservableObject {
         playbackSetupTask = nil
         transcodeSwitchTask?.cancel()
         transcodeSwitchTask = nil
+        directRefreshTask?.cancel()
+        directRefreshTask = nil
         trackLoaderTask?.cancel()
         trackLoaderTask = nil
         subtitleLoaderTask?.cancel()

@@ -905,7 +905,14 @@ public struct PanResourceSearchService: Sendable {
         await withTaskGroup(of: ([PanSearchResultItem], PanSearchSourceStatus).self) { group in
             group.addTask { await executeSource(source: source, query: query, cloudFilter: cloudFilter) }
             group.addTask {
-                do { try await Task.sleep(for: .seconds(perSourceTimeoutSeconds)) } catch {}
+                do {
+                    try await Task.sleep(for: .seconds(perSourceTimeoutSeconds))
+                } catch {
+                    return ([], PanSearchSourceStatus(
+                        id: source.id, sourceName: source.name, kind: source.kind,
+                        resultCount: 0, elapsedMs: 0, errorMessage: "已取消"
+                    ))
+                }
                 return ([], PanSearchSourceStatus(
                     id: source.id, sourceName: source.name, kind: source.kind, resultCount: 0,
                     elapsedMs: Int(perSourceTimeoutSeconds * 1000), errorMessage: "请求超时"
@@ -1146,7 +1153,7 @@ public struct PanResourceSearchService: Sendable {
                 if http.statusCode == 404 || http.statusCode == 410 {
                     return .expired
                 }
-                let text = String(data: data.prefix(65_536), encoding: .utf8) ?? ""
+                let text = String(decoding: data.prefix(65_536), as: UTF8.self)
                 for marker in deadMarkers where text.contains(marker) {
                     return .expired
                 }
@@ -1157,6 +1164,9 @@ public struct PanResourceSearchService: Sendable {
             }
             return .unknown
         } catch {
+            if error is CancellationError || (error as? URLError)?.code == .cancelled || Task.isCancelled {
+                return .failed("已取消")
+            }
             return .failed(error.localizedDescription)
         }
     }

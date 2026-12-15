@@ -14,10 +14,14 @@ public final class CloudMediaLoopbackProxy {
 
     private init() {}
 
-    public func register(url: URL, headers: [String: String], preferredFileName: String? = nil) async throws -> URL {
+    public func register(
+        url: URL,
+        headers: [String: String],
+        preferredFileName: String? = nil,
+        accountID: String? = nil
+    ) async throws -> URL {
         try await startIfNeeded()
-        let token = UUID().uuidString.replacingOccurrences(of: "-", with: "")
-        routes.set((url, headers), for: token)
+        let token = routes.registerOrReuse(url: url, headers: headers, accountID: accountID)
         let rawName = preferredFileName ?? url.lastPathComponent
         let safeName = Self.safePathComponent(rawName.isEmpty ? "media" : rawName)
         guard let port else { throw MediaTransportError.transport(code: 503) }
@@ -118,7 +122,8 @@ public final class CloudMediaLoopbackProxy {
         let method = String(parts[0])
         let path = String(parts[1].split(separator: "?", maxSplits: 1).first ?? "")
         let pathParts = path.split(separator: "/")
-        guard pathParts.count >= 3, pathParts[0] == "media", let route = routes.get(String(pathParts[1])) else {
+        let routeToken = String(pathParts[1])
+        guard pathParts.count >= 3, pathParts[0] == "media", let route = routes.get(routeToken) else {
             sendSimple(connection, status: 404, reason: "Not Found"); return
         }
         var range: String?
@@ -128,27 +133,27 @@ public final class CloudMediaLoopbackProxy {
                 range = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
             }
         }
-        let isPlaylistURL = route.0.pathExtension.lowercased() == "m3u8"
-        var upstream = URLRequest(url: route.0)
+        let isPlaylistURL = route.url.pathExtension.lowercased() == "m3u8"
+        var upstream = URLRequest(url: route.url)
         upstream.httpMethod = method
         for key in ["Cookie", "Referer", "User-Agent", "Origin", "Authorization"] {
-            if let value = route.1.first(where: { $0.key.caseInsensitiveCompare(key) == .orderedSame })?.value {
+            if let value = route.headers.first(where: { $0.key.caseInsensitiveCompare(key) == .orderedSame })?.value {
                 upstream.setValue(value, forHTTPHeaderField: key)
             }
         }
         if isPlaylistURL {
             // OSS/PDS pre-signed .m3u8 URLs often reject HEAD/Range with 403; always fetch playlist body via GET.
             upstream.httpMethod = "GET"
-            fetchPlaylist(upstream, sourceURL: route.0, headers: route.1, clientMethod: method, connection: connection, routes: routes)
+            fetchPlaylist(upstream, routeToken: routeToken, sourceURL: route.url, headers: route.headers, accountID: route.accountID, clientMethod: method, connection: connection, routes: routes)
         } else {
-            let emulateHead = (method == "HEAD") && Self.shouldEmulateHeadWithZeroByteRange(route.0)
+            let emulateHead = (method == "HEAD") && Self.shouldEmulateHeadWithZeroByteRange(route.url)
             if emulateHead {
                 upstream.httpMethod = "GET"
                 upstream.setValue((range?.isEmpty == false) ? range : "bytes=0-0", forHTTPHeaderField: "Range")
             } else if let range, !range.isEmpty {
                 upstream.setValue(range, forHTTPHeaderField: "Range")
             }
-            relay(upstream, headers: route.1, routes: routes, connection: connection, clientHeadOnly: method == "HEAD", emulatedHead: emulateHead)
+            relay(upstream, routeToken: routeToken, headers: route.headers, accountID: route.accountID, routes: routes, connection: connection, clientHeadOnly: method == "HEAD", emulatedHead: emulateHead)
         }
     }
 
@@ -161,12 +166,28 @@ public final class CloudMediaLoopbackProxy {
         return query.contains("x-oss-signature") || query.contains("ossaccesskeyid") || query.contains("auth_key")
     }
 
-    nonisolated private static func fetchPlaylist(_ request: URLRequest, sourceURL: URL, headers: [String: String], clientMethod: String, connection: NWConnection, routes: LoopbackRouteStore) {
+    nonisolated private static func fetchPlaylist(
+        _ request: URLRequest,
+        routeToken: String,
+        sourceURL: URL,
+        headers: [String: String],
+        accountID: String?,
+        clientMethod: String,
+        connection: NWConnection,
+        routes: LoopbackRouteStore
+    ) {
         let headOnly = (clientMethod == "HEAD")
         Task {
             do {
                 let (data, response) = try await CloudDriveHTTPPool.shared.streamingSession.data(for: request)
                 guard let http = response as? HTTPURLResponse else { sendSimple(connection, status: 502, reason: "Bad Gateway"); return }
+                let rotated = QuarkPanClient.extractRotatedAuthCookies(from: http)
+                if !rotated.isEmpty {
+                    routes.mergeRotatedCookies(rotated, for: routeToken)
+                    if let accountID {
+                        await QuarkPanClient.persistRotatedCookies(rotated, accountID: accountID)
+                    }
+                }
                 guard (200...299).contains(http.statusCode) else {
                     if http.statusCode >= 400 {
                         plozzDebugLog("播放", level: "error", "loopback upstream status", meta: ["host": sourceURL.host ?? "", "status": String(http.statusCode)])
@@ -179,7 +200,8 @@ public final class CloudMediaLoopbackProxy {
                 }
                 let baseURL = response.url ?? sourceURL
                 let text = String(decoding: data, as: UTF8.self)
-                let rewritten = try await rewritePlaylist(text, baseURL: baseURL, headers: headers, routes: routes)
+                let latestHeaders = routes.get(routeToken)?.headers ?? headers
+                let rewritten = try await rewritePlaylist(text, baseURL: baseURL, headers: latestHeaders, accountID: accountID, routes: routes)
                 let body = Data(rewritten.utf8)
                 var fields = http.allHeaderFields
                 fields["Content-Type"] = "application/vnd.apple.mpegurl"
@@ -196,22 +218,22 @@ public final class CloudMediaLoopbackProxy {
         }
     }
 
-    nonisolated fileprivate static func rewritePlaylist(_ text: String, baseURL: URL, headers: [String: String], routes: LoopbackRouteStore) async throws -> String {
+    nonisolated fileprivate static func rewritePlaylist(_ text: String, baseURL: URL, headers: [String: String], accountID: String? = nil, routes: LoopbackRouteStore) async throws -> String {
         var output: [String] = []
         for line in text.components(separatedBy: .newlines) {
             let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.isEmpty || trimmed.hasPrefix("#") {
                 if trimmed.hasPrefix("#EXT-X-KEY:") || trimmed.hasPrefix("#EXT-X-MAP:") || trimmed.hasPrefix("#EXT-X-MEDIA:") {
-                    output.append(try await rewriteURIAttributes(line, baseURL: baseURL, headers: headers, routes: routes))
+                    output.append(try await rewriteURIAttributes(line, baseURL: baseURL, headers: headers, accountID: accountID, routes: routes))
                 } else { output.append(line) }
             } else {
-                output.append(try await registerURI(trimmed, baseURL: baseURL, headers: headers, routes: routes).absoluteString)
+                output.append(try await registerURI(trimmed, baseURL: baseURL, headers: headers, accountID: accountID, routes: routes).absoluteString)
             }
         }
         return output.joined(separator: "\n")
     }
 
-    nonisolated private static func rewriteURIAttributes(_ line: String, baseURL: URL, headers: [String: String], routes: LoopbackRouteStore) async throws -> String {
+    nonisolated private static func rewriteURIAttributes(_ line: String, baseURL: URL, headers: [String: String], accountID: String?, routes: LoopbackRouteStore) async throws -> String {
         let pattern = #"URI="([^"]+)""#
         let regex = try NSRegularExpression(pattern: pattern)
         let matches = regex.matches(in: line, range: NSRange(line.startIndex..., in: line))
@@ -219,19 +241,37 @@ public final class CloudMediaLoopbackProxy {
         for match in matches.reversed() {
             guard let range = Range(match.range(at: 1), in: result) else { continue }
             let raw = String(result[range])
-            let local = try await registerURI(raw, baseURL: baseURL, headers: headers, routes: routes)
+            let local = try await registerURI(raw, baseURL: baseURL, headers: headers, accountID: accountID, routes: routes)
             result.replaceSubrange(range, with: local.absoluteString)
         }
         return result
     }
 
-    nonisolated private static func registerURI(_ raw: String, baseURL: URL, headers: [String: String], routes: LoopbackRouteStore) async throws -> URL {
+    nonisolated private static func registerURI(_ raw: String, baseURL: URL, headers: [String: String], accountID: String?, routes: LoopbackRouteStore) async throws -> URL {
         guard let url = URL(string: raw, relativeTo: baseURL)?.absoluteURL else { throw URLError(.badURL) }
-        return try await shared.register(url: url, headers: headers)
+        return try await shared.register(url: url, headers: headers, accountID: accountID)
     }
 
-    nonisolated private static func relay(_ request: URLRequest, headers: [String: String], routes: LoopbackRouteStore, connection: NWConnection, clientHeadOnly: Bool = false, emulatedHead: Bool = false) {
-        let relay = CloudMediaStreamRelay(connection: connection, sourceURL: request.url, headers: headers, routes: routes, clientHeadOnly: clientHeadOnly, emulatedHead: emulatedHead)
+    nonisolated private static func relay(
+        _ request: URLRequest,
+        routeToken: String,
+        headers: [String: String],
+        accountID: String?,
+        routes: LoopbackRouteStore,
+        connection: NWConnection,
+        clientHeadOnly: Bool = false,
+        emulatedHead: Bool = false
+    ) {
+        let relay = CloudMediaStreamRelay(
+            connection: connection,
+            routeToken: routeToken,
+            sourceURL: request.url,
+            headers: headers,
+            accountID: accountID,
+            routes: routes,
+            clientHeadOnly: clientHeadOnly,
+            emulatedHead: emulatedHead
+        )
         let config = URLSessionConfiguration.ephemeral
         config.httpCookieStorage = nil
         config.httpShouldSetCookies = false
@@ -276,37 +316,87 @@ public final class CloudMediaLoopbackProxy {
     }
 }
 
-private final class LoopbackRouteStore: @unchecked Sendable {
+internal final class LoopbackRouteStore: @unchecked Sendable {
+    struct Entry {
+        let url: URL
+        var headers: [String: String]
+        let initialCookie: String
+        let accountID: String?
+        var createdAt: Date
+    }
+
     private let lock = NSLock()
-    private var values: [String: (route: (URL, [String: String]), createdAt: Date)] = [:]
+    private var values: [String: Entry] = [:]
+    private var tokenByDedupeKey: [String: String] = [:]
     private let maximumRoutes = 16_384
     private let lifetime: TimeInterval = 4 * 3600
 
-    func set(_ value: (URL, [String: String]), for key: String) {
+    func registerOrReuse(url: URL, headers: [String: String], accountID: String?) -> String {
+        let sortedNonCookieSig = headers
+            .filter { $0.key.caseInsensitiveCompare("Cookie") != .orderedSame }
+            .sorted { $0.key < $1.key }
+            .map { "\($0.key)=\($0.value)" }
+            .joined(separator: "&")
+        let callerCookie = headers.first(where: { $0.key.caseInsensitiveCompare("Cookie") == .orderedSame })?.value ?? ""
+        let dedupeKey = "\(url.absoluteString)|\(accountID ?? "")|\(sortedNonCookieSig)"
+
         lock.lock()
         defer { lock.unlock() }
         pruneExpiredRoutes()
+        if let existingToken = tokenByDedupeKey[dedupeKey],
+           var entry = values[existingToken],
+           Date().timeIntervalSince(entry.createdAt) < lifetime,
+           entry.initialCookie == callerCookie {
+            entry.createdAt = Date()
+            values[existingToken] = entry
+            return existingToken
+        }
+        let token = UUID().uuidString.replacingOccurrences(of: "-", with: "")
         if values.count >= maximumRoutes,
            let oldest = values.min(by: { $0.value.createdAt < $1.value.createdAt })?.key {
             values.removeValue(forKey: oldest)
         }
-        values[key] = (value, Date())
+        values[token] = Entry(
+            url: url,
+            headers: headers,
+            initialCookie: callerCookie,
+            accountID: accountID,
+            createdAt: Date()
+        )
+        tokenByDedupeKey[dedupeKey] = token
+        return token
     }
 
-    func get(_ key: String) -> (URL, [String: String])? {
+    func get(_ key: String) -> Entry? {
         lock.lock()
         defer { lock.unlock() }
-        guard let value = values[key], Date().timeIntervalSince(value.createdAt) < lifetime else {
+        guard var value = values[key], Date().timeIntervalSince(value.createdAt) < lifetime else {
             values.removeValue(forKey: key)
             return nil
         }
-        values[key] = (value.route, Date())
-        return value.route
+        value.createdAt = Date()
+        values[key] = value
+        return value
+    }
+
+    func mergeRotatedCookies(_ rotated: [String: String], for token: String) {
+        guard !rotated.isEmpty else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        guard var entry = values[token] else { return }
+        let existing = entry.headers.first(where: { $0.key.caseInsensitiveCompare("Cookie") == .orderedSame })?.value ?? ""
+        let merged = QuarkPanClient.mergeCookieHeader(existing, updated: rotated)
+        if !merged.isEmpty, merged != existing {
+            entry.headers["Cookie"] = merged
+            entry.createdAt = Date()
+            values[token] = entry
+        }
     }
 
     private func pruneExpiredRoutes() {
         let cutoff = Date().addingTimeInterval(-lifetime)
         values = values.filter { $0.value.createdAt > cutoff }
+        tokenByDedupeKey = tokenByDedupeKey.filter { values[$0.value] != nil }
     }
 }
 
@@ -328,8 +418,10 @@ private final class ListenerReadyGate: @unchecked Sendable {
 
 private final class CloudMediaStreamRelay: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private let connection: NWConnection
+    private let routeToken: String
     private let sourceURL: URL?
     private let headers: [String: String]
+    private let accountID: String?
     private let routes: LoopbackRouteStore
     private let lock = NSLock()
     private var responseSent = false
@@ -376,10 +468,21 @@ private final class CloudMediaStreamRelay: NSObject, URLSessionDataDelegate, @un
         })
     }
 
-    init(connection: NWConnection, sourceURL: URL?, headers: [String: String], routes: LoopbackRouteStore, clientHeadOnly: Bool = false, emulatedHead: Bool = false) {
+    init(
+        connection: NWConnection,
+        routeToken: String = "",
+        sourceURL: URL?,
+        headers: [String: String],
+        accountID: String? = nil,
+        routes: LoopbackRouteStore,
+        clientHeadOnly: Bool = false,
+        emulatedHead: Bool = false
+    ) {
         self.connection = connection
+        self.routeToken = routeToken
         self.sourceURL = sourceURL
         self.headers = headers
+        self.accountID = accountID
         self.routes = routes
         self.isHeadRequest = clientHeadOnly
         self.emulatedHead = emulatedHead
@@ -390,13 +493,34 @@ private final class CloudMediaStreamRelay: NSObject, URLSessionDataDelegate, @un
         }
     }
 
+    private func captureRotatedCookies(from response: HTTPURLResponse) {
+        guard let responseURL = response.url ?? sourceURL,
+              responseURL.scheme?.lowercased() == "https",
+              let host = responseURL.host?.lowercased(),
+              ["quark.cn", "uc.cn", "myquark.cn"].contains(where: { host == $0 || host.hasSuffix(".\($0)") }) else {
+            return
+        }
+        let rotated = QuarkPanClient.extractRotatedAuthCookies(from: response)
+        guard !rotated.isEmpty else { return }
+        if !routeToken.isEmpty {
+            routes.mergeRotatedCookies(rotated, for: routeToken)
+        }
+        if let accountID {
+            Task {
+                await QuarkPanClient.persistRotatedCookies(rotated, accountID: accountID)
+            }
+        }
+    }
+
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        captureRotatedCookies(from: response)
         let original = task.originalRequest ?? request
         completionHandler(CloudDriveRedirectHeaderPolicy.apply(original: original, redirected: request))
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
         guard let http = response as? HTTPURLResponse else { completionHandler(.cancel); return }
+        captureRotatedCookies(from: http)
         let isPlaylist = http.value(forHTTPHeaderField: "Content-Type")?.lowercased().contains("mpegurl") == true
         if isPlaylist, (200...299).contains(http.statusCode), !isHeadRequest {
             playlistResponse = http
@@ -472,11 +596,10 @@ private final class CloudMediaStreamRelay: NSObject, URLSessionDataDelegate, @un
             let baseURL = response.url ?? sourceURL
             if let baseURL {
                 let connection = self.connection
-                let headers = self.headers
-                let routes = self.routes
+                let latestHeaders = routes.get(routeToken)?.headers ?? headers
                 Task {
                     do {
-                        let rewritten = try await CloudMediaLoopbackProxy.rewritePlaylist(text, baseURL: baseURL, headers: headers, routes: routes)
+                        let rewritten = try await CloudMediaLoopbackProxy.rewritePlaylist(text, baseURL: baseURL, headers: latestHeaders, accountID: accountID, routes: routes)
                         let body = Data(rewritten.utf8)
                         var responseHeaders = response.allHeaderFields
                         responseHeaders["Content-Type"] = "application/vnd.apple.mpegurl"
