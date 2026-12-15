@@ -407,7 +407,13 @@ public struct BaiduPanClient: CloudDriveBackendClient, Sendable {
         for (key, value) in tokens.extraHeaders where key != "X-Plozz-Auth-Mode" {
             request.setValue(value, forHTTPHeaderField: key)
         }
-        if useWebUA {
+        if Self.isWebCookieAuth(tokens), request.value(forHTTPHeaderField: "Cookie")?.isEmpty != false {
+            let cookie = BaiduPanShareService.extractCookieHeader(from: tokens)
+            if !cookie.isEmpty {
+                request.setValue(cookie, forHTTPHeaderField: "Cookie")
+            }
+        }
+        if useWebUA || Self.isWebCookieAuth(tokens) {
             request.setValue(Self.webBrowserUserAgent, forHTTPHeaderField: "User-Agent")
         } else if request.value(forHTTPHeaderField: "User-Agent")?.isEmpty != false {
             request.setValue(Self.requiredUserAgent, forHTTPHeaderField: "User-Agent")
@@ -517,6 +523,12 @@ public struct BaiduPanClient: CloudDriveBackendClient, Sendable {
         request.setValue("application/x-www-form-urlencoded; charset=utf-8", forHTTPHeaderField: "Content-Type")
         for (key, value) in tokens.extraHeaders where key != "X-Plozz-Auth-Mode" {
             request.setValue(value, forHTTPHeaderField: key)
+        }
+        if cookieMode, request.value(forHTTPHeaderField: "Cookie")?.isEmpty != false {
+            let cookie = BaiduPanShareService.extractCookieHeader(from: tokens)
+            if !cookie.isEmpty {
+                request.setValue(cookie, forHTTPHeaderField: "Cookie")
+            }
         }
         if cookieMode {
             request.setValue(Self.webBrowserUserAgent, forHTTPHeaderField: "User-Agent")
@@ -811,8 +823,9 @@ public struct BaiduPanShareService: Sendable {
         transferReq.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
 
         let fsidArrayStr = "[" + fsIDs.map(String.init).joined(separator: ",") + "]"
-        let encodedFSIDs = fsidArrayStr.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? fsidArrayStr
-        let encodedPath = destAbsPath.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? destAbsPath
+        let formAllowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+        let encodedFSIDs = fsidArrayStr.addingPercentEncoding(withAllowedCharacters: formAllowed) ?? fsidArrayStr
+        let encodedPath = destAbsPath.addingPercentEncoding(withAllowedCharacters: formAllowed) ?? destAbsPath
         transferReq.httpBody = "fsidlist=\(encodedFSIDs)&path=\(encodedPath)".data(using: .utf8)
 
         let (transferJSON, _) = try await CloudDriveHTTPExecutor.performJSON(

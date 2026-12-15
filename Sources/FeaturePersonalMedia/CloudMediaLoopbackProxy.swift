@@ -152,8 +152,8 @@ public final class CloudMediaLoopbackProxy {
                     if http.statusCode >= 400 {
                         plozzDebugLog("播放", level: "error", "loopback upstream status", meta: ["host": sourceURL.host ?? "", "status": String(http.statusCode)])
                     }
-                    sendResponseHeaders(connection, status: http.statusCode, headers: http.allHeaderFields, contentLength: data.count, headOnly: method == "HEAD")
-                    if method != "HEAD" { connection.send(content: data, completion: .contentProcessed { _ in connection.cancel() }) }
+                    sendResponseHeaders(connection, status: http.statusCode, headers: http.allHeaderFields, contentLength: data.count, headOnly: false)
+                    connection.send(content: method == "HEAD" ? nil : data, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in connection.cancel() })
                     return
                 }
                 let baseURL = response.url ?? sourceURL
@@ -163,8 +163,8 @@ public final class CloudMediaLoopbackProxy {
                 var fields = http.allHeaderFields
                 fields["Content-Type"] = "application/vnd.apple.mpegurl"
                 fields["Content-Length"] = String(body.count)
-                sendResponseHeaders(connection, status: http.statusCode, headers: fields, contentLength: body.count, headOnly: method == "HEAD")
-                if method != "HEAD" { connection.send(content: body, completion: .contentProcessed { _ in connection.cancel() }) }
+                sendResponseHeaders(connection, status: http.statusCode, headers: fields, contentLength: body.count, headOnly: false)
+                connection.send(content: method == "HEAD" ? nil : body, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in connection.cancel() })
                 plozzDebugLog("播放", "loopback upstream", meta: ["host": sourceURL.host ?? "", "status": String(http.statusCode)])
             } catch {
                 plozzDebugLog("播放", level: "error", "loopback upstream failed", meta: ["host": sourceURL.host ?? "", "error": error.localizedDescription])
@@ -251,8 +251,8 @@ public final class CloudMediaLoopbackProxy {
 private final class LoopbackRouteStore: @unchecked Sendable {
     private let lock = NSLock()
     private var values: [String: (route: (URL, [String: String]), createdAt: Date)] = [:]
-    private let maximumRoutes = 2_048
-    private let lifetime: TimeInterval = 30 * 60
+    private let maximumRoutes = 16_384
+    private let lifetime: TimeInterval = 4 * 3600
 
     func set(_ value: (URL, [String: String]), for key: String) {
         lock.lock()
@@ -272,6 +272,7 @@ private final class LoopbackRouteStore: @unchecked Sendable {
             values.removeValue(forKey: key)
             return nil
         }
+        values[key] = (value.route, Date())
         return value.route
     }
 
@@ -340,6 +341,12 @@ private final class CloudMediaStreamRelay: NSObject, URLSessionDataDelegate, @un
     private func hasSentResponse() -> Bool {
         lock.lock(); defer { lock.unlock() }
         return responseSent
+    }
+
+    private func closeConnectionAfterFlush() {
+        connection.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { [connection] _ in
+            connection.cancel()
+        })
     }
 
     init(connection: NWConnection, sourceURL: URL?, headers: [String: String], routes: LoopbackRouteStore) {
@@ -435,7 +442,11 @@ private final class CloudMediaStreamRelay: NSObject, URLSessionDataDelegate, @un
             return
         }
         if !(head && sent) && !delayedCancel {
-            connection.cancel()
+            if error != nil && sent {
+                connection.cancel()
+            } else {
+                closeConnectionAfterFlush()
+            }
         }
         session.finishTasksAndInvalidate()
     }

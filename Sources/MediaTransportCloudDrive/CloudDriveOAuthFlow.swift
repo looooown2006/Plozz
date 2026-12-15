@@ -345,10 +345,12 @@ public struct CloudDriveOAuthClient: Sendable {
         if let clientSecret, !clientSecret.isEmpty {
             params["client_secret"] = clientSecret
         }
-        let config = fallbackConfig ?? CloudDriveOAuthConfig(
+        let config = CloudDriveOAuthConfig(
             provider: provider,
             clientID: clientID,
-            clientSecret: clientSecret
+            clientSecret: clientSecret ?? fallbackConfig?.clientSecret,
+            redirectURI: fallbackConfig?.redirectURI ?? "plozz://oauth/\(provider.rawValue)",
+            scopes: fallbackConfig?.scopes ?? provider.defaultScopes
         )
         return try await performTokenRequest(
             provider: provider,

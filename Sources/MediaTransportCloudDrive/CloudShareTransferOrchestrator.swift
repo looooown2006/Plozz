@@ -439,7 +439,7 @@ public struct CloudShareTransferOrchestrator: Sendable {
         }
         // Inspect the newest folders first (most likely the freshly transferred share folder).
         let sortedDirs = subdirs.sorted { ($0.modifiedAt ?? .distantPast) > ($1.modifiedAt ?? .distantPast) }
-        for dir in sortedDirs.prefix(4) {
+        for dir in sortedDirs.prefix(24) {
             if let nested = try? await collectPlayableEntries(
                 client: client,
                 folderRelativePath: dir.relativePath,
