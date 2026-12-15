@@ -396,10 +396,19 @@ public final class DirectMediaPlayerController: ObservableObject {
             let streams = try await QuarkPanClient().resolveVideoPlayStreams(fid: fileID, tokens: tokens)
             guard !Task.isCancelled, self.playbackGeneration == generation else { return }
             guard let stream = streams.first else { throw MediaTransportError.protocolViolation(reason: "Quark Pan transcode stream missing") }
-            let headers = try QuarkPanClient.downloadHeaders(for: tokens)
-            let localURL = try await CloudMediaLoopbackProxy.shared.register(url: stream.url, headers: headers, preferredFileName: item.fileName)
+            let headers = !stream.headers.isEmpty ? stream.headers : (try QuarkPanClient.scopedDownloadHeaders(for: stream.url, tokens: tokens))
+            let streamExt: String = {
+                let urlExt = stream.url.pathExtension.lowercased()
+                if urlExt == "m3u8" || stream.format.lowercased().contains("m3u8") || stream.format.lowercased().contains("hls") {
+                    return "m3u8"
+                }
+                return "mp4"
+            }()
+            let baseName = URL(fileURLWithPath: item.fileName).deletingPathExtension().lastPathComponent
+            let transcodeName = "\(baseName.isEmpty ? "transcode" : baseName).\(streamExt)"
+            let localURL = try await CloudMediaLoopbackProxy.shared.register(url: stream.url, headers: headers, preferredFileName: transcodeName)
             guard !Task.isCancelled, self.playbackGeneration == generation else { return }
-            let fallbackItem = DirectPlaybackItem(id: item.id, title: item.title, fileName: item.fileName, url: localURL, startPosition: currentTime, httpHeaders: [:], sourceName: item.sourceName, sourceKind: item.sourceKind, byteSize: stream.sizeBytes, cloudProvider: item.cloudProvider, cloudAccountID: item.cloudAccountID, cloudFileID: item.cloudFileID)
+            let fallbackItem = DirectPlaybackItem(id: item.id, title: item.title, fileName: transcodeName, url: localURL, startPosition: currentTime, httpHeaders: [:], sourceName: item.sourceName, sourceKind: item.sourceKind, byteSize: stream.sizeBytes, cloudProvider: item.cloudProvider, cloudAccountID: item.cloudAccountID, cloudFileID: item.cloudFileID)
             load(item: fallbackItem, recordsStore: recordsStore ?? .shared, defaultSpeed: playbackSpeed, forceReload: true)
         } catch {
             guard !Task.isCancelled, self.playbackGeneration == generation else { return }

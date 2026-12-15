@@ -377,7 +377,11 @@ public struct CloudDriveOAuthClient: Sendable {
             for cookie in HTTPCookie.cookies(withResponseHeaderFields: fields, for: request.url!) { cookies[cookie.name] = cookie.value }
         }
         headers["Cookie"] = cookies.keys.sorted().map { "\($0)=\(cookies[$0] ?? "")" }.joined(separator: "; ")
-        return BaiduPanClient.buildCookieTokens(cookieHeader: headers["Cookie"] ?? "")
+        let updatedTokens = BaiduPanClient.buildCookieTokens(cookieHeader: headers["Cookie"] ?? "")
+        if !(headers["Cookie"] ?? "").uppercased().contains("STOKEN=") {
+            return await BaiduPanClient(session: session, retryPolicy: retryPolicy).ensureWebSessionSTOKEN(tokens: updatedTokens)
+        }
+        return updatedTokens
     }
 
     private func keepAliveQuarkCookieSession(_ currentTokens: CloudDriveTokens) async throws -> CloudDriveTokens {

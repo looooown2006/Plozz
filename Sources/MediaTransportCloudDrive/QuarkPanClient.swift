@@ -268,6 +268,21 @@ public struct QuarkPanPlayableStream: Hashable, Sendable {
     public let url: URL
     public let format: String
     public let sizeBytes: Int64
+    public let headers: [String: String]
+
+    public init(
+        resolution: String,
+        url: URL,
+        format: String,
+        sizeBytes: Int64,
+        headers: [String: String] = [:]
+    ) {
+        self.resolution = resolution
+        self.url = url
+        self.format = format
+        self.sizeBytes = sizeBytes
+        self.headers = headers
+    }
 }
 
 /// Active QR-code login session returned by `QuarkPanQRLoginService.createQRSession()`.
@@ -532,8 +547,9 @@ public struct QuarkPanClient: CloudDriveMutableBackendClient, Sendable {
             ]
         )
         let body: [String: Any] = ["fids": [fid]]
-        let (json, _) = try await performPOST(url: url, jsonBody: body, tokens: tokens)
+        let (json, response) = try await performPOST(url: url, jsonBody: body, tokens: tokens)
         try Self.checkQuarkResponse(json)
+        let refreshedTokens = Self.mergingSetCookies(from: response, into: tokens)
 
         guard let list = json["data"] as? [[String: Any]],
               let item = list.first,
@@ -547,16 +563,7 @@ public struct QuarkPanClient: CloudDriveMutableBackendClient, Sendable {
         let rawMD5 = (item["md5"] as? String)?.trimmingCharacters(in: CharacterSet(charactersIn: "\" "))
         let etag = rawMD5.flatMap { $0.isEmpty ? nil : "\"\($0)\"" } ?? fallbackETag
 
-        var headers = try Self.downloadHeaders(for: tokens)
-        let host = downloadURL.host?.lowercased() ?? ""
-        let isQuarkHost = ["quark.cn", "uc.cn", "myquark.cn"].contains { host == $0 || host.hasSuffix(".\($0)") }
-        if isQuarkHost {
-            headers["Origin"] = Self.defaultOrigin
-        } else {
-            headers = headers.filter { key, _ in
-                key.caseInsensitiveCompare("User-Agent") == .orderedSame || key.caseInsensitiveCompare("Referer") == .orderedSame
-            }
-        }
+        let headers = try Self.scopedDownloadHeaders(for: downloadURL, tokens: refreshedTokens)
         let expiresAt = Self.inferDownloadExpiry(from: downloadURL)
         plozzDebugLog("播放", "夸克直链解析成功", meta: ["host": downloadURL.host ?? "", "size": String(max(0, size))])
 
@@ -573,8 +580,9 @@ public struct QuarkPanClient: CloudDriveMutableBackendClient, Sendable {
     public func resolveVideoPlayStreams(fid: String, tokens: CloudDriveTokens) async throws -> [QuarkPanPlayableStream] {
         let url = try buildDriveURL(path: "/1/clouddrive/file/v2/play", queryItems: [URLQueryItem(name: "pr", value: "ucpro"), URLQueryItem(name: "fr", value: "pc")])
         let body: [String: Any] = ["fid": fid, "resolutions": "normal,low,high,super,2k,4k", "supports": "fmp4,m3u8"]
-        let (json, _) = try await performPOST(url: url, jsonBody: body, tokens: tokens)
+        let (json, response) = try await performPOST(url: url, jsonBody: body, tokens: tokens)
         try Self.checkQuarkResponse(json)
+        let refreshedTokens = Self.mergingSetCookies(from: response, into: tokens)
         let videoList = (json["data"] as? [String: Any])?["video_list"]
         let list = videoList as? [[String: Any]] ?? []
         let order = ["4k", "2k", "super", "high", "normal", "low"]
@@ -582,7 +590,14 @@ public struct QuarkPanClient: CloudDriveMutableBackendClient, Sendable {
             let info = item["video_info"] as? [String: Any]
             guard let raw = (info?["url"] as? String) ?? (item["url"] as? String), !raw.isEmpty else { return nil }
             let streamURL = try CloudDriveURLValidator.validateDownloadURL(raw, provider: "Quark Pan", requireHTTPS: true)
-            return QuarkPanPlayableStream(resolution: item["resolution"] as? String ?? "normal", url: streamURL, format: item["format"] as? String ?? "", sizeBytes: (item["size"] as? NSNumber)?.int64Value ?? 0)
+            let streamHeaders = (try? Self.scopedDownloadHeaders(for: streamURL, tokens: refreshedTokens)) ?? [:]
+            return QuarkPanPlayableStream(
+                resolution: item["resolution"] as? String ?? "normal",
+                url: streamURL,
+                format: item["format"] as? String ?? "",
+                sizeBytes: (item["size"] as? NSNumber)?.int64Value ?? 0,
+                headers: streamHeaders
+            )
         }.sorted { order.firstIndex(of: $0.resolution.lowercased()) ?? order.count < order.firstIndex(of: $1.resolution.lowercased()) ?? order.count }
         plozzDebugLog("播放", "夸克转码流解析完成", meta: ["count": String(streams.count)])
         return streams
@@ -1224,6 +1239,45 @@ public struct QuarkPanClient: CloudDriveMutableBackendClient, Sendable {
         )
     }
 
+    /// Merges any `Set-Cookie` headers (such as rotated `__puus`) from `response` into a copy of `tokens`.
+    public static func mergingSetCookies(from response: HTTPURLResponse, into tokens: CloudDriveTokens) -> CloudDriveTokens {
+        let updated = QuarkPanQRLoginService.extractCookies(from: response)
+        guard !updated.isEmpty else { return tokens }
+        let existing = (try? extractCookieHeader(from: tokens)) ?? ""
+        var merged = CloudDriveCookieAuthHelper.parseCookieDictionary(existing)
+        var changed = false
+        for (key, value) in updated where !value.isEmpty {
+            if merged[key] != value {
+                merged[key] = value
+                changed = true
+            }
+        }
+        guard changed else { return tokens }
+        let cookieString = QuarkPanQRLoginService.formatCookieHeader(merged)
+        return CloudDriveCookieAuthHelper.buildCookieTokens(
+            provider: .quarkPan,
+            cookieString: cookieString.isEmpty ? existing : cookieString,
+            expiresAt: tokens.expiresAt,
+            additionalHeaders: tokens.extraHeaders
+        )
+    }
+
+    /// Builds destination-scoped headers for Quark CDN downloads and HLS transcode playback.
+    /// Avoids leaking `Cookie` off Quark domains and omits `Origin` on CDN `GET` requests.
+    public static func scopedDownloadHeaders(for url: URL, tokens: CloudDriveTokens) throws -> [String: String] {
+        var headers = try downloadHeaders(for: tokens)
+        headers.removeValue(forKey: "Origin")
+        headers.removeValue(forKey: "origin")
+        let host = url.host?.lowercased() ?? ""
+        let isQuarkHost = ["quark.cn", "uc.cn", "myquark.cn"].contains { host == $0 || host.hasSuffix(".\($0)") }
+        if !isQuarkHost {
+            headers = headers.filter { key, _ in
+                key.caseInsensitiveCompare("User-Agent") == .orderedSame || key.caseInsensitiveCompare("Referer") == .orderedSame
+            }
+        }
+        return headers
+    }
+
     /// Builds required headers (`Cookie`, `Referer`, `User-Agent`, `Origin`) for Quark Pan CDN downloads.
     public static func downloadHeaders(for tokens: CloudDriveTokens) throws -> [String: String] {
         let cookie = try extractCookieHeader(from: tokens)
@@ -1368,21 +1422,57 @@ public struct QuarkPanShareService: Sendable {
         request.setValue("application/json;charset=UTF-8", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
 
-        let (json, _) = try await CloudDriveHTTPExecutor.performJSON(
-            request: request,
-            session: session,
-            providerName: "Quark Pan Share",
-            retryPolicy: retryPolicy
-        )
-        try QuarkPanClient.checkQuarkResponse(json)
-
-        guard let data = json["data"] as? [String: Any],
-              let stoken = data["stoken"] as? String, !stoken.isEmpty else {
-            throw MediaTransportError.protocolViolation(reason: "Quark Pan share stoken missing")
+        var attempt = 0
+        while true {
+            try Task.checkCancellation()
+            let data: Data
+            let rawResponse: URLResponse
+            do {
+                (data, rawResponse) = try await session.data(for: request)
+            } catch {
+                let mapped = CloudDriveHTTPExecutor.mapTransportError(error)
+                if retryPolicy.shouldRetry(mapped), attempt < retryPolicy.maxAttempts {
+                    attempt += 1
+                    try await CloudDriveHTTPExecutor.sleepRespectingCancellation(retryPolicy.delayNanoseconds(forAttempt: attempt))
+                    continue
+                }
+                throw mapped
+            }
+            guard let http = rawResponse as? HTTPURLResponse else {
+                throw MediaTransportError.protocolViolation(reason: "non-HTTP Quark Pan Share response")
+            }
+            if http.statusCode == 408 || http.statusCode == 429 || (500...599).contains(http.statusCode),
+               attempt < retryPolicy.maxAttempts {
+                attempt += 1
+                let retryAfter = http.value(forHTTPHeaderField: "Retry-After")
+                try await CloudDriveHTTPExecutor.sleepRespectingCancellation(
+                    retryPolicy.delayNanoseconds(forAttempt: attempt, retryAfterHeader: retryAfter)
+                )
+                continue
+            }
+            if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                if !(200...299).contains(http.statusCode) {
+                    let code = (json["code"] as? NSNumber)?.intValue ?? http.statusCode
+                    let message = (json["message"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if let message, !message.isEmpty {
+                        if http.statusCode == 401 || http.statusCode == 403 || code == 31001 || code == 31002 {
+                            throw MediaTransportError.authentication(reason: message)
+                        }
+                        throw MediaTransportError.protocolViolation(reason: message)
+                    }
+                    throw MediaTransportError.transport(code: http.statusCode)
+                }
+                try QuarkPanClient.checkQuarkResponse(json)
+                guard let dataObj = json["data"] as? [String: Any],
+                      let stoken = dataObj["stoken"] as? String, !stoken.isEmpty else {
+                    throw MediaTransportError.protocolViolation(reason: "Quark Pan share stoken missing")
+                }
+                let title = dataObj["title"] as? String
+                let subscribed = (dataObj["subscribed"] as? Bool) ?? false
+                return QuarkPanShareSession(pwdID: pwdID, stoken: stoken, title: title, subscribed: subscribed)
+            }
+            throw MediaTransportError.transport(code: http.statusCode)
         }
-        let title = data["title"] as? String
-        let subscribed = (data["subscribed"] as? Bool) ?? false
-        return QuarkPanShareSession(pwdID: pwdID, stoken: stoken, title: title, subscribed: subscribed)
     }
 
     /// Lists files inside a Quark Pan share folder using `pwd_id` and `stoken`.

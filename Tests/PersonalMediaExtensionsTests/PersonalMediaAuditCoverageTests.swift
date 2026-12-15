@@ -145,6 +145,71 @@ final class PersonalMediaAuditCoverageTests: XCTestCase {
         } else {
             XCTFail("Expected rewritten URI in EXT-X-KEY line: \(keyLine)")
         }
+
+        // 5) HEAD on OSS-signed URL emulates GET Range: bytes=0-0 and returns 200 with full length
+        let signedVideoURL = URL(string: "http://127.0.0.1:\(upstream.port)/movie.mp4?x-oss-signature=sig123")!
+        let proxySignedURL = try await CloudMediaLoopbackProxy.shared.register(
+            url: signedVideoURL,
+            headers: ["Cookie": "__puus=signed_cookie"],
+            preferredFileName: "signed.mp4"
+        )
+        var headSignedReq = URLRequest(url: proxySignedURL)
+        headSignedReq.httpMethod = "HEAD"
+        let (_, headSignedResp) = try await session.data(for: headSignedReq)
+        let httpSignedHead = try XCTUnwrap(headSignedResp as? HTTPURLResponse)
+        XCTAssertEqual(httpSignedHead.statusCode, 200)
+        XCTAssertEqual(httpSignedHead.value(forHTTPHeaderField: "Content-Length"), "10")
+
+        // 6) HEAD on .m3u8 playlist still fetches via GET upstream and suppresses body
+        var headM3U8Req = URLRequest(url: proxyPlaylistURL)
+        headM3U8Req.httpMethod = "HEAD"
+        let (headM3U8Data, headM3U8Resp) = try await session.data(for: headM3U8Req)
+        let httpM3U8Head = try XCTUnwrap(headM3U8Resp as? HTTPURLResponse)
+        XCTAssertEqual(httpM3U8Head.statusCode, 200)
+        XCTAssertTrue(headM3U8Data.isEmpty)
+    }
+
+    func testQuarkSetCookiePropagationShareErrorMessageAndBaiduSTOKENRecovery() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [AuditStubURLProtocol.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+
+        let quarkClient = QuarkPanClient(
+            session: session,
+            retryPolicy: CloudDriveRetryPolicy(maxAttempts: 1, baseDelaySeconds: 0.01, maxDelaySeconds: 0.05, jitterFraction: 0)
+        )
+        let quarkTokens = CloudDriveCookieAuthHelper.buildCookieTokens(
+            provider: .quarkPan,
+            cookieString: "__pus=abc; __puus=old_puus"
+        )
+        let desc = try await quarkClient.resolveDownloadByFID(fid: "fid_rotated_cookie", fallbackSize: 1234, tokens: quarkTokens)
+        XCTAssertEqual(desc.url.host, "dl-pc-zb.drive.quark.cn")
+        XCTAssertNil(desc.headers["Origin"])
+        XCTAssertTrue(desc.headers["Cookie"]?.contains("__puus=fresh_puus_999") == true)
+
+        let streams = try await quarkClient.resolveVideoPlayStreams(fid: "fid_sorted_ok", tokens: quarkTokens)
+        XCTAssertTrue(streams.first?.headers["Cookie"]?.contains("__puus=play_puus_888") == true)
+
+        let shareService = QuarkPanShareService(
+            client: quarkClient,
+            session: session,
+            retryPolicy: CloudDriveRetryPolicy(maxAttempts: 1, baseDelaySeconds: 0.01, maxDelaySeconds: 0.05, jitterFraction: 0)
+        )
+        do {
+            _ = try await shareService.fetchShareToken(pwdID: "bad_pass", passcode: "0000", tokens: quarkTokens)
+            XCTFail("Expected Quark 400 passcode message error")
+        } catch let error as MediaTransportError {
+            XCTAssertTrue(error.localizedDescription.contains("提取码错误"), error.localizedDescription)
+        }
+
+        let baiduClient = BaiduPanClient(
+            session: session,
+            retryPolicy: CloudDriveRetryPolicy(maxAttempts: 1, baseDelaySeconds: 0.01, maxDelaySeconds: 0.05, jitterFraction: 0)
+        )
+        let bdussOnly = BaiduPanClient.buildCookieTokens(cookieHeader: "BDUSS=only_bduss")
+        let recoveredEntries = try await baiduClient.list(relativePath: "stoken_ok", rootPath: "/", tokens: bdussOnly)
+        XCTAssertEqual(recoveredEntries.map(\.name), ["recovered.mp4"])
     }
 
     // MARK: - 3. Quark Pan Transcode Streams
@@ -487,12 +552,12 @@ private final class AuditStubURLProtocol: URLProtocol, @unchecked Sendable {
             return
         }
         let bodyData = readBody(from: request)
-        let (status, payload) = route(url: url, bodyData: bodyData)
+        let (status, headers, payload) = route(url: url, bodyData: bodyData, request: request)
         guard let response = HTTPURLResponse(
             url: url,
             statusCode: status,
             httpVersion: nil,
-            headerFields: ["Content-Type": "application/json"]
+            headerFields: headers
         ) else {
             client?.urlProtocol(self, didFailWithError: URLError(.cannotParseResponse))
             return
@@ -522,15 +587,31 @@ private final class AuditStubURLProtocol: URLProtocol, @unchecked Sendable {
         return out
     }
 
-    private func route(url: URL, bodyData: Data) -> (Int, String) {
+    private func route(url: URL, bodyData: Data, request: URLRequest) -> (Int, [String: String], String) {
         let host = url.host?.lowercased() ?? ""
         let path = url.path
+        if host == "drive-pc.quark.cn", path == "/1/clouddrive/file/download" {
+            return (
+                200,
+                [
+                    "Content-Type": "application/json",
+                    "Set-Cookie": "__puus=fresh_puus_999; Path=/; Domain=.quark.cn"
+                ],
+                #"{"status":200,"code":0,"data":[{"download_url":"https://dl-pc-zb.drive.quark.cn/file.mp4","size":1234,"md5":"abc"}]}"#
+            )
+        }
+        if host == "drive-pc.quark.cn", path == "/1/clouddrive/share/sharepage/token" {
+            return (400, ["Content-Type": "application/json"], #"{"status":400,"code":41008,"message":"提取码错误"}"#)
+        }
         if host == "drive-pc.quark.cn", path == "/1/clouddrive/file/v2/play" {
             let bodyJSON = (try? JSONSerialization.jsonObject(with: bodyData) as? [String: Any]) ?? [:]
             let fid = bodyJSON["fid"] as? String ?? ""
             switch fid {
             case "fid_sorted_ok":
-                return (200, """
+                return (200, [
+                    "Content-Type": "application/json",
+                    "Set-Cookie": "__puus=play_puus_888; Path=/; Domain=.quark.cn"
+                ], """
                 {
                   "status": 200,
                   "code": 0,
@@ -547,7 +628,7 @@ private final class AuditStubURLProtocol: URLProtocol, @unchecked Sendable {
                 }
                 """)
             case "fid_insecure_http":
-                return (200, """
+                return (200, ["Content-Type": "application/json"], """
                 {
                   "status": 200,
                   "code": 0,
@@ -559,23 +640,34 @@ private final class AuditStubURLProtocol: URLProtocol, @unchecked Sendable {
                 }
                 """)
             case "fid_auth_err":
-                return (200, #"{"status":401,"code":40100,"message":"cookie expired"}"#)
+                return (200, ["Content-Type": "application/json"], #"{"status":401,"code":40100,"message":"cookie expired"}"#)
             default:
-                return (200, #"{"status":200,"code":0,"data":{"video_list":[]}}"#)
+                return (200, ["Content-Type": "application/json"], #"{"status":200,"code":0,"data":{"video_list":[]}}"#)
             }
         }
 
+        if host == "pan.baidu.com", path == "/disk/home" {
+            return (200, ["Content-Type": "text/html", "Set-Cookie": "STOKEN=minted_stoken_777; Path=/; Domain=pan.baidu.com"], "<html>ok</html>")
+        }
+
         if host == "pan.baidu.com", path == "/api/gettemplatevariable" {
-            return (200, #"{"errno":0,"result":{"bdstoken":"fresh_bds_999"}}"#)
+            return (200, ["Content-Type": "application/json"], #"{"errno":0,"result":{"bdstoken":"fresh_bds_999"}}"#)
         }
 
         if host == "pan.baidu.com", path == "/api/list" {
             let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
             let dir = items.first(where: { $0.name == "dir" })?.value ?? ""
             let bdstoken = items.first(where: { $0.name == "bdstoken" })?.value
+            if dir == "/stoken_ok" {
+                let cookie = request.value(forHTTPHeaderField: "Cookie") ?? ""
+                if cookie.contains("STOKEN=minted_stoken_777") {
+                    return (200, ["Content-Type": "application/json"], #"{"errno":0,"list":[{"path":"/stoken_ok/recovered.mp4","isdir":0,"size":1024,"fs_id":111}]}"#)
+                }
+                return (200, ["Content-Type": "application/json"], #"{"errno":-6}"#)
+            }
             if dir == "/retry_ok" {
                 if bdstoken == "fresh_bds_999" {
-                    return (200, """
+                    return (200, ["Content-Type": "application/json"], """
                     {
                       "errno": 0,
                       "list": [
@@ -584,13 +676,13 @@ private final class AuditStubURLProtocol: URLProtocol, @unchecked Sendable {
                     }
                     """)
                 }
-                return (200, #"{"errno":2}"#)
+                return (200, ["Content-Type": "application/json"], #"{"errno":2}"#)
             }
             if dir == "/always_errno2" {
-                return (200, #"{"errno":2}"#)
+                return (200, ["Content-Type": "application/json"], #"{"errno":2}"#)
             }
         }
 
-        return (404, #"{"errno":-9}"#)
+        return (404, ["Content-Type": "application/json"], #"{"errno":-9}"#)
     }
 }

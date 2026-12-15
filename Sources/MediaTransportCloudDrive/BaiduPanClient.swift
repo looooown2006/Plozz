@@ -175,8 +175,16 @@ public struct BaiduPanClient: CloudDriveBackendClient, Sendable {
     }
 
     private func performList(fullDir: String, rootPath: String, tokens: CloudDriveTokens) async throws -> [RemoteFileEntry] {
-        let cookieMode = Self.isWebCookieAuth(tokens)
+        var activeTokens = tokens
+        let cookieMode = Self.isWebCookieAuth(activeTokens)
+        if cookieMode {
+            let cookieHeader = BaiduPanShareService.extractCookieHeader(from: activeTokens)
+            if !cookieHeader.uppercased().contains("STOKEN=") {
+                activeTokens = await ensureWebSessionSTOKEN(tokens: activeTokens)
+            }
+        }
         var cachedBDSToken: String?
+        var didAttemptSTOKENRecovery = false
         var start = 0
         var page = 1
         let pageSize = 1000
@@ -206,14 +214,22 @@ public struct BaiduPanClient: CloudDriveBackendClient, Sendable {
                     comps.queryItems = items
                     return comps.url!
                 }
-                json = try await performGETJSON(url: makeListURL(bdstoken: cachedBDSToken), tokens: tokens, useWebUA: true)
+                json = try await performGETJSON(url: makeListURL(bdstoken: cachedBDSToken), tokens: activeTokens, useWebUA: true)
+                if let errno = (json["errno"] as? NSNumber)?.intValue, errno == -6, !didAttemptSTOKENRecovery {
+                    didAttemptSTOKENRecovery = true
+                    let recovered = await ensureWebSessionSTOKEN(tokens: activeTokens, force: true)
+                    if BaiduPanShareService.extractCookieHeader(from: recovered) != BaiduPanShareService.extractCookieHeader(from: activeTokens) {
+                        activeTokens = recovered
+                        json = try await performGETJSON(url: makeListURL(bdstoken: cachedBDSToken), tokens: activeTokens, useWebUA: true)
+                    }
+                }
                 if let errno = (json["errno"] as? NSNumber)?.intValue, errno == 2, cachedBDSToken == nil {
-                    let cookieHeader = BaiduPanShareService.extractCookieHeader(from: tokens)
+                    let cookieHeader = BaiduPanShareService.extractCookieHeader(from: activeTokens)
                     if !cookieHeader.isEmpty,
                        let token = try? await BaiduPanShareService(session: session, retryPolicy: retryPolicy).fetchBDSToken(cookieHeader: cookieHeader),
                        !token.isEmpty {
                         cachedBDSToken = token
-                        json = try await performGETJSON(url: makeListURL(bdstoken: token), tokens: tokens, useWebUA: true)
+                        json = try await performGETJSON(url: makeListURL(bdstoken: token), tokens: activeTokens, useWebUA: true)
                     }
                 }
             } else {
@@ -224,12 +240,19 @@ public struct BaiduPanClient: CloudDriveBackendClient, Sendable {
                     URLQueryItem(name: "order", value: "name"),
                     URLQueryItem(name: "start", value: String(start)),
                     URLQueryItem(name: "limit", value: String(pageSize)),
-                    URLQueryItem(name: "access_token", value: tokens.accessToken)
+                    URLQueryItem(name: "access_token", value: activeTokens.accessToken)
                 ]
-                json = try await performGETJSON(url: comps.url!, tokens: tokens)
+                json = try await performGETJSON(url: comps.url!, tokens: activeTokens)
             }
             if let errno = (json["errno"] as? NSNumber)?.intValue, errno != 0 {
-                plozzDebugLog("网盘", level: "error", "百度目录读取失败", meta: ["dir": fullDir, "errno": String(errno)])
+                let rawCookie = BaiduPanShareService.extractCookieHeader(from: activeTokens).uppercased()
+                plozzDebugLog("网盘", level: "error", "百度目录读取失败", meta: [
+                    "dir": fullDir,
+                    "errno": String(errno),
+                    "cookieMode": String(cookieMode),
+                    "hasBDUSS": String(rawCookie.contains("BDUSS=")),
+                    "hasSTOKEN": String(rawCookie.contains("STOKEN="))
+                ])
             }
             try checkBaiduErrno(json)
 
@@ -398,6 +421,40 @@ public struct BaiduPanClient: CloudDriveBackendClient, Sendable {
         }
         try checkBaiduErrno(json)
         return json
+    }
+
+    /// Attempts to mint/refresh `pan.baidu.com` `STOKEN` via `https://pan.baidu.com/disk/home` when only `BDUSS` is stored.
+    public func ensureWebSessionSTOKEN(tokens: CloudDriveTokens, force: Bool = false) async -> CloudDriveTokens {
+        guard Self.isWebCookieAuth(tokens) else { return tokens }
+        let existingCookie = BaiduPanShareService.extractCookieHeader(from: tokens)
+        guard !existingCookie.isEmpty else { return tokens }
+        if !force, existingCookie.uppercased().contains("STOKEN=") {
+            return tokens
+        }
+        var request = URLRequest(url: URL(string: "https://pan.baidu.com/disk/home")!)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 12
+        request.setValue(existingCookie, forHTTPHeaderField: "Cookie")
+        request.setValue(Self.webBrowserUserAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue(Self.defaultReferer, forHTTPHeaderField: "Referer")
+
+        let hopCollector = BaiduRedirectCookieCollector(initialCookieHeader: existingCookie)
+        let config = session.configuration.copy() as? URLSessionConfiguration ?? URLSessionConfiguration.ephemeral
+        config.httpCookieStorage = nil
+        config.httpShouldSetCookies = false
+        let hopSession = URLSession(configuration: config, delegate: hopCollector, delegateQueue: nil)
+        defer { hopSession.finishTasksAndInvalidate() }
+
+        guard let (_, response) = try? await hopSession.data(for: request),
+              let http = response as? HTTPURLResponse else {
+            return tokens
+        }
+        hopCollector.collect(from: http, url: http.url ?? request.url!)
+        let mergedCookie = hopCollector.cookieHeader()
+        guard !mergedCookie.isEmpty, mergedCookie != existingCookie else {
+            return tokens
+        }
+        return Self.buildCookieTokens(cookieHeader: mergedCookie)
     }
 
     private func performGETData(url: URL, tokens: CloudDriveTokens, useWebUA: Bool = false) async throws -> Data {
@@ -731,41 +788,69 @@ public struct BaiduPanShareService: Sendable {
         }
         if let pwd = parsed.passcode, !pwd.isEmpty { plozzDebugLog("转存", "百度分享验证完成", meta: ["hasPasscode": "true", "hasBDCLND": String(cookieHeader.contains("BDCLND="))]) }
 
-        // 2. Fetch share root listing to obtain shareid, uk, and fs_id list.
-        var listComps = URLComponents(string: "https://pan.baidu.com/share/list")!
-        listComps.queryItems = [
-            URLQueryItem(name: "shorturl", value: parsed.surl),
-            URLQueryItem(name: "root", value: "1"),
-            URLQueryItem(name: "page", value: "1"),
-            URLQueryItem(name: "num", value: "100"),
-            URLQueryItem(name: "order", value: "name"),
-            URLQueryItem(name: "web", value: "1"),
-            URLQueryItem(name: "app_id", value: "250528"),
-            URLQueryItem(name: "channel", value: "chunlei"),
-            URLQueryItem(name: "clienttype", value: "0")
-        ]
-        var listReq = URLRequest(url: listComps.url!)
-        listReq.httpMethod = "GET"
-        listReq.timeoutInterval = 15
-        listReq.setValue("https://pan.baidu.com/s/1\(parsed.surl)", forHTTPHeaderField: "Referer")
-        listReq.setValue(Self.webUserAgent, forHTTPHeaderField: "User-Agent")
-        listReq.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
+        // 2. Fetch paginated share root listing to obtain shareid, uk, and all fs_id entries.
+        var shareID: String?
+        var uk: String?
+        var fsIDs: [UInt64] = []
+        var seenFSIDs: Set<UInt64> = []
+        let pageSize = 100
+        let maxSharePages = 200
+        var reachedEnd = false
+        for page in 1...maxSharePages {
+            var listComps = URLComponents(string: "https://pan.baidu.com/share/list")!
+            listComps.queryItems = [
+                URLQueryItem(name: "shorturl", value: parsed.surl),
+                URLQueryItem(name: "root", value: "1"),
+                URLQueryItem(name: "page", value: String(page)),
+                URLQueryItem(name: "num", value: String(pageSize)),
+                URLQueryItem(name: "order", value: "name"),
+                URLQueryItem(name: "web", value: "1"),
+                URLQueryItem(name: "app_id", value: "250528"),
+                URLQueryItem(name: "channel", value: "chunlei"),
+                URLQueryItem(name: "clienttype", value: "0")
+            ]
+            var listReq = URLRequest(url: listComps.url!)
+            listReq.httpMethod = "GET"
+            listReq.timeoutInterval = 15
+            listReq.setValue("https://pan.baidu.com/s/1\(parsed.surl)", forHTTPHeaderField: "Referer")
+            listReq.setValue(Self.webUserAgent, forHTTPHeaderField: "User-Agent")
+            listReq.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
 
-        let (listJSON, _) = try await CloudDriveHTTPExecutor.performJSON(
-            request: listReq,
-            session: session,
-            providerName: "Baidu Pan Share",
-            retryPolicy: retryPolicy
-        )
-        if let errno = (listJSON["errno"] as? NSNumber)?.intValue, errno != 0 {
-            plozzDebugLog("转存", level: "error", "百度分享列表读取失败", meta: ["errno": String(errno)])
-            if errno == -9, let showMsg = listJSON["show_msg"] as? String, showMsg.contains("提取码") {
-                throw MediaTransportError.authentication(reason: "需要提取码或提取码验证失败，请核对提取码 (errno -9)")
+            let (listJSON, _) = try await CloudDriveHTTPExecutor.performJSON(
+                request: listReq,
+                session: session,
+                providerName: "Baidu Pan Share",
+                retryPolicy: retryPolicy
+            )
+            if let errno = (listJSON["errno"] as? NSNumber)?.intValue, errno != 0 {
+                plozzDebugLog("转存", level: "error", "百度分享列表读取失败", meta: ["errno": String(errno)])
+                if errno == -9, let showMsg = listJSON["show_msg"] as? String, showMsg.contains("提取码") {
+                    throw MediaTransportError.authentication(reason: "需要提取码或提取码验证失败，请核对提取码 (errno -9)")
+                }
+                throw MediaTransportError.protocolViolation(reason: Self.transferErrorMessage(errno))
             }
-            throw MediaTransportError.protocolViolation(reason: Self.transferErrorMessage(errno))
+            if shareID == nil {
+                shareID = (listJSON["share_id"] as? NSNumber)?.stringValue ?? (listJSON["share_id"] as? String) ?? (listJSON["shareid"] as? NSNumber)?.stringValue ?? (listJSON["shareid"] as? String)
+            }
+            if uk == nil {
+                uk = (listJSON["uk"] as? NSNumber)?.stringValue ?? (listJSON["uk"] as? String) ?? (listJSON["share_uk"] as? NSNumber)?.stringValue ?? (listJSON["share_uk"] as? String)
+            }
+            let pageItems = (listJSON["list"] as? [[String: Any]]) ?? []
+            var addedThisPage = 0
+            for entry in pageItems {
+                if let id = (entry["fs_id"] as? NSNumber)?.uint64Value, seenFSIDs.insert(id).inserted {
+                    fsIDs.append(id)
+                    addedThisPage += 1
+                }
+            }
+            if pageItems.count < pageSize || addedThisPage == 0 {
+                reachedEnd = true
+                break
+            }
         }
-        var shareID = (listJSON["share_id"] as? NSNumber)?.stringValue ?? (listJSON["share_id"] as? String) ?? (listJSON["shareid"] as? NSNumber)?.stringValue ?? (listJSON["shareid"] as? String)
-        var uk = (listJSON["uk"] as? NSNumber)?.stringValue ?? (listJSON["uk"] as? String) ?? (listJSON["share_uk"] as? NSNumber)?.stringValue ?? (listJSON["share_uk"] as? String)
+        if !reachedEnd {
+            throw MediaTransportError.protocolViolation(reason: "分享根目录文件数量过多（超过 \(maxSharePages * pageSize) 项），请打开分享链接分批转存")
+        }
         if shareID == nil || uk == nil {
             var pageRequest = URLRequest(url: URL(string: "https://pan.baidu.com/s/1\(parsed.surl)")!)
             pageRequest.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
@@ -784,8 +869,6 @@ public struct BaiduPanShareService: Sendable {
             plozzDebugLog("转存", level: "error", "百度分享元数据缺失")
             throw MediaTransportError.protocolViolation(reason: "Baidu Pan share metadata missing share_id/uk")
         }
-        let items = (listJSON["list"] as? [[String: Any]]) ?? []
-        let fsIDs: [UInt64] = items.compactMap { ($0["fs_id"] as? NSNumber)?.uint64Value }
         guard !fsIDs.isEmpty else {
             throw MediaTransportError.transport(code: 404)
         }
@@ -851,8 +934,8 @@ public struct BaiduPanShareService: Sendable {
         switch errno {
         case 12: return "文件已存在或转存超限"
         case -9: return "分享链接已失效"
+        case -6, 111: return "登录凭证过期或缺少 STOKEN，请重新一键登录"
         case -62, -12: return "提取码错误"
-        case 111: return "登录凭证过期，请重新一键登录"
         case 2: return "参数错误或需要重新验证提取码"
         default: return "百度网盘转存失败（错误码：\(errno)）"
         }
@@ -953,4 +1036,56 @@ func parentRelativePath(of relativePath: String) -> String {
     let parts = relativePath.split(separator: "/")
     guard parts.count > 1 else { return "" }
     return parts.dropLast().joined(separator: "/")
+}
+
+private final class BaiduRedirectCookieCollector: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private var cookies: [String: String]
+
+    init(initialCookieHeader: String) {
+        self.cookies = CloudDriveCookieAuthHelper.parseCookieDictionary(initialCookieHeader)
+        super.init()
+    }
+
+    func collect(from response: HTTPURLResponse, url: URL) {
+        var fields: [String: String] = [:]
+        for (key, value) in response.allHeaderFields {
+            if let keyString = key as? String {
+                fields[keyString] = String(describing: value)
+            }
+        }
+        let parsed = HTTPCookie.cookies(withResponseHeaderFields: fields, for: url)
+        guard !parsed.isEmpty else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        for cookie in parsed where !cookie.name.isEmpty && !cookie.value.isEmpty {
+            cookies[cookie.name] = cookie.value
+        }
+    }
+
+    func cookieHeader() -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        return cookies.keys.sorted().map { "\($0)=\(cookies[$0] ?? "")" }.joined(separator: "; ")
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        collect(from: response, url: response.url ?? request.url ?? URL(string: "https://pan.baidu.com/disk/home")!)
+        let original = task.originalRequest ?? request
+        var mutated = CloudDriveRedirectHeaderPolicy.apply(original: original, redirected: request)
+        let targetHost = mutated.url?.host?.lowercased() ?? ""
+        if targetHost == "baidu.com" || targetHost.hasSuffix(".baidu.com") {
+            let header = cookieHeader()
+            if !header.isEmpty {
+                mutated.setValue(header, forHTTPHeaderField: "Cookie")
+            }
+        }
+        completionHandler(mutated)
+    }
 }

@@ -128,6 +128,7 @@ public final class CloudMediaLoopbackProxy {
                 range = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
             }
         }
+        let isPlaylistURL = route.0.pathExtension.lowercased() == "m3u8"
         var upstream = URLRequest(url: route.0)
         upstream.httpMethod = method
         for key in ["Cookie", "Referer", "User-Agent", "Origin", "Authorization"] {
@@ -135,15 +136,33 @@ public final class CloudMediaLoopbackProxy {
                 upstream.setValue(value, forHTTPHeaderField: key)
             }
         }
-        if let range, !range.isEmpty { upstream.setValue(range, forHTTPHeaderField: "Range") }
-        if route.0.pathExtension.lowercased() == "m3u8" {
-            fetchPlaylist(upstream, sourceURL: route.0, headers: route.1, method: method, connection: connection, routes: routes)
+        if isPlaylistURL {
+            // OSS/PDS pre-signed .m3u8 URLs often reject HEAD/Range with 403; always fetch playlist body via GET.
+            upstream.httpMethod = "GET"
+            fetchPlaylist(upstream, sourceURL: route.0, headers: route.1, clientMethod: method, connection: connection, routes: routes)
         } else {
-            relay(upstream, headers: route.1, routes: routes, connection: connection)
+            let emulateHead = (method == "HEAD") && Self.shouldEmulateHeadWithZeroByteRange(route.0)
+            if emulateHead {
+                upstream.httpMethod = "GET"
+                upstream.setValue((range?.isEmpty == false) ? range : "bytes=0-0", forHTTPHeaderField: "Range")
+            } else if let range, !range.isEmpty {
+                upstream.setValue(range, forHTTPHeaderField: "Range")
+            }
+            relay(upstream, headers: route.1, routes: routes, connection: connection, clientHeadOnly: method == "HEAD", emulatedHead: emulateHead)
         }
     }
 
-    nonisolated private static func fetchPlaylist(_ request: URLRequest, sourceURL: URL, headers: [String: String], method: String, connection: NWConnection, routes: LoopbackRouteStore) {
+    nonisolated private static func shouldEmulateHeadWithZeroByteRange(_ url: URL) -> Bool {
+        let host = url.host?.lowercased() ?? ""
+        if host.hasSuffix(".pds.quark.cn") || host.hasSuffix(".drive.quark.cn") {
+            return true
+        }
+        let query = url.query?.lowercased() ?? ""
+        return query.contains("x-oss-signature") || query.contains("ossaccesskeyid") || query.contains("auth_key")
+    }
+
+    nonisolated private static func fetchPlaylist(_ request: URLRequest, sourceURL: URL, headers: [String: String], clientMethod: String, connection: NWConnection, routes: LoopbackRouteStore) {
+        let headOnly = (clientMethod == "HEAD")
         Task {
             do {
                 let (data, response) = try await CloudDriveHTTPPool.shared.streamingSession.data(for: request)
@@ -152,8 +171,10 @@ public final class CloudMediaLoopbackProxy {
                     if http.statusCode >= 400 {
                         plozzDebugLog("播放", level: "error", "loopback upstream status", meta: ["host": sourceURL.host ?? "", "status": String(http.statusCode)])
                     }
-                    sendResponseHeaders(connection, status: http.statusCode, headers: http.allHeaderFields, contentLength: data.count, headOnly: false)
-                    connection.send(content: method == "HEAD" ? nil : data, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in connection.cancel() })
+                    sendResponseHeaders(connection, status: http.statusCode, headers: http.allHeaderFields, contentLength: headOnly ? 0 : data.count, headOnly: headOnly)
+                    if !headOnly {
+                        connection.send(content: data, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in connection.cancel() })
+                    }
                     return
                 }
                 let baseURL = response.url ?? sourceURL
@@ -163,8 +184,10 @@ public final class CloudMediaLoopbackProxy {
                 var fields = http.allHeaderFields
                 fields["Content-Type"] = "application/vnd.apple.mpegurl"
                 fields["Content-Length"] = String(body.count)
-                sendResponseHeaders(connection, status: http.statusCode, headers: fields, contentLength: body.count, headOnly: false)
-                connection.send(content: method == "HEAD" ? nil : body, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in connection.cancel() })
+                sendResponseHeaders(connection, status: http.statusCode, headers: fields, contentLength: body.count, headOnly: headOnly)
+                if !headOnly {
+                    connection.send(content: body, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in connection.cancel() })
+                }
                 plozzDebugLog("播放", "loopback upstream", meta: ["host": sourceURL.host ?? "", "status": String(http.statusCode)])
             } catch {
                 plozzDebugLog("播放", level: "error", "loopback upstream failed", meta: ["host": sourceURL.host ?? "", "error": error.localizedDescription])
@@ -207,9 +230,14 @@ public final class CloudMediaLoopbackProxy {
         return try await shared.register(url: url, headers: headers)
     }
 
-    nonisolated private static func relay(_ request: URLRequest, headers: [String: String], routes: LoopbackRouteStore, connection: NWConnection) {
-        let relay = CloudMediaStreamRelay(connection: connection, sourceURL: request.url, headers: headers, routes: routes)
-        let session = URLSession(configuration: .ephemeral, delegate: relay, delegateQueue: { let queue = OperationQueue(); queue.maxConcurrentOperationCount = 1; return queue }())
+    nonisolated private static func relay(_ request: URLRequest, headers: [String: String], routes: LoopbackRouteStore, connection: NWConnection, clientHeadOnly: Bool = false, emulatedHead: Bool = false) {
+        let relay = CloudMediaStreamRelay(connection: connection, sourceURL: request.url, headers: headers, routes: routes, clientHeadOnly: clientHeadOnly, emulatedHead: emulatedHead)
+        let config = URLSessionConfiguration.ephemeral
+        config.httpCookieStorage = nil
+        config.httpShouldSetCookies = false
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        let session = URLSession(configuration: config, delegate: relay, delegateQueue: { let queue = OperationQueue(); queue.maxConcurrentOperationCount = 1; return queue }())
         relay.setSession(session)
         let task = session.dataTask(with: request)
         relay.setTask(task)
@@ -310,12 +338,12 @@ private final class CloudMediaStreamRelay: NSObject, URLSessionDataDelegate, @un
     weak var session: URLSession?
     var task: URLSessionDataTask?
 
-    private var isHeadRequest = false
+    private let isHeadRequest: Bool
+    private let emulatedHead: Bool
 
     func setTask(_ task: URLSessionDataTask) {
         lock.lock(); defer { lock.unlock() }
         self.task = task
-        self.isHeadRequest = task.originalRequest?.httpMethod == "HEAD"
     }
 
     func setSession(_ session: URLSession) {
@@ -329,8 +357,7 @@ private final class CloudMediaStreamRelay: NSObject, URLSessionDataDelegate, @un
     }
 
     private func isHead() -> Bool {
-        lock.lock(); defer { lock.unlock() }
-        return isHeadRequest
+        isHeadRequest
     }
 
     private func markResponseSent() {
@@ -349,11 +376,13 @@ private final class CloudMediaStreamRelay: NSObject, URLSessionDataDelegate, @un
         })
     }
 
-    init(connection: NWConnection, sourceURL: URL?, headers: [String: String], routes: LoopbackRouteStore) {
+    init(connection: NWConnection, sourceURL: URL?, headers: [String: String], routes: LoopbackRouteStore, clientHeadOnly: Bool = false, emulatedHead: Bool = false) {
         self.connection = connection
         self.sourceURL = sourceURL
         self.headers = headers
         self.routes = routes
+        self.isHeadRequest = clientHeadOnly
+        self.emulatedHead = emulatedHead
         super.init()
         connection.stateUpdateHandler = { [weak self] state in
             if case .cancelled = state { self?.cancelTask() }
@@ -369,7 +398,7 @@ private final class CloudMediaStreamRelay: NSObject, URLSessionDataDelegate, @un
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
         guard let http = response as? HTTPURLResponse else { completionHandler(.cancel); return }
         let isPlaylist = http.value(forHTTPHeaderField: "Content-Type")?.lowercased().contains("mpegurl") == true
-        if isPlaylist, (200...299).contains(http.statusCode), dataTask.originalRequest?.httpMethod != "HEAD" {
+        if isPlaylist, (200...299).contains(http.statusCode), !isHeadRequest {
             playlistResponse = http
             completionHandler(.allow)
             return
@@ -380,8 +409,32 @@ private final class CloudMediaStreamRelay: NSObject, URLSessionDataDelegate, @un
         } else {
             plozzDebugLog("播放", "loopback upstream", meta: ["host": sourceURL?.host ?? "", "status": String(http.statusCode)])
         }
-        CloudMediaLoopbackProxy.sendResponseHeaders(connection, status: http.statusCode, headers: http.allHeaderFields, contentLength: http.expectedContentLength >= 0 ? Int(http.expectedContentLength) : nil, headOnly: dataTask.originalRequest?.httpMethod == "HEAD")
-        completionHandler(dataTask.originalRequest?.httpMethod == "HEAD" ? .cancel : .allow)
+        if emulatedHead, (200...299).contains(http.statusCode) {
+            var responseHeaders: [AnyHashable: Any] = [:]
+            for (k, v) in http.allHeaderFields {
+                if let ks = k as? String,
+                   ks.caseInsensitiveCompare("Content-Range") == .orderedSame || ks.caseInsensitiveCompare("Content-Length") == .orderedSame {
+                    continue
+                }
+                responseHeaders[k] = v
+            }
+            var totalLength: Int?
+            if let contentRange = http.value(forHTTPHeaderField: "Content-Range"),
+               let totalStr = contentRange.split(separator: "/").last,
+               let parsedTotal = Int(totalStr.trimmingCharacters(in: .whitespaces)) {
+                totalLength = parsedTotal
+            } else if http.expectedContentLength >= 0 {
+                totalLength = Int(http.expectedContentLength)
+            }
+            if let totalLength {
+                responseHeaders["Content-Length"] = String(totalLength)
+            }
+            CloudMediaLoopbackProxy.sendResponseHeaders(connection, status: 200, headers: responseHeaders, contentLength: totalLength, headOnly: true)
+            completionHandler(.cancel)
+            return
+        }
+        CloudMediaLoopbackProxy.sendResponseHeaders(connection, status: http.statusCode, headers: http.allHeaderFields, contentLength: http.expectedContentLength >= 0 ? Int(http.expectedContentLength) : nil, headOnly: isHeadRequest)
+        completionHandler(isHeadRequest ? .cancel : .allow)
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
@@ -429,7 +482,7 @@ private final class CloudMediaStreamRelay: NSObject, URLSessionDataDelegate, @un
                         responseHeaders["Content-Type"] = "application/vnd.apple.mpegurl"
                         responseHeaders["Content-Length"] = String(body.count)
                         CloudMediaLoopbackProxy.sendResponseHeaders(connection, status: response.statusCode, headers: responseHeaders, contentLength: body.count, headOnly: false)
-                        connection.send(content: body, completion: .contentProcessed { _ in connection.cancel() })
+                        connection.send(content: body, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in connection.cancel() })
                     } catch {
                         CloudMediaLoopbackProxy.sendSimple(connection, status: 502, reason: "Bad Gateway")
                     }

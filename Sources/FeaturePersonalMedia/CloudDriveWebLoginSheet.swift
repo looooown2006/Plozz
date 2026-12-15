@@ -24,7 +24,7 @@ public struct CloudDriveWebLoginProfile: Sendable {
                 postLoginCheckURL: URL(string: "https://pan.baidu.com/disk/home")!,
                 title: "百度网盘一键登录",
                 helperTip: "支持短信验证码、账号密码或跳转百度网盘 App 登录，登录成功后自动完成连接。",
-                desktopUserAgent: false
+                desktopUserAgent: true
             )
         case .quarkPan:
             return CloudDriveWebLoginProfile(
@@ -215,7 +215,7 @@ public struct CloudDriveWebLoginSheet: View {
     private func manualCaptureNow() async {
         errorMessage = nil
         statusText = "正在读取登录凭证…"
-        if let tokens = await coordinator.extractCredentialsOnce() {
+        if let tokens = await coordinator.extractCredentialsOnce(allowPartialBaidu: true) {
             guard !Task.isCancelled else { return }
             await finalizeLogin(tokens: tokens)
         } else {
@@ -234,19 +234,31 @@ public struct CloudDriveWebLoginSheet: View {
         defer { isFinalizing = false }
 
         do {
-            let cookieNames = tokens.cookieHeaderValue?
+            let cookieHeader = tokens.cookieHeaderValue ?? ""
+            let cookieNames = cookieHeader
                 .split(separator: ";")
                 .compactMap { $0.split(separator: "=", maxSplits: 1).first?.trimmingCharacters(in: .whitespaces) }
                 .sorted()
-                .joined(separator: ",") ?? ""
+                .joined(separator: ",")
+            let upperCookie = cookieHeader.uppercased()
             plozzDebugLog("登录", "开始验证网盘网页凭证", meta: [
                 "provider": provider.rawValue,
-                "hasCookie": String(tokens.extraHeaders["Cookie"]?.isEmpty == false),
+                "hasCookie": String(!cookieHeader.isEmpty),
                 "hasAccessToken": String(!tokens.accessToken.isEmpty),
+                "bdussPresent": String(upperCookie.contains("BDUSS=")),
+                "stokenPresent": String(upperCookie.contains("STOKEN=")),
                 "cookieNames": cookieNames
             ])
+            var verifiedTokens = tokens
+            if provider == .baiduPan {
+                verifiedTokens = await BaiduPanClient().ensureWebSessionSTOKEN(tokens: tokens)
+            }
             let client = CloudDriveClientFactory.makeClient(for: provider)
-            let remoteName = try await client.fetchUserDisplayName(tokens: tokens)
+            let remoteName = try await client.fetchUserDisplayName(tokens: verifiedTokens)
+            if provider == .baiduPan {
+                // Ensure /api/list actually works (not errno -6) before persisting Baidu web credentials.
+                _ = try await client.list(relativePath: "", rootPath: rootPath, tokens: verifiedTokens)
+            }
             guard !Task.isCancelled else { return }
             let trimmedDisplay = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
             let trimmedRoot = rootPath.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -256,7 +268,7 @@ public struct CloudDriveWebLoginSheet: View {
                 userName: remoteName,
                 rootPath: trimmedRoot.isEmpty ? "/" : trimmedRoot
             )
-            try await CloudDriveAccountStore.shared.saveDeduplicated(account: account, tokens: tokens)
+            try await CloudDriveAccountStore.shared.saveDeduplicated(account: account, tokens: verifiedTokens)
             guard !Task.isCancelled else { return }
             NotificationCenter.default.post(name: .plozzCloudAccountsDidChange, object: nil)
             plozzDebugLog("登录", "网盘账号保存成功", meta: ["provider": provider.rawValue, "displayName": account.displayName, "user": remoteName ?? ""])
@@ -414,7 +426,7 @@ private final class CloudWebLoginCoordinator: NSObject, ObservableObject, WKNavi
 
     // MARK: - Credential Extraction
 
-    func extractCredentialsOnce() async -> CloudDriveTokens? {
+    func extractCredentialsOnce(allowPartialBaidu: Bool = false) async -> CloudDriveTokens? {
         guard let webView else { return nil }
         let store = webView.configuration.websiteDataStore.httpCookieStore
         let cookies: [HTTPCookie] = await withCheckedContinuation { cont in
@@ -425,35 +437,31 @@ private final class CloudWebLoginCoordinator: NSObject, ObservableObject, WKNavi
 
         switch profile.provider {
         case .baiduPan:
-            let baiduCookies = cookies.filter { cookie in
-                let d = cookie.domain.lowercased()
-                return d.contains("baidu.com")
-            }
+            let targetURL = URL(string: "https://pan.baidu.com/api/list")!
+            let baiduCookies = Self.matchingCookies(from: cookies, for: targetURL)
             let hasBDUSS = baiduCookies.contains { $0.name.uppercased() == "BDUSS" && !$0.value.isEmpty }
             guard hasBDUSS else { return nil }
             let hasSTOKEN = baiduCookies.contains { $0.name.uppercased() == "STOKEN" && !$0.value.isEmpty }
             if !hasSTOKEN, !didHopToPostLoginURL, let homeURL = profile.postLoginCheckURL {
-                // Visit pan.baidu.com/disk/home once after passport login so Baidu mints STOKEN for share transfer.
+                // Visit pan.baidu.com/disk/home once after passport login so Baidu mints pan-scoped STOKEN.
                 didHopToPostLoginURL = true
                 postHopPollCount = 0
                 webView.load(URLRequest(url: homeURL))
                 return nil
             }
             postHopPollCount += 1
-            guard hasSTOKEN || (!isLoading && postHopPollCount >= 4) else { return nil }
-            let cookieHeader = Self.deduplicatedCookieHeader(from: baiduCookies)
+            guard hasSTOKEN || (allowPartialBaidu && !isLoading) else { return nil }
+            let cookieHeader = Self.applicableCookieHeader(from: cookies, for: targetURL)
             return BaiduPanClient.buildCookieTokens(cookieHeader: cookieHeader)
 
         case .quarkPan:
-            let quarkCookies = cookies.filter { cookie in
-                let d = cookie.domain.lowercased()
-                return d.contains("quark.cn")
-            }
+            let targetURL = URL(string: "https://drive-pc.quark.cn/1/clouddrive/file/download")!
+            let quarkCookies = Self.matchingCookies(from: cookies, for: targetURL)
             let names = Set(quarkCookies.map { $0.name.lowercased() })
             let hasAuth = (names.contains("__pus") && names.contains("__puus"))
                 || (names.contains("__puus") && names.contains("ctoken"))
             guard hasAuth else { return nil }
-            let cookieHeader = Self.deduplicatedCookieHeader(from: quarkCookies)
+            let cookieHeader = Self.applicableCookieHeader(from: cookies, for: targetURL)
             return CloudDriveCookieAuthHelper.buildCookieTokens(provider: .quarkPan, cookieString: cookieHeader)
 
         case .cloud123:
@@ -486,9 +494,37 @@ private final class CloudWebLoginCoordinator: NSObject, ObservableObject, WKNavi
         }
     }
 
-    private static func deduplicatedCookieHeader(from cookies: [HTTPCookie]) -> String {
+    private static func matchingCookies(from cookies: [HTTPCookie], for targetURL: URL) -> [HTTPCookie] {
+        guard let host = targetURL.host?.lowercased() else { return [] }
+        let path = targetURL.path.isEmpty ? "/" : targetURL.path
+        let isHTTPS = targetURL.scheme?.lowercased() == "https"
+        let now = Date()
+        return cookies.filter { cookie in
+            guard !cookie.name.isEmpty, !cookie.value.isEmpty else { return false }
+            if let expires = cookie.expiresDate, expires <= now { return false }
+            if cookie.isSecure && !isHTTPS { return false }
+            let domain = cookie.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            guard !domain.isEmpty, host == domain || host.hasSuffix(".\(domain)") else { return false }
+            let cookiePath = cookie.path.isEmpty ? "/" : cookie.path
+            if cookiePath == "/" { return true }
+            return path == cookiePath || path.hasPrefix(cookiePath.hasSuffix("/") ? cookiePath : cookiePath + "/")
+        }
+    }
+
+    private static func applicableCookieHeader(from cookies: [HTTPCookie], for targetURL: URL) -> String {
+        let matched = matchingCookies(from: cookies, for: targetURL)
+        // Sort ascending by domain specificity & path length so most-specific cookies win last.
+        let ordered = matched.sorted { lhs, rhs in
+            let lDom = lhs.domain.trimmingCharacters(in: CharacterSet(charactersIn: ".")).count
+            let rDom = rhs.domain.trimmingCharacters(in: CharacterSet(charactersIn: ".")).count
+            if lDom != rDom { return lDom < rDom }
+            let lPath = lhs.path.count
+            let rPath = rhs.path.count
+            if lPath != rPath { return lPath < rPath }
+            return (!lhs.isHTTPOnly && rhs.isHTTPOnly)
+        }
         var latestByName: [String: String] = [:]
-        for cookie in cookies where !cookie.name.isEmpty && !cookie.value.isEmpty {
+        for cookie in ordered {
             latestByName[cookie.name] = cookie.value
         }
         return latestByName
