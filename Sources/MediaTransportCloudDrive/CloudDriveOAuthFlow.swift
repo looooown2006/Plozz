@@ -349,8 +349,7 @@ public struct CloudDriveOAuthClient: Sendable {
             provider: provider,
             clientID: clientID,
             clientSecret: clientSecret ?? fallbackConfig?.clientSecret,
-            redirectURI: fallbackConfig?.redirectURI ?? "plozz://oauth/\(provider.rawValue)",
-            scopes: fallbackConfig?.scopes ?? provider.defaultScopes
+            redirectURI: fallbackConfig?.redirectURI ?? "plozz://oauth/callback"
         )
         return try await performTokenRequest(
             provider: provider,
