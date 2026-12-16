@@ -8,15 +8,15 @@ internal actor CloudDriveRefreshCoordinator {
 
     private var inFlightTasks: [String: Task<CloudDriveTokens, Error>] = [:]
 
-    func refresh<AccountID: Hashable & Sendable>(
-        accountID: AccountID,
+    func refresh(
+        accountID: String,
         provider: CloudDriveProvider,
         store: CloudDriveAccountStore,
         oauth: CloudDriveOAuthClient,
         fallbackConfig: CloudDriveOAuthConfig?,
         failedAccessToken: String? = nil
     ) async throws -> CloudDriveTokens {
-        let key = "\(ObjectIdentifier(store))|\(String(describing: accountID))"
+        let key = "\(ObjectIdentifier(store))|\(accountID)"
         if let existingTask = inFlightTasks[key] {
             return try await existingTask.value
         }
