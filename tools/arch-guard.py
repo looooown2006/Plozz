@@ -109,6 +109,11 @@ ALLOWED_FEATURE_EDGES = {
     # previously lived in AppShell (allowed), and was extracted so iOS could
     # reuse it — a deliberate, reviewed relaxation.
     ("FeatureShareOnboarding", "FeatureAuthCore"),
+    # FeaturePersonalMedia hosts the personal-media player sheet, enhancement
+    # overlay, and settings panels that integrate Apple AI frame interpolation
+    # and Danmaku rendering.
+    ("FeaturePersonalMedia", "FeatureAppleAI"),
+    ("FeaturePersonalMedia", "FeatureDanmaku"),
 }
 
 # Heavy third-party SDKs and the ONLY internal modules allowed to link/import

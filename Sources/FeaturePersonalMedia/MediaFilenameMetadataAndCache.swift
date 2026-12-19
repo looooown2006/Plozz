@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import MediaTransportCloudDrive
 import MediaTransportCore
 
 /// Structured movie / series metadata extracted from messy netdisk / NAS filenames

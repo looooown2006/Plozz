@@ -31,7 +31,7 @@ public final class PlozzLiveDebugServer: ObservableObject {
     @Published public private(set) var isRunning = false
     @Published public private(set) var port: UInt16 = 8765
     @Published public private(set) var ipAddress = "127.0.0.1"
-    @Published public private(set) var sessionToken: String = Self.makeSessionToken()
+    @Published public private(set) var sessionToken: String = PlozzLiveDebugServer.makeSessionToken()
     @Published public private(set) var lastError: String?
 
     private var listener: NWListener?
