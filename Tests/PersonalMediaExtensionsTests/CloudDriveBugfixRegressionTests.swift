@@ -348,7 +348,7 @@ final class CloudDriveBugfixRegressionTests: XCTestCase {
         let source = PanSearchSourceConfig(
             id: "slow-src",
             name: "Slow API",
-            kind: .pansouAPI,
+            kind: .panSouAPI,
             endpoint: "https://slow.test.plozz/search?kw={query}",
             priorityWeight: 50
         )
@@ -611,7 +611,7 @@ final class CloudDriveBugfixRegressionTests: XCTestCase {
         // 3. StorageDiagnosticsService recognizes Baidu cookie accounts & pre-warms cleanly.
         let baiduAcc = CloudDriveAccount(id: "b-diag", provider: .baiduPan, displayName: "Baidu")
         try await store.save(account: baiduAcc, tokens: BaiduPanClient.buildCookieTokens(cookieHeader: "BDUSS=b1"))
-        let watcher = CloudDriveTokenExpiryWatcher(accountStore: store, oauthClient: oauth)
+        let watcher = CloudDriveTokenPreWarner(accountStore: store, oauthClient: oauth)
         let warnings = await watcher.scanWarnings(leadTimeSeconds: 3600)
         XCTAssertTrue(warnings.allSatisfy { $0.accountID != baiduAcc.id || $0.canAutoRefresh })
 
