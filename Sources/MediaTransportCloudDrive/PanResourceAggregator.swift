@@ -319,7 +319,171 @@ public struct PanSearchPreferences: Codable, Hashable, Sendable {
         PanSearchSourceConfig(id: "tg-q66share", name: "TG · Q66Share",
                               kind: .telegramChannel, endpoint: "Q66Share", priorityWeight: 66),
         PanSearchSourceConfig(id: "tg-quarkfree", name: "TG · QuarkFree",
-                              kind: .telegramChannel, endpoint: "QuarkFree", priorityWeight: 65)
+                              kind: .telegramChannel, endpoint: "QuarkFree", priorityWeight: 65),
+        // Additional high-hit channels synced from pansou/panhub (115/123/Xunlei/189/139/UC/Quark/Baidu/Aliyun/4K)
+        PanSearchSourceConfig(id: "tg-lsp115", name: "TG · Lsp115",
+                              kind: .telegramChannel, endpoint: "Lsp115", priorityWeight: 64),
+        PanSearchSourceConfig(id: "tg-channel_shares_115", name: "TG · Channel_Shares_115",
+                              kind: .telegramChannel, endpoint: "Channel_Shares_115", priorityWeight: 63),
+        PanSearchSourceConfig(id: "tg-regeng115", name: "TG · regeng115",
+                              kind: .telegramChannel, endpoint: "regeng115", priorityWeight: 62),
+        PanSearchSourceConfig(id: "tg-gimy115iso", name: "TG · gimy115iso",
+                              kind: .telegramChannel, endpoint: "gimy115iso", priorityWeight: 61),
+        PanSearchSourceConfig(id: "tg-yp123pan", name: "TG · yp123pan",
+                              kind: .telegramChannel, endpoint: "yp123pan", priorityWeight: 60),
+        PanSearchSourceConfig(id: "tg-xx123pan", name: "TG · xx123pan",
+                              kind: .telegramChannel, endpoint: "xx123pan", priorityWeight: 59),
+        PanSearchSourceConfig(id: "tg-jzmm_123pan", name: "TG · jzmm_123pan",
+                              kind: .telegramChannel, endpoint: "jzmm_123pan", priorityWeight: 58),
+        PanSearchSourceConfig(id: "tg-regeng123", name: "TG · regeng123",
+                              kind: .telegramChannel, endpoint: "regeng123", priorityWeight: 57),
+        PanSearchSourceConfig(id: "tg-yunpanxunlei", name: "TG · yunpanxunlei",
+                              kind: .telegramChannel, endpoint: "yunpanxunlei", priorityWeight: 56),
+        PanSearchSourceConfig(id: "tg-pxyunpanxunlei", name: "TG · pxyunpanxunlei",
+                              kind: .telegramChannel, endpoint: "pxyunpanxunlei", priorityWeight: 55),
+        PanSearchSourceConfig(id: "tg-xunleipindao", name: "TG · XunLeiPinDao",
+                              kind: .telegramChannel, endpoint: "XunLeiPinDao", priorityWeight: 54),
+        PanSearchSourceConfig(id: "tg-tianyifc", name: "TG · tianyifc",
+                              kind: .telegramChannel, endpoint: "tianyifc", priorityWeight: 53),
+        PanSearchSourceConfig(id: "tg-yunpan189", name: "TG · yunpan189",
+                              kind: .telegramChannel, endpoint: "yunpan189", priorityWeight: 52),
+        PanSearchSourceConfig(id: "tg-yunpan139", name: "TG · yunpan139",
+                              kind: .telegramChannel, endpoint: "yunpan139", priorityWeight: 51),
+        PanSearchSourceConfig(id: "tg-ucwpzy", name: "TG · ucwpzy",
+                              kind: .telegramChannel, endpoint: "ucwpzy", priorityWeight: 50),
+        PanSearchSourceConfig(id: "tg-yunpanuc", name: "TG · yunpanuc",
+                              kind: .telegramChannel, endpoint: "yunpanuc", priorityWeight: 49),
+        PanSearchSourceConfig(id: "tg-ucshare", name: "TG · ucshare",
+                              kind: .telegramChannel, endpoint: "ucshare", priorityWeight: 48),
+        PanSearchSourceConfig(id: "tg-yunpanquark", name: "TG · yunpanquark",
+                              kind: .telegramChannel, endpoint: "yunpanquark", priorityWeight: 47),
+        PanSearchSourceConfig(id: "tg-quark_res", name: "TG · quark_res",
+                              kind: .telegramChannel, endpoint: "quark_res", priorityWeight: 46),
+        PanSearchSourceConfig(id: "tg-yoyokuakeduanju", name: "TG · yoyokuakeduanju",
+                              kind: .telegramChannel, endpoint: "yoyokuakeduanju", priorityWeight: 45),
+        PanSearchSourceConfig(id: "tg-kuakedongman", name: "TG · kuakedongman",
+                              kind: .telegramChannel, endpoint: "kuakedongman", priorityWeight: 44),
+        PanSearchSourceConfig(id: "tg-qukanmovie", name: "TG · QukanMovie",
+                              kind: .telegramChannel, endpoint: "QukanMovie", priorityWeight: 43),
+        PanSearchSourceConfig(id: "tg-douerpan", name: "TG · douerpan",
+                              kind: .telegramChannel, endpoint: "douerpan", priorityWeight: 42),
+        PanSearchSourceConfig(id: "tg-baidu_netdisk", name: "TG · Baidu_netdisk",
+                              kind: .telegramChannel, endpoint: "Baidu_netdisk", priorityWeight: 41),
+        PanSearchSourceConfig(id: "tg-baidyunpan", name: "TG · baidyunpan",
+                              kind: .telegramChannel, endpoint: "baidyunpan", priorityWeight: 40),
+        PanSearchSourceConfig(id: "tg-baicaozy", name: "TG · baicaoZY",
+                              kind: .telegramChannel, endpoint: "baicaoZY", priorityWeight: 39),
+        PanSearchSourceConfig(id: "tg-panjclub", name: "TG · PanjClub",
+                              kind: .telegramChannel, endpoint: "PanjClub", priorityWeight: 38),
+        PanSearchSourceConfig(id: "tg-gotopan", name: "TG · gotopan",
+                              kind: .telegramChannel, endpoint: "gotopan", priorityWeight: 37),
+        PanSearchSourceConfig(id: "tg-peccxinpd", name: "TG · peccxinpd",
+                              kind: .telegramChannel, endpoint: "peccxinpd", priorityWeight: 36),
+        PanSearchSourceConfig(id: "tg-alyp_17362", name: "TG · alyp_17362",
+                              kind: .telegramChannel, endpoint: "alyp_17362", priorityWeight: 35),
+        PanSearchSourceConfig(id: "tg-seedhub_pro", name: "TG · seedhub_pro",
+                              kind: .telegramChannel, endpoint: "seedhub_pro", priorityWeight: 34),
+        PanSearchSourceConfig(id: "tg-booksrealm", name: "TG · BooksRealm",
+                              kind: .telegramChannel, endpoint: "BooksRealm", priorityWeight: 33),
+        PanSearchSourceConfig(id: "tg-sharepanfilms", name: "TG · SharePanFilms",
+                              kind: .telegramChannel, endpoint: "SharePanFilms", priorityWeight: 32),
+        PanSearchSourceConfig(id: "tg-flmdongtianfudi", name: "TG · FLMdongtianfudi",
+                              kind: .telegramChannel, endpoint: "FLMdongtianfudi", priorityWeight: 31),
+        // Remaining pansou/panhub public channels for full coverage
+        PanSearchSourceConfig(id: "tg-mcph02", name: "TG · MCPH02",
+                              kind: .telegramChannel, endpoint: "MCPH02", priorityWeight: 30),
+        PanSearchSourceConfig(id: "tg-mcph03", name: "TG · MCPH03",
+                              kind: .telegramChannel, endpoint: "MCPH03", priorityWeight: 30),
+        PanSearchSourceConfig(id: "tg-yingshifenxiang123", name: "TG · yingshifenxiang123",
+                              kind: .telegramChannel, endpoint: "yingshifenxiang123", priorityWeight: 30),
+        PanSearchSourceConfig(id: "tg-zyfb123", name: "TG · zyfb123",
+                              kind: .telegramChannel, endpoint: "zyfb123", priorityWeight: 30),
+        PanSearchSourceConfig(id: "tg-taoxgzy", name: "TG · taoxgzy",
+                              kind: .telegramChannel, endpoint: "taoxgzy", priorityWeight: 29),
+        PanSearchSourceConfig(id: "tg-yeqingjie_gjg666", name: "TG · yeqingjie_GJG666",
+                              kind: .telegramChannel, endpoint: "yeqingjie_GJG666", priorityWeight: 29),
+        PanSearchSourceConfig(id: "tg-movielover8888_film3", name: "TG · movielover8888_film3",
+                              kind: .telegramChannel, endpoint: "movielover8888_film3", priorityWeight: 29),
+        PanSearchSourceConfig(id: "tg-d_wusun", name: "TG · D_wusun",
+                              kind: .telegramChannel, endpoint: "D_wusun", priorityWeight: 28),
+        PanSearchSourceConfig(id: "tg-kaipanshare", name: "TG · KaiPanshare",
+                              kind: .telegramChannel, endpoint: "KaiPanshare", priorityWeight: 28),
+        PanSearchSourceConfig(id: "tg-rjyxfx", name: "TG · rjyxfx",
+                              kind: .telegramChannel, endpoint: "rjyxfx", priorityWeight: 28),
+        PanSearchSourceConfig(id: "tg-pikpak_share_channel", name: "TG · PikPak_Share_Channel",
+                              kind: .telegramChannel, endpoint: "PikPak_Share_Channel", priorityWeight: 27),
+        PanSearchSourceConfig(id: "tg-newproductsourcing", name: "TG · newproductsourcing",
+                              kind: .telegramChannel, endpoint: "newproductsourcing", priorityWeight: 27),
+        PanSearchSourceConfig(id: "tg-yunpannb", name: "TG · yunpanNB",
+                              kind: .telegramChannel, endpoint: "yunpanNB", priorityWeight: 27),
+        PanSearchSourceConfig(id: "tg-kkdj001", name: "TG · kkdj001",
+                              kind: .telegramChannel, endpoint: "kkdj001", priorityWeight: 26),
+        PanSearchSourceConfig(id: "tg-xxzlzn", name: "TG · xxzlzn",
+                              kind: .telegramChannel, endpoint: "xxzlzn", priorityWeight: 26),
+        PanSearchSourceConfig(id: "tg-jxwpzy", name: "TG · jxwpzy",
+                              kind: .telegramChannel, endpoint: "jxwpzy", priorityWeight: 26),
+        PanSearchSourceConfig(id: "tg-xiangnikanj", name: "TG · xiangnikanj",
+                              kind: .telegramChannel, endpoint: "xiangnikanj", priorityWeight: 25),
+        PanSearchSourceConfig(id: "tg-guoman4k", name: "TG · guoman4K",
+                              kind: .telegramChannel, endpoint: "guoman4K", priorityWeight: 25),
+        PanSearchSourceConfig(id: "tg-zdqxm", name: "TG · zdqxm",
+                              kind: .telegramChannel, endpoint: "zdqxm", priorityWeight: 25),
+        PanSearchSourceConfig(id: "tg-cilidianying", name: "TG · cilidianying",
+                              kind: .telegramChannel, endpoint: "cilidianying", priorityWeight: 24),
+        PanSearchSourceConfig(id: "tg-cbduanju", name: "TG · CBduanju",
+                              kind: .telegramChannel, endpoint: "CBduanju", priorityWeight: 24),
+        PanSearchSourceConfig(id: "tg-dzsgx", name: "TG · dzsgx",
+                              kind: .telegramChannel, endpoint: "dzsgx", priorityWeight: 24),
+        PanSearchSourceConfig(id: "tg-ciliziyuanku", name: "TG · ciliziyuanku",
+                              kind: .telegramChannel, endpoint: "ciliziyuanku", priorityWeight: 23),
+        PanSearchSourceConfig(id: "tg-mqte5", name: "TG · mqte5",
+                              kind: .telegramChannel, endpoint: "mqte5", priorityWeight: 23),
+        PanSearchSourceConfig(id: "tg-regengguangya", name: "TG · regengguangya",
+                              kind: .telegramChannel, endpoint: "regengguangya", priorityWeight: 23),
+        PanSearchSourceConfig(id: "tg-yy80986098", name: "TG · yy80986098",
+                              kind: .telegramChannel, endpoint: "yy80986098", priorityWeight: 22),
+        PanSearchSourceConfig(id: "tg-pan_guangya", name: "TG · pan_guangya",
+                              kind: .telegramChannel, endpoint: "pan_guangya", priorityWeight: 22),
+        PanSearchSourceConfig(id: "tg-guangyapan_episode", name: "TG · guangyapan_episode",
+                              kind: .telegramChannel, endpoint: "guangyapan_episode", priorityWeight: 22),
+        PanSearchSourceConfig(id: "tg-guangya_hdhive", name: "TG · guangya_hdhive",
+                              kind: .telegramChannel, endpoint: "guangya_hdhive", priorityWeight: 21),
+        PanSearchSourceConfig(id: "tg-guangyapindao", name: "TG · guangyapindao",
+                              kind: .telegramChannel, endpoint: "guangyapindao", priorityWeight: 21),
+        PanSearchSourceConfig(id: "tg-domgmingapk", name: "TG · domgmingapk",
+                              kind: .telegramChannel, endpoint: "domgmingapk", priorityWeight: 21),
+        PanSearchSourceConfig(id: "tg-wfysfx03", name: "TG · WFYSFX03",
+                              kind: .telegramChannel, endpoint: "WFYSFX03", priorityWeight: 20),
+        PanSearchSourceConfig(id: "tg-gimy100", name: "TG · gimy100",
+                              kind: .telegramChannel, endpoint: "gimy100", priorityWeight: 20),
+        PanSearchSourceConfig(id: "tg-xuexiziliaobaibaoku", name: "TG · xuexiziliaobaibaoku",
+                              kind: .telegramChannel, endpoint: "xuexiziliaobaibaoku", priorityWeight: 20),
+        PanSearchSourceConfig(id: "tg-zhoulanziyuan", name: "TG · zhoulanziyuan",
+                              kind: .telegramChannel, endpoint: "zhoulanziyuan", priorityWeight: 19),
+        PanSearchSourceConfig(id: "tg-jnjy_5", name: "TG · jnjy_5",
+                              kind: .telegramChannel, endpoint: "jnjy_5", priorityWeight: 19),
+        PanSearchSourceConfig(id: "tg-xxziliao", name: "TG · xxziliao",
+                              kind: .telegramChannel, endpoint: "xxziliao", priorityWeight: 19),
+        PanSearchSourceConfig(id: "tg-wpzyk", name: "TG · wpzyk",
+                              kind: .telegramChannel, endpoint: "wpzyk", priorityWeight: 18),
+        PanSearchSourceConfig(id: "tg-ruanjianfenxiang77", name: "TG · ruanjianfenxiang77",
+                              kind: .telegramChannel, endpoint: "ruanjianfenxiang77", priorityWeight: 18),
+        PanSearchSourceConfig(id: "tg-jpnd5", name: "TG · jpnd5",
+                              kind: .telegramChannel, endpoint: "jpnd5", priorityWeight: 18),
+        PanSearchSourceConfig(id: "tg-a123fxme", name: "TG · a123fxme",
+                              kind: .telegramChannel, endpoint: "a123fxme", priorityWeight: 17),
+        PanSearchSourceConfig(id: "tg-djya5", name: "TG · djya5",
+                              kind: .telegramChannel, endpoint: "djya5", priorityWeight: 17),
+        PanSearchSourceConfig(id: "tg-zh_vip", name: "TG · zh_vip",
+                              kind: .telegramChannel, endpoint: "zh_vip", priorityWeight: 17),
+        PanSearchSourceConfig(id: "tg-gdsharing", name: "TG · gdsharing",
+                              kind: .telegramChannel, endpoint: "gdsharing", priorityWeight: 16),
+        PanSearchSourceConfig(id: "tg-guangyaya2026", name: "TG · guangyaya2026",
+                              kind: .telegramChannel, endpoint: "guangyaya2026", priorityWeight: 16),
+        PanSearchSourceConfig(id: "tg-yunpans", name: "TG · yunpans",
+                              kind: .telegramChannel, endpoint: "yunpans", priorityWeight: 16),
+        PanSearchSourceConfig(id: "tg-rbzhwpzy", name: "TG · rbzhwpzy",
+                              kind: .telegramChannel, endpoint: "rbzhwpzy", priorityWeight: 15)
     ]
 }
 
@@ -700,11 +864,23 @@ public struct PanResourceSearchService: Sendable {
             if lhs.1.consecutiveFailures != rhs.1.consecutiveFailures {
                 return lhs.1.consecutiveFailures < rhs.1.consecutiveFailures
             }
-            let leftLatency = lhs.1.ewmaLatencyMs == 0 ? 2000 : lhs.1.ewmaLatencyMs
-            let rightLatency = rhs.1.ewmaLatencyMs == 0 ? 2000 : rhs.1.ewmaLatencyMs
-            if leftLatency != rightLatency { return leftLatency < rightLatency }
+            let leftScore = Self.scheduleScore(source: lhs.0, health: lhs.1)
+            let rightScore = Self.scheduleScore(source: rhs.0, health: rhs.1)
+            if leftScore != rightScore { return leftScore > rightScore }
             return lhs.0.priorityWeight > rhs.0.priorityWeight
         }.map { $0.0 }
+    }
+
+    /// Combines configured weight, capped average hit yield, failure penalty, and EWMA latency
+    /// so high-yield sources surface first when scaling to 100+ channels.
+    private static func scheduleScore(source: PanSearchSourceConfig, health: PanSourceHealthSnapshot) -> Double {
+        let samples = health.successCount + health.failureCount
+        let avgHits = health.successCount > 0 ? Double(health.totalHits) / Double(health.successCount) : 0
+        let hitBonus = samples > 0 ? min(avgHits, 20.0) * 1.5 : 0
+        let latencyMs = health.ewmaLatencyMs == 0 ? 2000.0 : min(health.ewmaLatencyMs, 8000.0)
+        let latencyPenalty = latencyMs / 400.0
+        let failurePenalty = Double(health.consecutiveFailures) * 40.0
+        return Double(source.priorityWeight) + hitBonus - latencyPenalty - failurePenalty
     }
 
     private func runSearchStream(
@@ -764,7 +940,7 @@ public struct PanResourceSearchService: Sendable {
             }
             await withTaskGroup(of: ([PanSearchResultItem], PanSearchSourceStatus).self) { group in
                 var next = 0
-                while next < min(8, passSources.count) {
+                while next < min(12, passSources.count) {
                     let source = passSources[next]
                     group.addTask { await querySingleSource(source: source, query: searchQuery, cloudFilter: cloudFilter) }
                     next += 1
@@ -1575,6 +1751,8 @@ public struct PanResourceSearchService: Sendable {
 
     private static func mergeItems(_ items: [PanSearchResultItem]) -> [PanSearchResultItem] {
         var byKey: [String: PanSearchResultItem] = [:]
+        var seenSources: [String: Set<String>] = [:]
+        var crossSourceBonus: [String: Double] = [:]
         for item in items {
             let key = item.id
             if let existing = byKey[key] {
@@ -1588,7 +1766,21 @@ public struct PanResourceSearchService: Sendable {
                 }
                 let mergedTags = Array(Set(existing.qualityTags + item.qualityTags)).sorted()
                 let bestTitle = existing.title.count >= item.title.count ? existing.title : item.title
-                let bestScore = max(existing.relevanceScore, item.relevanceScore) + 4.0
+                // Award cross-source corroboration only for distinct sources and cap total bonus
+                // so widely reposted old links do not drown out exclusive 4K releases.
+                var sources = seenSources[key] ?? [existing.sourceName]
+                let isNewSource = sources.insert(item.sourceName).inserted
+                seenSources[key] = sources
+                let previousBonus = crossSourceBonus[key] ?? 0
+                let bonus: Double
+                if isNewSource, previousBonus < 12.0 {
+                    bonus = min(12.0, previousBonus + 2.0)
+                    crossSourceBonus[key] = bonus
+                } else {
+                    bonus = previousBonus
+                }
+                let baseScore = max(existing.relevanceScore - previousBonus, item.relevanceScore)
+                let bestScore = baseScore + bonus
                 byKey[key] = PanSearchResultItem(
                     id: key,
                     title: bestTitle,
@@ -1603,6 +1795,8 @@ public struct PanResourceSearchService: Sendable {
                 )
             } else {
                 byKey[key] = item
+                seenSources[key] = [item.sourceName]
+                crossSourceBonus[key] = 0
             }
         }
 

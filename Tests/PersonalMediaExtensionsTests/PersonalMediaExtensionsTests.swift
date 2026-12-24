@@ -817,14 +817,14 @@ final class PersonalMediaExtensionsTests: XCTestCase {
                                           recentKeywords: ["三体"])
         defaults.set(try JSONEncoder().encode(legacy), forKey: "com.thatcube.plozz.panSearchPreferences.v2")
         let migrated = await PanSearchConfigStore(suiteName: suite).load()
-        XCTAssertEqual(PanSearchPreferences.defaultSources.count, 28)
-        XCTAssertEqual(migrated.sources.count, 29)
-        XCTAssertEqual(Set(migrated.sources.map(\.id)).count, 29)
+        XCTAssertEqual(PanSearchPreferences.defaultSources.count, 109)
+        XCTAssertEqual(migrated.sources.count, 110)
+        XCTAssertEqual(Set(migrated.sources.map(\.id)).count, 110)
         XCTAssertTrue(migrated.sources.contains(custom))
         XCTAssertFalse(migrated.boostLoggedInProviders)
         XCTAssertEqual(migrated.recentKeywords, ["三体"])
         XCTAssertFalse(try XCTUnwrap(migrated.sources.first { $0.id == disabled.id }).isEnabled)
-        for endpoint in ["TG654TG", "bdwpzhpd", "wp123zy"] {
+        for endpoint in ["TG654TG", "bdwpzhpd", "wp123zy", "Lsp115", "yp123pan", "yunpanxunlei", "Baidu_netdisk", "FLMdongtianfudi"] {
             XCTAssertTrue(migrated.sources.contains { $0.endpoint == endpoint })
         }
         for id in ["web-quark4k-flarum", "web-squark-api"] {

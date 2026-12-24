@@ -1,0 +1,16 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "plozz-pan-proxy",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-24",
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
+  },
+  "vars": {
+    "MAX_TG_CHANNELS": "24",
+    "CACHE_TTL_SECONDS": "300"
+  }
+}
