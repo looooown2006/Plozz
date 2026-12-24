@@ -42,8 +42,7 @@ public final class CloudMediaLoopbackProxy {
             Self.handle(connection, routes: routes)
         }
         self.listener = listener
-        listener.start(queue: DispatchQueue(label: "Plozz.CloudMediaLoopback.listener"))
-        let task = Task { try await Self.awaitReady(listener, timeout: 5) }
+        let task = Task { try await Self.startAndAwaitReady(listener, timeout: 5) }
         readyTask = task
         do {
             port = try await task.value
@@ -64,12 +63,10 @@ public final class CloudMediaLoopbackProxy {
         }
     }
 
-    nonisolated private static func awaitReady(_ listener: NWListener, timeout: TimeInterval) async throws -> UInt16 {
-        if let port = listener.port, port.rawValue > 0 {
-            return port.rawValue
-        }
+    nonisolated private static func startAndAwaitReady(_ listener: NWListener, timeout: TimeInterval) async throws -> UInt16 {
         try await withCheckedThrowingContinuation { continuation in
             let gate = ListenerReadyGate(continuation)
+            // Attach handler before start so early .ready/.failed transitions are never missed.
             listener.stateUpdateHandler = { state in
                 switch state {
                 case .ready:
@@ -80,6 +77,7 @@ public final class CloudMediaLoopbackProxy {
                 default: break
                 }
             }
+            listener.start(queue: DispatchQueue(label: "Plozz.CloudMediaLoopback.listener"))
             DispatchQueue.global().asyncAfter(deadline: .now() + timeout) {
                 gate.finish(.failure(URLError(.timedOut)))
             }

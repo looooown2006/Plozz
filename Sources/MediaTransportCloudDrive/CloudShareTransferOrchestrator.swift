@@ -180,9 +180,11 @@ public struct CloudShareTransferOrchestrator: Sendable {
             }
             return try await withAutoRefresh(for: targetAccount) { activeTokens in
                 plozzDebugLog("转存", "获取夸克分享凭证")
+                let overrideCode = extractionCode?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let effectivePasscode = (overrideCode?.isEmpty == false) ? overrideCode : parsed.passcode
                 let session = try await quarkShareService.fetchShareToken(
                     pwdID: parsed.pwdID,
-                    passcode: parsed.passcode ?? extractionCode,
+                    passcode: effectivePasscode,
                     tokens: activeTokens
                 )
                 let itemsToSave: [QuarkPanShareFileItem]
@@ -342,7 +344,7 @@ public struct CloudShareTransferOrchestrator: Sendable {
                     )
                     return CloudShareInstantPlayOutcome(saveOutcome: saveOutcome, primaryMedia: media, playlist: [media])
                 }
-                throw MediaTransportError.transport(code: 404)
+                throw MediaTransportError.protocolViolation(reason: "转存成功但目录内未找到可播放视频文件")
             }
 
             plozzDebugLog("转存", "解析夸克播放地址", meta: ["file": firstEntry.name])
@@ -458,6 +460,16 @@ public struct CloudShareTransferOrchestrator: Sendable {
 
     private func buildShareInput(url: URL, extractionCode: String?) -> String {
         if let code = extractionCode?.trimmingCharacters(in: .whitespacesAndNewlines), !code.isEmpty {
+            // Strip any stale pwd/passcode/code query params so explicit retry codes always win.
+            if var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+                let staleKeys: Set<String> = ["pwd", "passcode", "code"]
+                var items = (comps.queryItems ?? []).filter { !staleKeys.contains($0.name.lowercased()) }
+                items.append(URLQueryItem(name: "pwd", value: code))
+                comps.queryItems = items
+                if let rewritten = comps.url {
+                    return "\(rewritten.absoluteString) 提取码: \(code)"
+                }
+            }
             return "\(url.absoluteString) 提取码: \(code)"
         }
         return url.absoluteString
@@ -593,8 +605,14 @@ public struct CloudShareTransferOrchestrator: Sendable {
            let extra = try? QuarkPanClient.scopedDownloadHeaders(for: descriptor.url, tokens: tokens) {
             for (k, v) in extra {
                 if k.caseInsensitiveCompare("Cookie") == .orderedSame {
-                    let existingCookie = headers[k] ?? headers["cookie"] ?? ""
-                    headers[k] = existingCookie.isEmpty ? v : QuarkPanClient.mergeCookieHeader(v, updated: CloudDriveCookieAuthHelper.parseCookieDictionary(existingCookie))
+                    var existingCookie = ""
+                    for existingKey in Array(headers.keys) where existingKey.caseInsensitiveCompare("Cookie") == .orderedSame {
+                        if existingCookie.isEmpty, let value = headers[existingKey] {
+                            existingCookie = value
+                        }
+                        headers.removeValue(forKey: existingKey)
+                    }
+                    headers["Cookie"] = existingCookie.isEmpty ? v : QuarkPanClient.mergeCookieHeader(v, updated: CloudDriveCookieAuthHelper.parseCookieDictionary(existingCookie))
                 } else {
                     headers[k] = v
                 }

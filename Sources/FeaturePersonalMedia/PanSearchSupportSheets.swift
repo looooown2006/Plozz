@@ -246,9 +246,30 @@ public struct CloudFolderPickerSheet: View {
         customPathDraft = currentRelativePath
     }
 
+    private func withAutoRefresh<T>(
+        for account: CloudDriveAccount,
+        operation: (CloudDriveTokens) async throws -> T
+    ) async throws -> T {
+        guard let tokens = await CloudDriveAccountStore.shared.tokens(for: account.id) else {
+            throw MediaTransportError.authentication(reason: "账号凭证已过期，请重新登录")
+        }
+        do {
+            return try await operation(tokens)
+        } catch MediaTransportError.authentication {
+            let refreshed = try await CloudDriveRefreshCoordinator.shared.refresh(
+                accountID: account.id,
+                provider: account.provider,
+                store: .shared,
+                oauth: CloudDriveOAuthClient(),
+                fallbackConfig: CloudDriveOAuthConfig.fromBundle(provider: account.provider),
+                failedAccessToken: tokens.accessToken
+            )
+            return try await operation(refreshed)
+        }
+    }
+
     private func loadSubfolders() async {
-        guard let account = selectedAccount,
-              let tokens = await CloudDriveAccountStore.shared.tokens(for: account.id) else {
+        guard let account = selectedAccount else {
             errorMessage = "账号凭证已过期，请重新登录"
             subfolders = []
             return
@@ -258,11 +279,13 @@ public struct CloudFolderPickerSheet: View {
         defer { isLoading = false }
         let client = CloudDriveClientFactory.makeClient(for: account.provider)
         do {
-            let entries = try await client.list(
-                relativePath: currentRelativePath,
-                rootPath: account.rootPath,
-                tokens: tokens
-            )
+            let entries = try await withAutoRefresh(for: account) { tokens in
+                try await client.list(
+                    relativePath: currentRelativePath,
+                    rootPath: account.rootPath,
+                    tokens: tokens
+                )
+            }
             guard !Task.isCancelled else { return }
             subfolders = entries
                 .filter { $0.kind == .directory }
@@ -276,8 +299,8 @@ public struct CloudFolderPickerSheet: View {
     }
 
     private func createSubfolder(named name: String) async {
-        guard let account = selectedAccount,
-              let tokens = await CloudDriveAccountStore.shared.tokens(for: account.id) else {
+        guard let account = selectedAccount else {
+            errorMessage = "请先选择云盘账号"
             return
         }
         errorMessage = nil
@@ -285,19 +308,23 @@ public struct CloudFolderPickerSheet: View {
             let created: RemoteFileEntry
             switch account.provider {
             case .quarkPan:
-                created = try await QuarkPanClient().createFolder(
-                    name: name,
-                    parentRelativePath: currentRelativePath,
-                    rootPath: account.rootPath,
-                    tokens: tokens
-                )
+                created = try await withAutoRefresh(for: account) { tokens in
+                    try await QuarkPanClient().createFolder(
+                        name: name,
+                        parentRelativePath: currentRelativePath,
+                        rootPath: account.rootPath,
+                        tokens: tokens
+                    )
+                }
             case .baiduPan:
-                created = try await BaiduPanClient().createFolder(
-                    name: name,
-                    parentRelativePath: currentRelativePath,
-                    rootPath: account.rootPath,
-                    tokens: tokens
-                )
+                created = try await withAutoRefresh(for: account) { tokens in
+                    try await BaiduPanClient().createFolder(
+                        name: name,
+                        parentRelativePath: currentRelativePath,
+                        rootPath: account.rootPath,
+                        tokens: tokens
+                    )
+                }
             default:
                 let rel = currentRelativePath.isEmpty ? name : "\(currentRelativePath)/\(name)"
                 customPathDraft = rel

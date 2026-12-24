@@ -752,6 +752,7 @@ public struct PanResourceSearchService: Sendable {
         #"(?:提取码|密码|访问码|口令|提取|pwd|code)\s*[:：=]?\s*([A-Za-z0-9]{4,8})"#
     )
     private static let htmlTagRegex = PanRegexBox(#"<[^>]+>"#)
+    private static let htmlHrefRegex = PanRegexBox(#"href\s*=\s*["'](https?://[^"']+)["']"#)
     private static let tgMessageSplitMarker = "tgme_widget_message_wrap"
     private static let tgDateRegex = PanRegexBox(#"datetime=\"([^\"]+)\""#)
     private static let trailingPunctuation: Set<Character> = [
@@ -1181,11 +1182,9 @@ public struct PanResourceSearchService: Sendable {
 
         do {
             let (data, resp) = try await session.data(for: postReq)
-            if let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) {
-                let parsed = Self.parsePanSouJSON(data: data, sourceName: source.name, query: query, priorityWeight: source.priorityWeight)
-                if !parsed.isEmpty {
-                    return parsed
-                }
+            if let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+               (try? JSONSerialization.jsonObject(with: data)) != nil {
+                return Self.parsePanSouJSON(data: data, sourceName: source.name, query: query, priorityWeight: source.priorityWeight)
             }
         } catch {
             try Task.checkCancellation()
@@ -1622,16 +1621,24 @@ public struct PanResourceSearchService: Sendable {
             let publishedAt = extractTelegramTimestamp(from: block)
             let body: String
             if let bodyStart = block.range(of: "tgme_widget_message_text"),
-               let tagEnd = block[bodyStart.lowerBound...].firstIndex(of: ">"),
-               let bodyEnd = block[block.index(after: tagEnd)...].range(of: "</div>") {
-                body = String(block[block.index(after: tagEnd)..<bodyEnd.lowerBound])
+               let tagEnd = block[bodyStart.lowerBound...].firstIndex(of: ">") {
+                let contentStart = block.index(after: tagEnd)
+                let remainder = block[contentStart...]
+                // Slice up to the message footer/info block so nested <div> tags inside the message never truncate links.
+                let footerBoundary = remainder.range(of: "tgme_widget_message_footer")?.lowerBound
+                    ?? remainder.range(of: "tgme_widget_message_reactions")?.lowerBound
+                    ?? remainder.range(of: "tgme_widget_message_info")?.lowerBound
+                    ?? remainder.endIndex
+                body = String(remainder[..<footerBoundary])
             } else {
                 body = block
             }
             let plain = stripHTML(body)
-            guard !plain.isEmpty else { continue }
+            let hrefs = extractHrefs(from: body)
+            let combined = hrefs.isEmpty ? plain : (plain + "\n" + hrefs.joined(separator: "\n"))
+            guard !combined.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
             let blockItems = extractResultsFromPlainText(
-                plain,
+                combined,
                 sourceName: sourceName,
                 query: query,
                 publishedAt: publishedAt,
@@ -1640,6 +1647,15 @@ public struct PanResourceSearchService: Sendable {
             results.append(contentsOf: blockItems)
         }
         return results
+    }
+
+    private static func extractHrefs(from html: String) -> [String] {
+        let range = NSRange(html.startIndex..<html.endIndex, in: html)
+        guard let matches = htmlHrefRegex.regex?.matches(in: html, options: [], range: range) else { return [] }
+        return matches.compactMap { match in
+            guard match.numberOfRanges > 1, let r = Range(match.range(at: 1), in: html) else { return nil }
+            return String(html[r]).replacingOccurrences(of: "&amp;", with: "&")
+        }
     }
 
     /// Extracts all recognized cloud-drive / magnet share links & extraction codes from plain text.
@@ -1661,7 +1677,7 @@ public struct PanResourceSearchService: Sendable {
         let globalCode = extractExtractionCode(from: trimmed)
         var items: [PanSearchResultItem] = []
 
-        for match in matches {
+        for (index, match) in matches.enumerated() {
             guard let swiftRange = Range(match.range, in: trimmed) else { continue }
             var rawURL = String(trimmed[swiftRange])
             while let last = rawURL.last, trailingPunctuation.contains(last) {
@@ -1670,15 +1686,24 @@ public struct PanResourceSearchService: Sendable {
             guard let url = URL(string: rawURL) else { continue }
             let cloudKind = PanResourceCloudKind.infer(from: url)
 
-            // Look for extraction code in the URL query or within 48 chars after the link.
+            // Look for extraction code in the URL query or strictly before the next link (up to 48 chars).
             let urlCode = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?
                 .first(where: { $0.name.lowercased() == "pwd" || $0.name.lowercased() == "code" })?.value
             let tailStart = swiftRange.upperBound
-            let tailEnd = trimmed.index(
+            let maxTailEnd = trimmed.index(
                 tailStart,
                 offsetBy: min(48, trimmed.distance(from: tailStart, to: trimmed.endIndex))
             )
-            let localCode = urlCode ?? extractExtractionCode(from: String(trimmed[tailStart..<tailEnd])) ?? globalCode
+            let tailEnd: String.Index
+            if index + 1 < matches.count,
+               let nextStart = String.Index(utf16Offset: matches[index + 1].range.location, in: trimmed),
+               nextStart >= tailStart, nextStart < maxTailEnd {
+                tailEnd = nextStart
+            } else {
+                tailEnd = maxTailEnd
+            }
+            let fallbackGlobal = matches.count == 1 ? globalCode : nil
+            let localCode = urlCode ?? extractExtractionCode(from: String(trimmed[tailStart..<tailEnd])) ?? fallbackGlobal
             let cleanCode = localCode?.trimmingCharacters(in: .whitespacesAndNewlines)
             let finalCode = (cleanCode?.isEmpty == false) ? cleanCode : nil
 

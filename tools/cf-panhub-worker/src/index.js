@@ -204,10 +204,14 @@ function canonicalKey(rawUrl) {
   }
   try {
     const u = new URL(rawUrl);
-    u.hash = u.hostname === "yun.139.com" ? u.hash : "";
-    const pwd = u.searchParams.get("pwd");
-    u.search = pwd ? `pwd=${pwd}` : "";
-    return `${u.hostname.toLowerCase()}${u.pathname.replace(/\/+$/, "")}${u.search ? `?${u.searchParams.toString()}` : ""}${u.hash}`;
+    const host = u.hostname.toLowerCase();
+    const surl = u.searchParams.get("surl");
+    if (surl) {
+      return `${host}/s/${surl}`;
+    }
+    const cleanPath = u.pathname.replace(/\/+$/, "");
+    const hash = host === "yun.139.com" ? u.hash : "";
+    return `${host}${cleanPath}${hash}`;
   } catch {
     return lower;
   }
@@ -215,22 +219,29 @@ function canonicalKey(rawUrl) {
 
 function extractLinksFromText(rawText, sourceName, fallbackTitle, datetime = "") {
   const text = decodeHtmlEntities(rawText);
-  const matches = text.match(SHARE_URL_REGEX) || [];
+  const matches = [...text.matchAll(new RegExp(SHARE_URL_REGEX.source, "gi"))];
+  const globalCode = matches.length === 1 ? extractPassword(text, matches[0][0]) : "";
   const results = [];
   const seenLocal = new Set();
-  for (const raw of matches) {
+  for (let i = 0; i < matches.length; i += 1) {
+    const m = matches[i];
+    const raw = m[0];
     const url = raw.replace(/[),.;\]。，；】）]+$/, "");
     const key = canonicalKey(url);
     if (seenLocal.has(key)) continue;
     seenLocal.add(key);
     const type = classifyCloudType(url);
     if (type === "other") continue;
+    const tailStart = (m.index ?? 0) + raw.length;
+    const nextStart = i + 1 < matches.length ? (matches[i + 1].index ?? text.length) : text.length;
+    const tailEnd = Math.min(nextStart, tailStart + 48);
+    const localCode = extractPassword(text.slice(tailStart, tailEnd), url) || globalCode;
     const note = (fallbackTitle || text).slice(0, 160).trim();
     results.push({
       url,
       type,
       note,
-      password: extractPassword(text, url),
+      password: localCode,
       source: sourceName,
       datetime,
     });
@@ -249,14 +260,22 @@ async function fetchTelegramChannel(channel, query) {
   const blocks = html.split('<div class="tgme_widget_message_wrap').slice(1);
   const items = [];
   for (const block of blocks) {
-    const textMatch = block.match(
-      /<div class="tgme_widget_message_text[^"]*"[^>]*>([\s\S]*?)<\/div>/i,
-    );
-    if (!textMatch) continue;
+    const startIdx = block.indexOf("tgme_widget_message_text");
+    if (startIdx === -1) continue;
+    const tagEnd = block.indexOf(">", startIdx);
+    if (tagEnd === -1) continue;
+    const remainder = block.slice(tagEnd + 1);
+    // Cut at message footer/info instead of first </div> so nested <div> tags never truncate links.
+    const candidates = [
+      remainder.indexOf("tgme_widget_message_footer"),
+      remainder.indexOf("tgme_widget_message_reactions"),
+      remainder.indexOf("tgme_widget_message_info"),
+    ].filter((idx) => idx !== -1);
+    const bodyHtml = candidates.length > 0 ? remainder.slice(0, Math.min(...candidates)) : remainder;
     const timeMatch = block.match(/datetime="([^"]+)"/i);
     const datetime = timeMatch ? timeMatch[1] : "";
-    const plain = stripTags(textMatch[1]);
-    const hrefMatches = [...textMatch[1].matchAll(/href="(https?:\/\/[^"]+)"/gi)].map((m) =>
+    const plain = stripTags(bodyHtml);
+    const hrefMatches = [...bodyHtml.matchAll(/href="(https?:\/\/[^"]+)"/gi)].map((m) =>
       decodeHtmlEntities(m[1]),
     );
     const combined = `${plain}\n${hrefMatches.join("\n")}`;

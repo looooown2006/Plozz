@@ -1,5 +1,6 @@
 import Foundation
 import Security
+import MediaTransportCore
 
 /// Thread-safe box wrapping `UserDefaults` for Swift 6 strict concurrency.
 private final class SendableUserDefaultsBox: @unchecked Sendable {
@@ -223,6 +224,7 @@ public actor CloudDriveAccountStore {
                 saveActiveAccountMap(activeMap)
             }
         }
+        postAccountsDidChange()
     }
 
     public func tokens(for accountID: String) -> CloudDriveTokens? {
@@ -304,7 +306,14 @@ public actor CloudDriveAccountStore {
         var activeMap = loadActiveAccountMap()
         activeMap[provider.rawValue] = accountID
         saveActiveAccountMap(activeMap)
+        postAccountsDidChange()
         return target
+    }
+
+    private func postAccountsDidChange() {
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: .plozzCloudAccountsDidChange, object: nil)
+        }
     }
 
     /// Cycles to the next connected account for `provider` (useful for quick toolbar switching).
