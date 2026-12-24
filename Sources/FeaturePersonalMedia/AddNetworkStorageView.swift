@@ -58,7 +58,7 @@ public struct AddNetworkStorageView: View {
         .task {
             await reloadAccounts()
         }
-        .onReceive(NotificationCenter.default.publisher(for: .plozzCloudAccountsDidChange)) { _ in
+        .onReceive(NotificationCenter.default.publisher(for: .plozzCloudAccountsDidChange).receive(on: DispatchQueue.main)) { _ in
             Task { await reloadAccounts() }
         }
         .sheet(isPresented: $showingQuarkSignIn) {

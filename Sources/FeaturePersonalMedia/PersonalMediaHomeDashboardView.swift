@@ -29,6 +29,7 @@ public struct PersonalMediaHomeDashboardView: View {
     public let onAddServer: () -> Void
     public var onReceiveSetup: (() -> Void)?
 
+    @Environment(\.themePalette) private var palette
     @ObservedObject private var recordsStore = PersonalMediaRecordsStore.shared
     @State private var cloudAccounts: [CloudDriveAccount] = []
     @State private var localSources: [LocalMediaSource] = []
@@ -96,7 +97,7 @@ public struct PersonalMediaHomeDashboardView: View {
                 if let statusError {
                     Text(statusError)
                         .font(.footnote)
-                        .foregroundStyle(.red)
+                        .foregroundStyle(palette.errorText)
                         .padding(.horizontal, 16)
                 }
 
@@ -155,12 +156,16 @@ public struct PersonalMediaHomeDashboardView: View {
                 .fill(
                     LinearGradient(
                         colors: [
-                            Color(red: 0.10, green: 0.15, blue: 0.28),
-                            Color(red: 0.06, green: 0.08, blue: 0.14)
+                            palette.raised.fill,
+                            palette.isLight ? palette.backgroundSecondary : palette.backgroundBase
                         ],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing
                     )
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 22, style: .continuous)
+                        .strokeBorder(palette.raised.border ?? palette.cardBorder, lineWidth: 1)
                 )
                 .overlay(alignment: .topTrailing) {
                     if let posterURL = featuredShowcaseItem?.posterURL {
@@ -306,7 +311,7 @@ public struct PersonalMediaHomeDashboardView: View {
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .fill(
                         LinearGradient(
-                            colors: [Color.secondary.opacity(0.28), Color.black.opacity(0.55)],
+                            colors: [palette.fill, palette.backgroundSecondary.opacity(palette.isLight ? 0.85 : 0.95)],
                             startPoint: .top,
                             endPoint: .bottom
                         )
@@ -545,7 +550,11 @@ public struct PersonalMediaHomeDashboardView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
-        .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .background(palette.raised.fill, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(palette.raised.border ?? palette.cardBorder, lineWidth: 0.5)
+        )
     }
 
     // MARK: - Loading & Playback Actions

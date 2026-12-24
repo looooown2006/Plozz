@@ -13,6 +13,7 @@ public struct PanResourceSearchView: View {
     public var initialQuery: String
 
     @Environment(\.openURL) private var openURL
+    @Environment(\.themePalette) private var palette
     @State private var queryText: String
     @State private var preferences = PanSearchPreferences()
     @State private var connectedAccounts: [CloudDriveAccount] = []
@@ -349,7 +350,11 @@ public struct PanResourceSearchView: View {
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
-            .background(.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .background(palette.fill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(palette.separator, lineWidth: 0.5)
+            )
 
             Button {
                 if isSearching {
@@ -362,7 +367,7 @@ public struct PanResourceSearchView: View {
             } label: {
                 if isSearching {
                     HStack(spacing: 6) {
-                        ProgressView().tint(.white).controlSize(.small)
+                        ProgressView().tint(palette.onAccent).controlSize(.small)
                         Text("取消").fontWeight(.semibold)
                     }
                 } else {
@@ -406,10 +411,10 @@ public struct PanResourceSearchView: View {
                 .padding(.horizontal, 11)
                 .padding(.vertical, 6)
                 .background(
-                    isSelected ? PersonalMediaButtonTheme.primaryBlue : Color.secondary.opacity(0.14),
+                    isSelected ? palette.accent : palette.fill,
                     in: Capsule()
                 )
-                .foregroundStyle(isSelected ? Color.white : Color.primary)
+                .foregroundStyle(isSelected ? palette.onAccent : palette.primaryText)
         }
         .buttonStyle(.plain)
     }
@@ -1135,7 +1140,8 @@ private struct PanResourceResultRow: View {
                             .font(.caption2.weight(.medium))
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
-                            .background(Color.secondary.opacity(0.14), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                            .background(palette.fill, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                            .foregroundStyle(palette.secondaryText)
                     }
                     if let code = item.extractionCode, !code.isEmpty {
                         Text("码: \(code)")

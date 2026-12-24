@@ -10,6 +10,7 @@ import UIKit
 /// Top-level Settings Hub matching ddPlayer parity (P14 / P073):
 /// Modularized into small typed sections so Xcode 26.3 / Swift 6.2.4 type-checks cleanly (Codex #10).
 public struct PersonalMediaSettingsHubView: View {
+    @Environment(\.themePalette) private var palette
     private enum QuickDestination: Hashable, Identifiable {
         case playback
         case aiSubtitle
@@ -214,7 +215,11 @@ public struct PersonalMediaSettingsHubView: View {
             }
             .frame(maxWidth: .infinity)
             .padding(.vertical, 8)
-            .background(Color.secondary.opacity(0.1), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .background(palette.raised.fill, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(palette.raised.border ?? palette.cardBorder, lineWidth: 0.5)
+            )
         }
         .buttonStyle(.plain)
     }
@@ -247,7 +252,11 @@ public struct PersonalMediaSettingsHubView: View {
             }
             .padding(12)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color.secondary.opacity(0.1), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .background(palette.raised.fill, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(palette.raised.border ?? palette.cardBorder, lineWidth: 0.5)
+            )
         }
         .buttonStyle(.plain)
     }
@@ -324,6 +333,7 @@ public struct MediaBackupExportView: View {
 /// Complete Playback Settings page including Playback Presets (N073), Subtitle Studio (N075),
 /// Gesture Customization (N076), PiP Policy (N081), and Apple AI Frame Interpolation benchmark.
 public struct EnhancedPlaybackSettingsView: View {
+    @Environment(\.themePalette) private var palette
     @ObservedObject private var prefs: PersonalMediaPreferencesStore
     @ObservedObject private var presetStore = PlaybackPresetProfileStore.shared
     @ObservedObject private var gestureStore = GestureCustomizationStore.shared
@@ -366,8 +376,8 @@ public struct EnhancedPlaybackSettingsView: View {
                                 .font(.caption.weight(.semibold))
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 6)
-                                .background(isSelected ? PersonalMediaButtonTheme.primaryBlue : Color.secondary.opacity(0.14), in: Capsule())
-                                .foregroundStyle(isSelected ? .white : .primary)
+                                .background(isSelected ? palette.accent : palette.fill, in: Capsule())
+                                .foregroundStyle(isSelected ? palette.onAccent : palette.primaryText)
                         }
                         .buttonStyle(.plain)
                     }
@@ -891,6 +901,7 @@ public struct EnhancedCacheManagerView: View {
 }
 
 private struct CacheSummaryBreakdownSection: View {
+    @Environment(\.themePalette) private var palette
     let snapshot: CacheUsageSnapshot
     let isBusy: Bool
 
@@ -931,7 +942,7 @@ private struct CacheSummaryBreakdownSection: View {
                     let usableWidth = max(0, geo.size.width - totalSpacing)
 
                     if segments.isEmpty {
-                        Capsule().fill(Color.secondary.opacity(0.15))
+                        Capsule().fill(palette.fill)
                     } else {
                         HStack(spacing: spacing) {
                             ForEach(Array(segments.enumerated()), id: \.offset) { _, seg in
@@ -944,7 +955,7 @@ private struct CacheSummaryBreakdownSection: View {
                     }
                 }
                 .frame(height: 8)
-                .background(Color.secondary.opacity(0.15), in: Capsule())
+                .background(palette.fill, in: Capsule())
 
                 HStack(spacing: 12) {
                     legendDot(color: .blue, label: "视频预缓存")

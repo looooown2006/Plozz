@@ -1,4 +1,5 @@
 import SwiftUI
+import CoreUI
 #if canImport(UIKit)
 import UIKit
 #endif
@@ -10,6 +11,7 @@ import UIKit
 /// - Modular subviews preventing Xcode 26.3 type-check bloat (Codex #10)
 /// - Cancellable toast timer (B083) & Quark/Baidu header forwarding on direct resume
 public struct RecordsCenterView: View {
+    @Environment(\.themePalette) private var palette
     public enum Segment: String, CaseIterable, Identifiable {
         case continueWatching = "继续观看"
         case favorites = "收藏"
@@ -183,7 +185,11 @@ public struct RecordsCenterView: View {
             }
         }
         .padding(10)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .background(palette.fill, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(palette.separator, lineWidth: 0.5)
+        )
         .padding(.horizontal, 16)
         .padding(.bottom, 8)
     }
@@ -372,14 +378,10 @@ public struct RecordsCenterView: View {
                             .padding(.horizontal, 14)
                             .padding(.vertical, 7)
                             .background(
-                                selectedCategory == category ? Color.primary : Color.secondary.opacity(0.12),
+                                selectedCategory == category ? palette.accent : palette.fill,
                                 in: Capsule()
                             )
-                            #if os(iOS)
-                            .foregroundStyle(selectedCategory == category ? Color(.systemBackground) : .primary)
-                            #else
-                            .foregroundStyle(selectedCategory == category ? Color.black : .primary)
-                            #endif
+                            .foregroundStyle(selectedCategory == category ? palette.onAccent : palette.primaryText)
                     }
                     .buttonStyle(.plain)
                 }
@@ -542,8 +544,8 @@ public struct RecordsCenterView: View {
                 .font(.caption.weight(.medium))
                 .padding(.horizontal, 10)
                 .padding(.vertical, 5)
-                .background(isSelected ? PersonalMediaButtonTheme.primaryBlue : Color.secondary.opacity(0.14), in: Capsule())
-                .foregroundStyle(isSelected ? .white : .primary)
+                .background(isSelected ? palette.accent : palette.fill, in: Capsule())
+                .foregroundStyle(isSelected ? palette.onAccent : palette.primaryText)
         }
         .buttonStyle(.plain)
     }
@@ -799,6 +801,7 @@ public struct RecordsCenterView: View {
 }
 
 private struct RecordsHistoryRowCard: View {
+    @Environment(\.themePalette) private var palette
     let entry: WatchHistoryEntry
     let isBatchEditing: Bool
     let isSelected: Bool
@@ -815,7 +818,7 @@ private struct RecordsHistoryRowCard: View {
 
                 ZStack {
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(Color.secondary.opacity(0.2))
+                        .fill(palette.fill)
                     if let thumb = entry.thumbnailURLString, let url = URL(string: thumb) {
                         AsyncImage(url: url) { image in
                             image.resizable().scaledToFill()
@@ -857,7 +860,11 @@ private struct RecordsHistoryRowCard: View {
                 Spacer(minLength: 0)
             }
             .padding(10)
-            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .background(palette.raised.fill, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .strokeBorder(palette.raised.border ?? palette.cardBorder, lineWidth: 0.5)
+            )
         }
         .buttonStyle(.plain)
         .contextMenu {
