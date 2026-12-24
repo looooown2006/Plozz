@@ -1693,9 +1693,9 @@ public struct PanResourceSearchService: Sendable {
             )
             let tailEnd: String.Index
             if index + 1 < matches.count,
-               let nextStart = String.Index(utf16Offset: matches[index + 1].range.location, in: trimmed),
-               nextStart >= tailStart, nextStart < maxTailEnd {
-                tailEnd = nextStart
+               let nextRange = Range(matches[index + 1].range, in: trimmed),
+               nextRange.lowerBound >= tailStart, nextRange.lowerBound < maxTailEnd {
+                tailEnd = nextRange.lowerBound
             } else {
                 tailEnd = maxTailEnd
             }

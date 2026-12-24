@@ -108,8 +108,8 @@ public enum ShareLinkImportParser {
             let tailStart = swiftRange.upperBound
             let nextLinkStart = matches.drop(while: { $0.range.location != match.range.location }).dropFirst().first?.range.location
             let tailEnd: String.Index
-            if let nextLinkStart, let nextIndex = String.Index(utf16Offset: nextLinkStart, in: trimmed) {
-                tailEnd = nextIndex
+            if let nextLinkStart, let nextRange = Range(NSRange(location: nextLinkStart, length: 0), in: trimmed) {
+                tailEnd = nextRange.lowerBound
             } else {
                 tailEnd = trimmed.endIndex
             }

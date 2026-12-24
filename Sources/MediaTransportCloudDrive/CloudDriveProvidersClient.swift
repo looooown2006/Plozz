@@ -186,8 +186,9 @@ public struct Cloud123Client: CloudDriveBackendClient, Sendable {
             headers.removeValue(forKey: "X-Plozz-Auth-Mode")
             let allowedDomains = ["123pan.com", "123pan.cn", "123684.com", "123865.com", "123912.com"]
             let host = downloadURL.host?.lowercased() ?? ""
+            let isHTTPS = downloadURL.scheme?.lowercased() == "https"
             let is123PanHost = allowedDomains.contains { host == $0 || host.hasSuffix("." + $0) }
-            if !is123PanHost {
+            if !isHTTPS || !is123PanHost {
                 let sensitiveHeaders: Set<String> = ["cookie", "platform", "app-version", "referer", "authorization"]
                 headers = headers.filter { !sensitiveHeaders.contains($0.key.lowercased()) }
             }

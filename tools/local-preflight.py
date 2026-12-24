@@ -33,6 +33,8 @@ FORBIDDEN_IDENTIFIERS = {
     ".pansouAPI": "Use .panSouAPI instead",
 }
 
+UTF16_BINDING_RE = re.compile(r"\b(?:if|guard)\s+.*\bString\.Index\s*\(\s*utf16Offset:")
+
 
 def build_package_dump_json() -> dict:
     """Lightweight Package.swift target/dependency parser for arch-guard.py."""
@@ -110,6 +112,10 @@ def check_swift_patterns() -> list[str]:
                 for bad, hint in FORBIDDEN_IDENTIFIERS.items():
                     if bad in line:
                         errors.append(f"{rel}:{lineno}: found `{bad}` — {hint}")
+                if UTF16_BINDING_RE.search(line):
+                    errors.append(
+                        f"{rel}:{lineno}: `String.Index(utf16Offset:in:)` is non-Optional; use `Range(nsRange, in:)` instead"
+                    )
 
             # Cross-module known type import check (only for Sources/ and PersonalMediaExtensionsTests)
             if rel.startswith("Sources/") or "PersonalMediaExtensionsTests" in rel:
