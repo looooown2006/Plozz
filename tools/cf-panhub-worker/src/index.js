@@ -176,6 +176,18 @@ function decodeHtmlEntities(input) {
     .replace(/&nbsp;/g, " ");
 }
 
+function expandAnchorHrefs(html) {
+  return html.replace(
+    /<a\b[^>]*\bhref\s*=\s*["'](https?:\/\/[^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi,
+    (_, href, inner) => {
+      const decodedHref = decodeHtmlEntities(href);
+      const decodedInner = decodeHtmlEntities(inner);
+      if (decodedInner.includes(decodedHref)) return inner;
+      return `${inner} ${decodedHref} `;
+    },
+  );
+}
+
 function stripTags(html) {
   return decodeHtmlEntities(html.replace(/<br\s*\/?>/gi, " ").replace(/<[^>]+>/g, " "))
     .replace(/\s+/g, " ")
@@ -274,13 +286,9 @@ async function fetchTelegramChannel(channel, query) {
     const bodyHtml = candidates.length > 0 ? remainder.slice(0, Math.min(...candidates)) : remainder;
     const timeMatch = block.match(/datetime="([^"]+)"/i);
     const datetime = timeMatch ? timeMatch[1] : "";
-    const plain = stripTags(bodyHtml);
-    const hrefMatches = [...bodyHtml.matchAll(/href="(https?:\/\/[^"]+)"/gi)].map((m) =>
-      decodeHtmlEntities(m[1]),
-    );
-    const combined = `${plain}\n${hrefMatches.join("\n")}`;
+    const plain = stripTags(expandAnchorHrefs(bodyHtml));
     const title = plain.slice(0, 100);
-    items.push(...extractLinksFromText(combined, `tg:${channel}`, title, datetime));
+    items.push(...extractLinksFromText(plain, `tg:${channel}`, title, datetime));
   }
   return items;
 }
@@ -306,7 +314,8 @@ async function fetchQuark4K(query) {
     const createdAt = d?.attributes?.createdAt || "";
     const postId = d?.relationships?.firstPost?.data?.id;
     const contentHtml = postId ? posts.get(String(postId))?.attributes?.contentHtml || "" : "";
-    const combined = `${title}\n${contentHtml}`;
+    const plain = stripTags(expandAnchorHrefs(contentHtml));
+    const combined = `${title}\n${plain}`;
     items.push(...extractLinksFromText(combined, "web:quark4k", title, createdAt));
   }
   return items;

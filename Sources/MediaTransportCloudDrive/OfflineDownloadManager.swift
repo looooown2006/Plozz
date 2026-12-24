@@ -175,7 +175,7 @@ private final class RingBufferDiskWriter: @unchecked Sendable {
     private var count: Int = 0
     private var producerFinished = false
     private var writeError: Error?
-    private var spaceWaiters: [CheckedContinuation<Void, Error>] = []
+    private var spaceWaiters: [UUID: CheckedContinuation<Void, Error>] = [:]
     private var dataWaiters: [CheckedContinuation<Void, Never>] = []
     private var writerTask: Task<Void, Error>?
 
@@ -237,16 +237,25 @@ private final class RingBufferDiskWriter: @unchecked Sendable {
                 return 1
             }
             if state == 0 { return }
-            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-                let resumeImmediately: Result<Void, Error>? = lock.withLock {
-                    if let err = writeError { return .failure(err) }
-                    if count < capacity { return .success(()) }
-                    spaceWaiters.append(cont)
-                    return nil
+            let waiterID = UUID()
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                    let resumeImmediately: Result<Void, Error>? = lock.withLock {
+                        if Task.isCancelled { return .failure(CancellationError()) }
+                        if let err = writeError { return .failure(err) }
+                        if count < capacity { return .success(()) }
+                        spaceWaiters[waiterID] = cont
+                        return nil
+                    }
+                    if let result = resumeImmediately {
+                        cont.resume(with: result)
+                    }
                 }
-                if let result = resumeImmediately {
-                    cont.resume(with: result)
+            } onCancel: {
+                let cancelledWaiter: CheckedContinuation<Void, Error>? = lock.withLock {
+                    spaceWaiters.removeValue(forKey: waiterID)
                 }
+                cancelledWaiter?.resume(throwing: CancellationError())
             }
         }
     }
@@ -269,7 +278,7 @@ private final class RingBufferDiskWriter: @unchecked Sendable {
         lock.withLock {
             producerFinished = true
             writeError = MediaTransportError.cancelled
-            let sw = spaceWaiters
+            let sw = Array(spaceWaiters.values)
             let dw = dataWaiters
             spaceWaiters.removeAll()
             dataWaiters.removeAll()
@@ -290,7 +299,7 @@ private final class RingBufferDiskWriter: @unchecked Sendable {
                     ring[readIndex] = nil
                     readIndex = (readIndex + 1) % capacity
                     count -= 1
-                    let waiters = spaceWaiters
+                    let waiters = Array(spaceWaiters.values)
                     spaceWaiters.removeAll(keepingCapacity: true)
                     for w in waiters { w.resume() }
                     return (item, false)
@@ -319,7 +328,7 @@ private final class RingBufferDiskWriter: @unchecked Sendable {
     private func failWithError(_ error: Error) {
         lock.withLock {
             writeError = error
-            let sw = spaceWaiters
+            let sw = Array(spaceWaiters.values)
             let dw = dataWaiters
             spaceWaiters.removeAll()
             dataWaiters.removeAll()

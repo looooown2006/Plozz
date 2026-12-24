@@ -752,7 +752,7 @@ public struct PanResourceSearchService: Sendable {
         #"(?:提取码|密码|访问码|口令|提取|pwd|code)\s*[:：=]?\s*([A-Za-z0-9]{4,8})"#
     )
     private static let htmlTagRegex = PanRegexBox(#"<[^>]+>"#)
-    private static let htmlHrefRegex = PanRegexBox(#"href\s*=\s*["'](https?://[^"']+)["']"#)
+    private static let htmlAnchorRegex = PanRegexBox(#"<a\b[^>]*\bhref\s*=\s*["'](https?://[^"']+)["'][^>]*>([\s\S]*?)</a>"#)
     private static let tgMessageSplitMarker = "tgme_widget_message_wrap"
     private static let tgDateRegex = PanRegexBox(#"datetime=\"([^\"]+)\""#)
     private static let trailingPunctuation: Set<Character> = [
@@ -1633,12 +1633,11 @@ public struct PanResourceSearchService: Sendable {
             } else {
                 body = block
             }
-            let plain = stripHTML(body)
-            let hrefs = extractHrefs(from: body)
-            let combined = hrefs.isEmpty ? plain : (plain + "\n" + hrefs.joined(separator: "\n"))
-            guard !combined.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+            let expanded = expandAnchorHrefs(in: body)
+            let plain = stripHTML(expanded)
+            guard !plain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
             let blockItems = extractResultsFromPlainText(
-                combined,
+                plain,
                 sourceName: sourceName,
                 query: query,
                 publishedAt: publishedAt,
@@ -1649,13 +1648,11 @@ public struct PanResourceSearchService: Sendable {
         return results
     }
 
-    private static func extractHrefs(from html: String) -> [String] {
+    /// Expands `<a href="URL">label</a>` inline so extraction codes adjacent to the link stay paired.
+    private static func expandAnchorHrefs(in html: String) -> String {
+        guard let regex = htmlAnchorRegex.regex else { return html }
         let range = NSRange(html.startIndex..<html.endIndex, in: html)
-        guard let matches = htmlHrefRegex.regex?.matches(in: html, options: [], range: range) else { return [] }
-        return matches.compactMap { match in
-            guard match.numberOfRanges > 1, let r = Range(match.range(at: 1), in: html) else { return nil }
-            return String(html[r]).replacingOccurrences(of: "&amp;", with: "&")
-        }
+        return regex.stringByReplacingMatches(in: html, options: [], range: range, withTemplate: "$2 $1 ")
     }
 
     /// Extracts all recognized cloud-drive / magnet share links & extraction codes from plain text.

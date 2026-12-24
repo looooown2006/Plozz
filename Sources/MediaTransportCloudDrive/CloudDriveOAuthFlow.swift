@@ -62,6 +62,9 @@ public enum CloudDriveCookieAuthHelper {
             normalizedCookie = dict.keys.sorted().map { "\($0)=\(dict[$0] ?? "")" }.joined(separator: "; ")
         }
         var headers = additionalHeaders
+        for existingKey in Array(headers.keys) where existingKey.caseInsensitiveCompare("Cookie") == .orderedSame {
+            headers.removeValue(forKey: existingKey)
+        }
         headers["Cookie"] = normalizedCookie
         if provider == .quarkPan {
             if headers["Referer"]?.isEmpty != false {
@@ -361,9 +364,12 @@ public struct CloudDriveOAuthClient: Sendable {
     }
 
     private func keepAliveBaiduCookieSession(_ currentTokens: CloudDriveTokens) async throws -> CloudDriveTokens {
+        let rawHeaderCookie = currentTokens.extraHeaders.first(where: {
+            $0.key.caseInsensitiveCompare("Cookie") == .orderedSame && !$0.value.isEmpty
+        })?.value
         var request = URLRequest(url: URL(string: "https://pan.baidu.com/api/loginStatus?clienttype=0&app_id=250528&web=1&channel=chunlei")!)
         request.timeoutInterval = 15
-        request.setValue(currentTokens.extraHeaders["Cookie"] ?? currentTokens.accessToken, forHTTPHeaderField: "Cookie")
+        request.setValue(rawHeaderCookie ?? currentTokens.accessToken, forHTTPHeaderField: "Cookie")
         request.setValue(BaiduPanClient.webBrowserUserAgent, forHTTPHeaderField: "User-Agent")
         request.setValue(BaiduPanClient.defaultReferer, forHTTPHeaderField: "Referer")
         let (json, response) = try await CloudDriveHTTPExecutor.performJSON(request: request, session: session, providerName: "Baidu Pan Session", retryPolicy: retryPolicy)
@@ -371,10 +377,8 @@ public struct CloudDriveOAuthClient: Sendable {
         guard (json["errno"] as? NSNumber)?.intValue == 0, info["uk"] != nil || info["username"] != nil else {
             throw MediaTransportError.authentication(reason: "百度网盘登录状态已过期，请重新一键登录")
         }
-        var headers = currentTokens.extraHeaders
-        let cookieSource = (headers["Cookie"]?.isEmpty == false)
-            ? (headers["Cookie"] ?? "")
-            : (currentTokens.accessToken.uppercased().contains("BDUSS=") ? currentTokens.accessToken : "")
+        let cookieSource = rawHeaderCookie
+            ?? (currentTokens.accessToken.uppercased().contains("BDUSS=") ? currentTokens.accessToken : "")
         var cookies = CloudDriveCookieAuthHelper.parseCookieDictionary(cookieSource)
         if let http = response as? HTTPURLResponse,
            let responseURL = http.url,
