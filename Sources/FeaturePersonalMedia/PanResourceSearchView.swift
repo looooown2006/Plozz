@@ -1085,6 +1085,7 @@ private struct PanPlaybackPresentation: Identifiable {
 // MARK: - Result Row
 
 private struct PanResourceResultRow: View {
+    @Environment(\.themePalette) private var palette
     let item: PanSearchResultItem
     let isProviderConnected: Bool
     let liveness: PanResourceLiveness

@@ -3,12 +3,12 @@ import CoreModels
 import MediaTransportCore
 
 /// Coalesces rotating-token refreshes across filesystem instances for one account.
-internal actor CloudDriveRefreshCoordinator {
-    static let shared = CloudDriveRefreshCoordinator()
+public actor CloudDriveRefreshCoordinator {
+    public static let shared = CloudDriveRefreshCoordinator()
 
     private var inFlightTasks: [String: Task<CloudDriveTokens, Error>] = [:]
 
-    func refresh(
+    public func refresh(
         accountID: String,
         provider: CloudDriveProvider,
         store: CloudDriveAccountStore,
