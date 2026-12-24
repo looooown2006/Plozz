@@ -127,7 +127,7 @@ def check_swift_patterns() -> list[str]:
 
 def run_step(label: str, cmd: list[str], env: dict[str, str] | None = None) -> bool:
     print(f"==> {label}")
-    res = subprocess.run(cmd, cwd=ROOT, env=env)
+    res = subprocess.run(cmd, cwd=ROOT, env=env, encoding="utf-8")
     if res.returncode != 0:
         print(f"[FAIL] {label} (exit {res.returncode})")
         return False
@@ -138,6 +138,8 @@ def run_step(label: str, cmd: list[str], env: dict[str, str] | None = None) -> b
 def main() -> int:
     ok = True
     env = os.environ.copy()
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
 
     # 1. Real arch-guard.py using parsed Package.swift graph
     dump = build_package_dump_json()
@@ -151,9 +153,9 @@ def main() -> int:
         Path(dump_path).unlink(missing_ok=True)
 
     # 2. Test hygiene & Python guard tests
-    ok &= run_step("test-hygiene", [sys.executable, "tools/test-hygiene.py"])
-    ok &= run_step("ui-state-guard unittest", [sys.executable, "-m", "unittest", "discover", "-s", "tools/tests", "-p", "test_ui_state_guard.py"])
-    ok &= run_step("git diff --check", ["git", "diff", "--check"])
+    ok &= run_step("test-hygiene", [sys.executable, "tools/test-hygiene.py"], env=env)
+    ok &= run_step("ui-state-guard unittest", [sys.executable, "-m", "unittest", "discover", "-s", "tools/tests", "-p", "test_ui_state_guard.py"], env=env)
+    ok &= run_step("git diff --check", ["git", "diff", "--check"], env=env)
 
     # 3. Static Swift checks
     print("==> static Swift checks")

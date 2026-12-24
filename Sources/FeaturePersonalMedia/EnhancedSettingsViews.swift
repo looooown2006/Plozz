@@ -1,4 +1,5 @@
 import SwiftUI
+import CoreUI
 import FeatureAppleAI
 import FeatureDanmaku
 import MediaTransportLocal
@@ -1015,9 +1016,7 @@ public struct LocalLibraryManagerView: View {
                                 manualTMDBID = file.manualTMDBID ?? ""
                                 editingUnmatched = file
                             }
-                            .buttonStyle(.borderedProminent)
-                            .tint(PersonalMediaButtonTheme.primaryBlue)
-                            .foregroundStyle(.white)
+                            .plozzActionButton()
                             #if !os(tvOS)
                             .controlSize(.small)
                             #endif

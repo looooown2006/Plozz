@@ -795,7 +795,6 @@ public final class CloudDriveRangeByteSource: MediaTransportByteSource, @uncheck
             let newTask = Task<CloudDriveDownloadDescriptor, Error> {
                 let refreshed = try await refreshFn()
                 var stalePrefetches: [Task<Void, Never>] = []
-                var sourceChangedError: MediaTransportError?
                 self.stateLock.withLock {
                     guard !self.state.isClosed else { return }
                     let sizeChanged = self.byteSize > 0 && refreshed.byteSize > 0 && refreshed.byteSize != self.byteSize
@@ -811,13 +810,9 @@ public final class CloudDriveRangeByteSource: MediaTransportByteSource, @uncheck
                         self.state.cache.removeAll()
                         stalePrefetches = self.state.prefetchTasks.values.map(\.task)
                         self.state.prefetchTasks.removeAll()
-                        sourceChangedError = MediaTransportError.sourceChanged(reason: "remote file changed during descriptor refresh")
                     }
                 }
                 stalePrefetches.forEach { $0.cancel() }
-                if let sourceChangedError {
-                    throw sourceChangedError
-                }
                 return refreshed
             }
             state.inFlightRefreshTask = newTask
@@ -986,6 +981,9 @@ public final class CloudDriveRangeByteSource: MediaTransportByteSource, @uncheck
                 return Int64(String(parts[1]).trimmingCharacters(in: .whitespaces))
             }
             if let totalFromHeader, byteSize > 0, totalFromHeader != byteSize {
+                if totalFromHeader < byteSize {
+                    throw MediaTransportError.protocolViolation(reason: "HTTP 416 reported premature end at \(totalFromHeader), expected \(byteSize)")
+                }
                 throw MediaTransportError.sourceChanged(reason: "remote size changed from \(byteSize) to \(totalFromHeader)")
             }
             if let totalFromHeader, start >= totalFromHeader {

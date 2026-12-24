@@ -817,7 +817,7 @@ public struct DanmakuOverlayView: View {
         }
         .onChange(of: store.settings.isOverlayActive) { _, active in
             if !active {
-                coordinator.clearCachedBuffers()
+                coord.clearCachedBuffers()
             }
         }
     }

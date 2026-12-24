@@ -888,7 +888,7 @@ private struct QuarkQuotaBannerSection: View {
                 }
 
                 ProgressView(value: info.usedRatio)
-                    .tint(info.isVIP ? .orange : .blue)
+                    .tint(info.isVIP ? .orange : ThemePalette.brandBlue)
 
                 HStack {
                     Text("已用 \(ByteCountFormatter.string(fromByteCount: info.usedCapacityBytes, countStyle: .file))")

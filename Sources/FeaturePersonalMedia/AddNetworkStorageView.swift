@@ -1,4 +1,5 @@
 import SwiftUI
+import CoreUI
 import UniformTypeIdentifiers
 import MediaTransportCore
 import MediaTransportCloudDrive
@@ -183,7 +184,7 @@ public struct AddNetworkStorageView: View {
             HStack {
                 Image(systemName: "cloud.bolt.fill")
                     .font(.title2)
-                    .foregroundStyle(.blue)
+                    .foregroundStyle(ThemePalette.brandBlue)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("夸克网盘")
                         .font(.headline)
@@ -197,8 +198,8 @@ public struct AddNetworkStorageView: View {
                         .font(.caption.weight(.semibold))
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3)
-                        .background(Color.blue.opacity(0.14), in: Capsule())
-                        .foregroundStyle(.blue)
+                        .background(ThemePalette.brandBlue.opacity(0.14), in: Capsule())
+                        .foregroundStyle(ThemePalette.brandBlue)
                 }
             }
 
@@ -209,9 +210,7 @@ public struct AddNetworkStorageView: View {
                     Label("一键登录", systemImage: "bolt.fill")
                         .font(.caption.weight(.semibold))
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(PersonalMediaButtonTheme.primaryBlue)
-                .foregroundStyle(.white)
+                .plozzActionButton()
 
                 Button {
                     showingQuarkShareImport = true
@@ -427,9 +426,7 @@ public struct CloudDriveSignInSheet: View {
                         }
                         .padding(.vertical, 4)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(PersonalMediaButtonTheme.primaryBlue)
-                    .foregroundStyle(.white)
+                    .plozzActionButton()
                 } header: {
                     Text("免配置快捷登录（推荐）")
                 } footer: {
@@ -480,9 +477,7 @@ public struct CloudDriveSignInSheet: View {
                         }
                         .padding(.vertical, 4)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(PersonalMediaButtonTheme.primaryBlue)
-                    .foregroundStyle(.white)
+                    .plozzActionButton()
                     .disabled(isSubmitting)
                 }
             }

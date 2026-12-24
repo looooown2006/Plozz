@@ -1,4 +1,5 @@
 import SwiftUI
+import CoreUI
 import MediaTransportCore
 import MediaTransportCloudDrive
 import Network
@@ -302,9 +303,7 @@ public struct PlozzLiveDebugSheet: View {
                                     copy(lanLogsURL)
                                     copyToast = "已复制调试地址"
                                 }
-                                .buttonStyle(.borderedProminent)
-                                .tint(PersonalMediaButtonTheme.primaryBlue)
-                                .foregroundStyle(.white)
+                                .plozzActionButton()
 
                                 Button("写入测试日志") {
                                     plozzDebugLog("调试", "手机端手动连通性测试", meta: ["ip": server.ipAddress])
@@ -366,9 +365,7 @@ public struct PlozzLiveDebugSheet: View {
                                 copyToast = "已复制全部脱敏日志"
                             }
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(PersonalMediaButtonTheme.primaryBlue)
-                        .foregroundStyle(.white)
+                        .plozzActionButton()
 
                         Button("清空", role: .destructive) {
                             Task {

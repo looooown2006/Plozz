@@ -1,4 +1,5 @@
 import SwiftUI
+import CoreUI
 #if canImport(Translation) && os(iOS)
 import Translation
 #endif
@@ -44,16 +45,11 @@ public struct AISubtitleSettingsView: View {
         HStack(spacing: 14) {
             ZStack {
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(
-                        LinearGradient(
-                            colors: [.blue.opacity(0.25), .purple.opacity(0.25), .orange.opacity(0.25)],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        )
-                    )
+                    .fill(ThemePalette.brandBlue.opacity(0.18))
                     .frame(width: 48, height: 48)
-                Text("AI")
-                    .font(.headline.bold())
+                Image(systemName: "captions.bubble.fill")
+                    .font(.title2)
+                    .foregroundStyle(ThemePalette.brandBlue)
             }
             VStack(alignment: .leading, spacing: 4) {
                 Text("AI 字幕")
@@ -65,7 +61,7 @@ public struct AISubtitleSettingsView: View {
             Spacer(minLength: 0)
         }
         .padding(16)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 
     private var translationSection: some View {
@@ -103,7 +99,7 @@ public struct AISubtitleSettingsView: View {
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
         }
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 
     private var displayStyleSection: some View {
@@ -140,7 +136,7 @@ public struct AISubtitleSettingsView: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
         }
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 
     private var processingSection: some View {
@@ -179,7 +175,7 @@ public struct AISubtitleSettingsView: View {
                 .padding(.vertical, 12)
             }
         }
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 
     private var timingSyncSection: some View {
@@ -216,7 +212,7 @@ public struct AISubtitleSettingsView: View {
             #endif
         }
         .padding(16)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 
     private var modelsGridSection: some View {

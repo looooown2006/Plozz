@@ -772,9 +772,19 @@ public final class MediaFilenameParser: @unchecked Sendable {
             working = String(working[range.upperBound...])
         }
         let workingLen = working.utf16.count
-        if let cut = Self.titleCutRegex.firstMatch(in: working, utf16Length: workingLen, mask: mask),
-           let range = Range(cut.range, in: working),
-           range.lowerBound > working.startIndex {
+        let cutMatch: NSTextCheckingResult? = {
+            let allMatches = Self.titleCutRegex.regex.matches(
+                in: working,
+                options: [],
+                range: NSRange(location: 0, length: workingLen)
+            )
+            return allMatches.first { match in
+                guard let range = Range(match.range, in: working) else { return false }
+                return range.lowerBound > working.startIndex
+            }
+        }()
+        if let cut = cutMatch,
+           let range = Range(cut.range, in: working) {
             working = String(working[..<range.lowerBound])
         } else if (mask & HintBit.bracket) != 0,
                   let animeCut = Self.animeHyphenEpisode.firstMatch(in: working, utf16Length: workingLen, mask: mask),

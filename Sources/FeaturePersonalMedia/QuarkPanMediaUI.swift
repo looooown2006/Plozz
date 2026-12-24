@@ -1,4 +1,5 @@
 import SwiftUI
+import CoreUI
 import MediaTransportCore
 import MediaTransportCloudDrive
 import MediaTransportLocal
@@ -137,9 +138,7 @@ public struct QuarkPanSignInSheet: View {
                 }
                 .padding(.vertical, 4)
             }
-            .buttonStyle(.borderedProminent)
-            .tint(PersonalMediaButtonTheme.primaryBlue)
-            .foregroundStyle(.white)
+            .plozzActionButton()
         } header: {
             Text("内置网页快捷登录（推荐）")
         } footer: {
@@ -198,9 +197,7 @@ public struct QuarkPanSignInSheet: View {
                         Button("跳转夸克 App") {
                             openURL(url)
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(PersonalMediaButtonTheme.primaryBlue)
-                        .foregroundStyle(.white)
+                        .plozzActionButton()
 
                         Button("复制链接") {
                             UIPasteboard.general.string = url.absoluteString

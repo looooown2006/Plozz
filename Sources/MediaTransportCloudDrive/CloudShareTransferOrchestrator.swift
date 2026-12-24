@@ -305,8 +305,6 @@ public struct CloudShareTransferOrchestrator: Sendable {
             throw MediaTransportError.transport(code: 500)
         }
 
-        let activeTokens = (await accountStore.tokens(for: savedAccount.id)) ?? tokens
-
         switch provider {
         case .quarkPan:
             plozzDebugLog("转存", "扫描夸克可播文件")
@@ -329,14 +327,17 @@ public struct CloudShareTransferOrchestrator: Sendable {
                 // Fallback: only resolve directly by FID if `selectedQuarkItems` confirms a non-folder media file.
                 if let fid = savedFileIDs.first, !fid.isEmpty,
                    let matchingFile = selectedQuarkItems?.first(where: { !$0.isDirectory && Self.isPlayableMediaFile($0.fileName) }) {
-                    let desc = try await quarkClient.resolveDownloadByFID(fid: fid, tokens: activeTokens)
+                    let (desc, resolvedTokens) = try await withAutoRefresh(for: savedAccount) { refreshedTokens in
+                        let desc = try await quarkClient.resolveDownloadByFID(fid: fid, tokens: refreshedTokens)
+                        return (desc, refreshedTokens)
+                    }
                     let media = buildPlayableMedia(
                         entryName: matchingFile.fileName,
                         relativePath: cleanDest.isEmpty ? matchingFile.fileName : "\(cleanDest)/\(matchingFile.fileName)",
                         stableFileID: fid,
                         descriptor: desc,
                         account: savedAccount,
-                        tokens: activeTokens,
+                        tokens: resolvedTokens,
                         savedFolderPath: folderPath
                     )
                     return CloudShareInstantPlayOutcome(saveOutcome: saveOutcome, primaryMedia: media, playlist: [media])
@@ -345,36 +346,42 @@ public struct CloudShareTransferOrchestrator: Sendable {
             }
 
             plozzDebugLog("转存", "解析夸克播放地址", meta: ["file": firstEntry.name])
-            let primaryDesc = try await resolveEntryDescriptor(
-                entry: firstEntry,
-                client: quarkClient,
-                rootPath: savedAccount.rootPath,
-                tokens: activeTokens
-            )
+            let (primaryDesc, resolvedTokens) = try await withAutoRefresh(for: savedAccount) { refreshedTokens in
+                let desc = try await resolveEntryDescriptor(
+                    entry: firstEntry,
+                    client: quarkClient,
+                    rootPath: savedAccount.rootPath,
+                    tokens: refreshedTokens
+                )
+                return (desc, refreshedTokens)
+            }
             let primaryMedia = buildPlayableMedia(
                 entryName: firstEntry.name,
                 relativePath: firstEntry.relativePath,
                 stableFileID: firstEntry.stableFileID,
                 descriptor: primaryDesc,
                 account: savedAccount,
-                tokens: activeTokens,
+                tokens: resolvedTokens,
                 savedFolderPath: folderPath
             )
             var playlist: [CloudSharePlayableMedia] = [primaryMedia]
             for sibling in prioritized.dropFirst().prefix(5) {
-                if let siblingDesc = try? await resolveEntryDescriptor(
-                    entry: sibling,
-                    client: quarkClient,
-                    rootPath: savedAccount.rootPath,
-                    tokens: activeTokens
-                ) {
+                if let (siblingDesc, siblingTokens) = try? await withAutoRefresh(for: savedAccount, operation: { refreshedTokens in
+                    let desc = try await resolveEntryDescriptor(
+                        entry: sibling,
+                        client: quarkClient,
+                        rootPath: savedAccount.rootPath,
+                        tokens: refreshedTokens
+                    )
+                    return (desc, refreshedTokens)
+                }) {
                     playlist.append(buildPlayableMedia(
                         entryName: sibling.name,
                         relativePath: sibling.relativePath,
                         stableFileID: sibling.stableFileID,
                         descriptor: siblingDesc,
                         account: savedAccount,
-                        tokens: activeTokens,
+                        tokens: siblingTokens,
                         savedFolderPath: folderPath
                     ))
                 }
@@ -406,11 +413,14 @@ public struct CloudShareTransferOrchestrator: Sendable {
                 plozzDebugLog("播放", level: "error", "百度转存目录未发现可播视频", meta: ["folder": cleanDest])
                 throw MediaTransportError.protocolViolation(reason: "转存成功但目录内未找到可播放视频文件")
             }
-            let primaryDesc = try await baiduClient.resolveDownload(
-                relativePath: firstEntry.relativePath,
-                rootPath: savedAccount.rootPath,
-                tokens: activeTokens
-            )
+            let (primaryDesc, resolvedTokens) = try await withAutoRefresh(for: savedAccount) { refreshedTokens in
+                let desc = try await baiduClient.resolveDownload(
+                    relativePath: firstEntry.relativePath,
+                    rootPath: savedAccount.rootPath,
+                    tokens: refreshedTokens
+                )
+                return (desc, refreshedTokens)
+            }
             plozzDebugLog("播放", "百度直链解析完成", meta: ["file": firstEntry.name])
             let primaryMedia = buildPlayableMedia(
                 entryName: firstEntry.name,
@@ -418,7 +428,7 @@ public struct CloudShareTransferOrchestrator: Sendable {
                 stableFileID: firstEntry.stableFileID,
                 descriptor: primaryDesc,
                 account: savedAccount,
-                tokens: activeTokens,
+                tokens: resolvedTokens,
                 savedFolderPath: folderPath
             )
             return CloudShareInstantPlayOutcome(

@@ -1,4 +1,5 @@
 import SwiftUI
+import CoreUI
 import MediaTransportCore
 import MediaTransportCloudDrive
 #if os(iOS)
@@ -15,6 +16,7 @@ public struct PanResourceSearchView: View {
     @State private var queryText: String
     @State private var preferences = PanSearchPreferences()
     @State private var connectedAccounts: [CloudDriveAccount] = []
+    @State private var activeAccountsByProvider: [CloudDriveProvider: CloudDriveAccount] = [:]
     @State private var selectedCloudFilter: PanResourceCloudKind?
     @State private var onlyLoggedInProviders = false
     @State private var sortMode: PanSearchSortMode = .smart
@@ -94,7 +96,7 @@ public struct PanResourceSearchView: View {
                     }
                 }
                 .onReceive(NotificationCenter.default.publisher(for: .plozzCloudAccountsDidChange)) { _ in
-                    Task { connectedAccounts = await CloudDriveAccountStore.shared.accounts() }
+                    Task { await reloadConnectedAccounts() }
                 }
                 .onDisappear {
                     guard !showingAddStorage,
@@ -166,7 +168,7 @@ public struct PanResourceSearchView: View {
                 }
             }
             .sheet(isPresented: $showingAddStorage, onDismiss: {
-                Task { connectedAccounts = await CloudDriveAccountStore.shared.accounts() }
+                Task { await reloadConnectedAccounts() }
             }) {
                 NavigationStack {
                     AddNetworkStorageView(
@@ -368,9 +370,7 @@ public struct PanResourceSearchView: View {
                         .fontWeight(.semibold)
                 }
             }
-            .buttonStyle(.borderedProminent)
-            .tint(PersonalMediaButtonTheme.primaryBlue)
-            .foregroundStyle(.white)
+            .plozzActionButton()
             .disabled(!isSearching && queryText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
         .padding(.horizontal, 14)
@@ -431,9 +431,7 @@ public struct PanResourceSearchView: View {
                                     playlist: lastSavedPlaylist
                                 )
                             }
-                            .buttonStyle(.borderedProminent)
-                            .tint(PersonalMediaButtonTheme.primaryBlue)
-                            .foregroundStyle(.white)
+                            .plozzActionButton()
                             .controlSize(.small)
                         }
                     }
@@ -490,9 +488,7 @@ public struct PanResourceSearchView: View {
                                 Label(isTestingSources ? "正在测试所有源…" : "一键测全所有源", systemImage: "stethoscope")
                                     .font(.subheadline.weight(.semibold))
                             }
-                            .buttonStyle(.borderedProminent)
-                            .tint(PersonalMediaButtonTheme.primaryBlue)
-                            .foregroundStyle(.white)
+                            .plozzActionButton()
                             .disabled(isTestingSources)
                         }
                         .padding(.vertical, 8)
@@ -692,6 +688,22 @@ public struct PanResourceSearchView: View {
         async let loadedAccounts = CloudDriveAccountStore.shared.accounts()
         preferences = await loadedPrefs
         connectedAccounts = await loadedAccounts
+        await refreshActiveAccounts()
+    }
+
+    private func reloadConnectedAccounts() async {
+        connectedAccounts = await CloudDriveAccountStore.shared.accounts()
+        await refreshActiveAccounts()
+    }
+
+    private func refreshActiveAccounts() async {
+        var active: [CloudDriveProvider: CloudDriveAccount] = [:]
+        for provider in Set(connectedAccounts.map(\.provider)) {
+            if let account = await CloudDriveAccountStore.shared.activeAccount(for: provider) {
+                active[provider] = account
+            }
+        }
+        activeAccountsByProvider = active
     }
 
     private func startSearch(forceRefresh: Bool = false) {
@@ -727,6 +739,7 @@ public struct PanResourceSearchView: View {
         guard !Task.isCancelled, searchGeneration == generation else { return }
         preferences = loaded
         connectedAccounts = accounts
+        await refreshActiveAccounts()
         for await update in searchService.searchStream(
             query: trimmed, sources: loaded.sources,
             loggedInProviders: Set(accounts.map(\.provider)),
@@ -984,7 +997,8 @@ public struct PanResourceSearchView: View {
     }
 
     private func preferredAccount(for item: PanSearchResultItem) -> CloudDriveAccount? {
-        matchingAccounts(for: item).first
+        guard let provider = item.provider else { return nil }
+        return activeAccountsByProvider[provider] ?? matchingAccounts(for: item).first
     }
 
     private func isConnected(_ item: PanSearchResultItem) -> Bool {
@@ -1175,9 +1189,7 @@ private struct PanResourceResultRow: View {
                     Label("转存并播放", systemImage: "play.fill")
                         .font(.caption.weight(.semibold))
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(PersonalMediaButtonTheme.primaryBlue)
-                .foregroundStyle(.white)
+                .plozzActionButton()
                 .controlSize(.small)
                 .disabled(isTransferLocked)
 
@@ -1209,9 +1221,7 @@ private struct PanResourceResultRow: View {
                     Label("打开链接", systemImage: "arrow.up.right.square")
                         .font(.caption.weight(.semibold))
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(PersonalMediaButtonTheme.primaryBlue)
-                .foregroundStyle(.white)
+                .plozzActionButton()
                 .controlSize(.small)
 
                 Button {

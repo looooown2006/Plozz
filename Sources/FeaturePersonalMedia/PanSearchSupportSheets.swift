@@ -1,4 +1,5 @@
 import SwiftUI
+import CoreUI
 import MediaTransportCore
 import MediaTransportCloudDrive
 
@@ -215,9 +216,7 @@ public struct CloudFolderPickerSheet: View {
                     .frame(maxWidth: .infinity)
                     .fontWeight(.semibold)
             }
-            .buttonStyle(.borderedProminent)
-            .tint(PersonalMediaButtonTheme.primaryBlue)
-            .foregroundStyle(.white)
+            .plozzActionButton()
             .disabled(selectedAccount == nil)
         }
         .padding(.horizontal, 16)
@@ -456,9 +455,7 @@ public struct PanSearchSettingsSheet: View {
             } label: {
                 Label(isTestingAll ? "测试中…" : "一键全测所有源", systemImage: "stethoscope")
             }
-            .buttonStyle(.borderedProminent)
-            .tint(PersonalMediaButtonTheme.primaryBlue)
-            .foregroundStyle(.white)
+            .plozzActionButton()
             .disabled(isTestingAll || testingSourceID != nil || prefs.sources.isEmpty)
 
             Button("一键关闭超时/失效源") {

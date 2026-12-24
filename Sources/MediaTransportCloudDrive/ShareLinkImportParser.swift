@@ -103,9 +103,16 @@ public enum ShareLinkImportParser {
             guard let url = URL(string: rawURL), seenURLs.insert(url.absoluteString).inserted else {
                 continue
             }
-            // Prefer extraction code appearing near this URL if multiple links exist.
+            // Restrict code lookup to text before next link. This prevents one link's code
+            // from leaking across adjacent links while still accepting inline `URL 提取码: xxxx`.
             let tailStart = swiftRange.upperBound
-            let tailEnd = trimmed.index(tailStart, offsetBy: min(48, trimmed.distance(from: tailStart, to: trimmed.endIndex)))
+            let nextLinkStart = matches.drop(while: { $0.range.location != match.range.location }).dropFirst().first?.range.location
+            let tailEnd: String.Index
+            if let nextLinkStart, let nextIndex = String.Index(utf16Offset: nextLinkStart, in: trimmed) {
+                tailEnd = nextIndex
+            } else {
+                tailEnd = trimmed.endIndex
+            }
             let localCode = extractCodeFromText(String(trimmed[tailStart..<tailEnd])) ?? (matches.count == 1 ? globalCode : nil)
 
             if let parsed = classify(url: url, originalInput: trimmed, fallbackExtractionCode: localCode) {
@@ -293,11 +300,7 @@ public enum ShareLinkImportParser {
     ) -> ParsedShareLinkConfig {
         var shareID = extractSegmentAfter("/s/", in: comps.path)
         if shareID == nil, let surl = queryValue("surl", in: comps), !surl.isEmpty {
-            if comps.path == "/share/init" {
-                shareID = (surl.count == 23 && surl.hasPrefix("1")) ? surl : "1\(surl)"
-            } else {
-                shareID = surl.hasPrefix("1") ? surl : "1\(surl)"
-            }
+            shareID = surl.hasPrefix("1") ? surl : "1\(surl)"
         }
         let code = queryValue("pwd", in: comps) ?? fallbackCode
 

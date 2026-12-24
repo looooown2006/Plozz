@@ -1,4 +1,5 @@
 import SwiftUI
+import CoreUI
 import MediaTransportCore
 import MediaTransportCloudDrive
 import MediaTransportLocal
@@ -240,17 +241,13 @@ public struct PersonalMediaHomeDashboardView: View {
                             Label("全网搜盘", systemImage: "sparkle.magnifyingglass")
                                 .font(.subheadline.weight(.semibold))
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(PersonalMediaButtonTheme.primaryBlue)
-                        .foregroundStyle(.white)
+                        .plozzActionButton()
 
                         Button(action: onAddServer) {
                             Label("添加来源", systemImage: "plus")
                                 .font(.subheadline.weight(.semibold))
                         }
-                        .buttonStyle(.bordered)
-                        .tint(.white)
-                        .foregroundStyle(.white)
+                        .plozzActionButton(role: .secondary)
                     }
                 }
             }
@@ -266,9 +263,7 @@ public struct PersonalMediaHomeDashboardView: View {
                 Label(playTitle, systemImage: "play.fill")
                     .font(.subheadline.weight(.semibold))
             }
-            .buttonStyle(.borderedProminent)
-            .tint(.white)
-            .foregroundStyle(.black)
+            .plozzActionButton()
 
             Button {
                 showingPanSearch = true
@@ -276,9 +271,7 @@ public struct PersonalMediaHomeDashboardView: View {
                 Label("全网搜盘", systemImage: "sparkle.magnifyingglass")
                     .font(.subheadline.weight(.semibold))
             }
-            .buttonStyle(.bordered)
-            .tint(.white)
-            .foregroundStyle(.white)
+            .plozzActionButton(role: .secondary)
         }
     }
 

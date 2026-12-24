@@ -65,6 +65,9 @@ public final class CloudMediaLoopbackProxy {
     }
 
     nonisolated private static func awaitReady(_ listener: NWListener, timeout: TimeInterval) async throws -> UInt16 {
+        if let port = listener.port, port.rawValue > 0 {
+            return port.rawValue
+        }
         try await withCheckedThrowingContinuation { continuation in
             let gate = ListenerReadyGate(continuation)
             listener.stateUpdateHandler = { state in
@@ -122,9 +125,14 @@ public final class CloudMediaLoopbackProxy {
         let method = String(parts[0])
         let path = String(parts[1].split(separator: "?", maxSplits: 1).first ?? "")
         let pathParts = path.split(separator: "/")
+        guard pathParts.count >= 3, pathParts[0] == "media" else {
+            sendSimple(connection, status: 404, reason: "Not Found")
+            return
+        }
         let routeToken = String(pathParts[1])
-        guard pathParts.count >= 3, pathParts[0] == "media", let route = routes.get(routeToken) else {
-            sendSimple(connection, status: 404, reason: "Not Found"); return
+        guard let route = routes.get(routeToken) else {
+            sendSimple(connection, status: 404, reason: "Not Found")
+            return
         }
         var range: String?
         for line in lines.dropFirst() {

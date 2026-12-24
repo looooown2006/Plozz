@@ -1,5 +1,7 @@
 import Foundation
 import SwiftUI
+import CoreUI
+import CoreUI
 
 // MARK: - N067: DanmakuQuickPanelView
 
@@ -281,9 +283,7 @@ public struct DanmakuQuickPanelView: View {
             Button("发送本地弹幕") {
                 submitLocalComment()
             }
-            .buttonStyle(.borderedProminent)
-            .tint(.blue)
-            .foregroundStyle(.white)
+            .plozzActionButton()
             .disabled(composeText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
     }

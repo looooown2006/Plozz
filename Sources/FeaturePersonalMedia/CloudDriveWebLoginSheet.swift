@@ -1,4 +1,5 @@
 import SwiftUI
+import CoreUI
 import MediaTransportCore
 import MediaTransportCloudDrive
 #if os(iOS) && canImport(WebKit)
@@ -50,9 +51,10 @@ public struct CloudDriveWebLoginProfile: Sendable {
     }
 }
 
-/// High-contrast primary button fill that stays readable regardless of Plozz's white accent in dark theme.
+/// Primary brand blue re-exported from `ThemePalette.brandBlue` for use in FeaturePersonalMedia buttons.
+/// Uses Plozz's official brand color (#00A4DC) rather than a local approximate.
 public enum PersonalMediaButtonTheme {
-    public static let primaryBlue = Color(red: 0.14, green: 0.48, blue: 0.98)
+    public static let primaryBlue = ThemePalette.brandBlue
 }
 
 #if os(iOS) && canImport(WebKit)

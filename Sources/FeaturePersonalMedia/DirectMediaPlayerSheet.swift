@@ -1,4 +1,5 @@
 import SwiftUI
+import CoreUI
 import AVFoundation
 import UniformTypeIdentifiers
 import FeatureDanmaku
@@ -1141,9 +1142,7 @@ public struct DirectMediaPlayerSheet: View {
             Button("重试播放") {
                 controller.retryCurrentItem()
             }
-            .buttonStyle(.borderedProminent)
-            .tint(PersonalMediaButtonTheme.primaryBlue)
-            .foregroundStyle(.white)
+            .plozzActionButton()
             if (currentItem.cloudProvider == "quark_pan" || currentItem.sourceKind == "quark_pan"),
                currentItem.cloudFileID != nil,
                currentItem.cloudAccountID != nil {
@@ -1186,7 +1185,7 @@ public struct DirectMediaPlayerSheet: View {
                 .font(.caption.weight(.bold))
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
-                .background(PersonalMediaButtonTheme.primaryBlue, in: Capsule())
+                .background(ThemePalette.brandBlue, in: Capsule())
                 .foregroundStyle(.white)
             }
             .padding(.horizontal, 14)
@@ -1304,7 +1303,7 @@ private struct DirectPlayerQuickSettingsSheet: View {
                                 .font(.subheadline.weight(.semibold))
                                 .padding(.horizontal, 12)
                                 .padding(.vertical, 6)
-                                .background(selected ? PersonalMediaButtonTheme.primaryBlue : Color.secondary.opacity(0.15), in: Capsule())
+                                .background(selected ? ThemePalette.brandBlue : Color.secondary.opacity(0.15), in: Capsule())
                                 .foregroundStyle(selected ? .white : .primary)
                         }
                         .buttonStyle(.plain)
