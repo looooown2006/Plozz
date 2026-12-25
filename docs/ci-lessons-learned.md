@@ -94,10 +94,13 @@
   - `a01b5f3` (`49246464229`)：Keychain 在未签名 iOS Simulator 返回 `NSOSStatusErrorDomain Code=-34018`（需模拟器 fallback）；`QuarkPan` 明文 HTTP 转码地址未拒绝。
   - `a0e0a20` (`49259257554`)：Loopback 代理 `127.0.0.1` 返回 `-1005`（socket flush / 状态竞态）。
   - `484de56` (`50604490323`)：`MediaFilenameParser` `"1917 2019"` 年份识别失败、`ShareLinkImportParser` 多链接提取码串码 & 百度 `surl` 前导 `1` 重复、`CloudDriveRangeByteSource` `sourceChanged` 误判。
+  - `307d450` (`51817327016`)：全仓 0 编译错误、`66/70` 通过，仅 2 个测试失败：① `MediaFilenameParser` 年份正则消费了分隔符 `.` 导致 `"1917.2019"` 漏匹配第二个年份（改为零宽断言 `(?:(?<=[\s._\-\(\[])|^)...(?=$|[\s._\-\)\]])`）；② `LoopbackTestUpstreamServer.respond` 未剥离 query string（`/movie.mp4?x-oss-signature=sig123` 命中 404）且未模拟 `bytes=0-0` 返回 `206 Content-Range: bytes 0-0/10`。
   - `cd209b5` / `ae5524c`：ICU raw regex `#"..."#` 内双重转义、AB Loop `maxRepeats` 第二次触发边界、快捷操作数量变更、性能基准阈值抖动。
 - **铁律**：
   - `NWListener` 必须先设 `stateUpdateHandler` 和 `newConnectionHandler`，再调用 `start(queue:)`。
   - Raw string regex `#"..."#` 内只用单反斜杠 `\d` / `\s` / `\w`，禁止 `\\d`。
+  - 可能相邻重复匹配的正则（如年份 `1917.2019`）必须使用零宽断言边界，禁止消费分隔符。
+  - 模拟 HTTP 服务解析 request-target 时必须先剥离 `?query` 再匹配路径。
   - 分享链接 / HTML 正文解析禁止全局跨链接回退提取码，必须按链接边界隔离。
   - 敏感请求头（Cookie / Authorization）在 HTTP 降级或跨域名重定向时必须剥离（大小写不敏感）。
 

@@ -474,7 +474,8 @@ private final class LoopbackTestUpstreamServer: @unchecked Sendable {
     private func respond(_ rawHeader: String, on conn: NWConnection) {
         let lines = rawHeader.components(separatedBy: "\r\n")
         let first = lines.first?.split(separator: " ") ?? []
-        let path = first.count >= 2 ? String(first[1]) : "/"
+        let rawTarget = first.count >= 2 ? String(first[1]) : "/"
+        let path = rawTarget.split(separator: "?", maxSplits: 1).first.map(String.init) ?? "/"
         var headers: [String: String] = [:]
         for line in lines.dropFirst() {
             if let colon = line.firstIndex(of: ":") {
@@ -491,6 +492,10 @@ private final class LoopbackTestUpstreamServer: @unchecked Sendable {
             if headers["range"] == "bytes=2-6" {
                 let slice = full[2...6]
                 let head = "HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nContent-Range: bytes 2-6/10\r\nContent-Length: \(slice.count)\r\nConnection: close\r\n\r\n"
+                responseData = Data(head.utf8) + slice
+            } else if headers["range"] == "bytes=0-0" {
+                let slice = full[0...0]
+                let head = "HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nContent-Range: bytes 0-0/10\r\nContent-Length: \(slice.count)\r\nConnection: close\r\n\r\n"
                 responseData = Data(head.utf8) + slice
             } else {
                 let head = "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: \(full.count)\r\nConnection: close\r\n\r\n"

@@ -75,9 +75,9 @@ public enum MediaFilenameParser {
             updateCut(cnEp.range)
         }
 
-        // 2. Year: (1920..2039) — prefer the last release year after offset 0 so titles like "2001 A Space Odyssey (1968)" or "1917.2019" preserve the leading number.
+        // 2. Year: (1920..2039) — zero-width boundaries so consecutive numbers like "1917.2019" both match.
         var year: Int?
-        let yearMatches = allMatches(#"(?:^|[\s._\-\(\[])((?:19|20)\d{2})(?:$|[\s._\-\)\]])"#, in: normalized)
+        let yearMatches = allMatches(#"(?:(?<=[\s._\-\(\[])|^)((?:19|20)\d{2})(?=$|[\s._\-\)\]])"#, in: normalized)
         for yr in yearMatches.reversed() {
             if let parsedYear = Int(yr.groups[1]), (1920...2039).contains(parsedYear) {
                 year = parsedYear
@@ -125,6 +125,7 @@ public enum MediaFilenameParser {
         // 3. Extract clean title prefix before season/year/tech tags
         var candidate = String(normalized[..<cutIndex])
         candidate = candidate.replacingOccurrences(of: #"\[[^\]]*\]|\([^\)]*\)"#, with: " ", options: .regularExpression)
+        candidate = candidate.replacingOccurrences(of: #"[\(\[]\s*$"#, with: "", options: .regularExpression)
         let rawTokens = candidate
             .replacingOccurrences(of: ".", with: " ")
             .replacingOccurrences(of: "-", with: " ")
