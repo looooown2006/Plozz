@@ -20,6 +20,9 @@ ROOT = Path(__file__).resolve().parent.parent
 
 # C3: Cross-module type -> owning module (must be imported when referenced).
 KNOWN_MODULE_TYPES = {
+    "ThemePalette": "CoreUI",
+    "NativeActionButton": "CoreUI",
+    "SettingsSectionSurface": "CoreUI",
     "CloudDriveHTTPPool": "MediaTransportCloudDrive",
     "CloudDriveRefreshCoordinator": "MediaTransportCloudDrive",
     "CloudDriveTokenPreWarner": "MediaTransportCloudDrive",
@@ -210,13 +213,14 @@ def check_swift_patterns() -> tuple[list[str], list[str]]:
                     f"[R6/C8] {rel}:{lineno}: double-escaped regex token inside raw string literal `#\"...\"#` (use single backslash)"
                 )
 
-        # R1 / C3: Cross-module KNOWN_MODULE_TYPES missing import check
+        # R1 / C3: Cross-module KNOWN_MODULE_TYPES missing import check (strip string literals to avoid doc/prose hits)
         if rel.startswith("Sources/") or "PersonalMediaExtensionsTests" in rel:
+            stripped_for_r1 = re.sub(r'"(?:\\.|[^"\\])*"', '""', code_only)
             for type_name, module_name in KNOWN_MODULE_TYPES.items():
                 if module_name in imports:
                     continue
-                if re.search(rf"\b{re.escape(type_name)}\b", code_only):
-                    if not re.search(rf"\b(?:struct|class|actor|enum|protocol|typealias)\s+{re.escape(type_name)}\b", code_only):
+                if re.search(rf"\b{re.escape(type_name)}\b", stripped_for_r1):
+                    if not re.search(rf"\b(?:struct|class|actor|enum|protocol|typealias)\s+{re.escape(type_name)}\b", stripped_for_r1):
                         errors.append(
                             f"[R1/C3] {rel}: references `{type_name}` without `import {module_name}`"
                         )

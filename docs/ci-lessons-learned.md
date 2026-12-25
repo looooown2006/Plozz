@@ -12,13 +12,14 @@
 | :--- | :--- | :---: | :--- | :--- |
 | **C1** | 架构分层违例（`arch-guard.py`） | 32 次 CI | 跨层依赖未走 `Package.swift` 规范（如 `FeaturePersonalMedia` 与下层互相耦合） | 已硬拦：`local-preflight.py` |
 | **C2** | Swift 6.2.4 类型检查超时 | 11 次 IPA | 长 SwiftUI `body`、长 `+` 数组/字符串拼接、长 `map/sort` 链、`??` 嵌套链 | 规范约束 + 启发式提醒 |
-| **C3** | 跨模块 `import` 遗漏 / `internal` 可见性错误 | 3 次 IPA | 跨模块调用未 `import`，或目标类型为 `internal`/`private`（如 `CloudDriveRefreshCoordinator`、`CloudDriveHTTPPool`、`private init`） | 已硬拦：`R1` + `KNOWN_MODULE_TYPES` |
+| **C3** | 跨模块 `import` 遗漏 / `internal` 可见性错误 | 4 次 IPA | 跨模块调用未 `import`，或目标类型为 `internal`/`private`（如 `CloudDriveRefreshCoordinator`、`CloudDriveHTTPPool`、`ThemePalette`、`private init`） | 已硬拦：`R1` + `R1b` + `KNOWN_MODULE_TYPES` |
 | **C4** | SwiftUI 子视图遗漏 `@Environment` | 1 次 IPA | 在同文件独立 `private struct ...: View` 中直接引用 `palette.` 未声明 `@Environment(\.themePalette)` | 已硬拦：`R2` |
 | **C5** | API / 符号 / 参数签名漂移 | 10+ 次 IPA | 重命名后未同步测试或调用方（如 `.pansouAPI`、`CloudDriveTokenExpiryWatcher`、`AccountID` vs `String`、`scopes` 多余参数、`lastWatchedAt` vs `lastPlayedAt`、`LocalizedStringResource` vs `String`、`DanmakuImportResult.count`） | 已硬拦：`R7` 黑名单 + 跨模块引用复核 |
 | **C6** | 非 Optional 绑定 / 泛型推断失败 / 平台守卫缺失 | 4 次 IPA | `if let` 绑定非 Optional 的 `String.Index(utf16Offset:in:)`；无类型标注 `compactMap`/空字典；`VTFrameRateConversionParameters` 缺少 `!targetEnvironment(simulator)` | 已硬拦：`R4` + `R5` |
 | **C7** | 初始化顺序 / 协变 `Self` / 闭包捕获未声明 | 3 次 IPA | class 存储属性默认值用 `Self.`；`init` 内闭包提前捕获 `self.endSeconds`；闭包捕获未声明变量 | 已硬拦：`stored_self_re` |
 | **C8** | iOS Simulator / 运行时行为回归 | 3 轮（10 测） | `NWListener` 先 `start` 后绑定 `stateUpdateHandler`（`-1001`）；`NWEndpoint.Port.hostPort` 误用；ICU raw regex `#"..."#` 双重转义 `\\d`；Keychain `-34018`（模拟器缺 entitlement）；Loopback `127.0.0.1` `-1005`；多链接提取码串码；百度 `surl` 前导 `1`；`MediaFilenameParser` 年份解析；AB Loop 次数边界 | 已硬拦：`R3` + `R6` + `R7` |
-| **C9** | CI 设置搜索覆盖门禁（`test_settings_search_guard.py`） | 4 次 CI | 存量 196 个未登记控件 + 缺少 `HomeRowNameEditor`，阻断 CI 后续 `app-build` / `package-tests` / `hosted-focus` | 可选巡检：`--include-settings-guard` |
+| **C9** | CI 设置搜索覆盖门禁（`test_settings_search_guard.py`） | 5 次 CI | 存量 196 个未登记控件 + 缺少 `HomeRowNameEditor`，阻断 CI 后续 `app-build` / `package-tests` / `hosted-focus` | 可选巡检：`--include-settings-guard` |
+| **C10** | GitHub 托管 runner 抢占超时 | 1 轮（CI+IPA） | `steps: []`、整 15m 取消：`The job was not acquired by Runner of type hosted even after multiple attempts` | 运维处理：`gh run rerun <id>`（无需改代码） |
 
 ---
 
@@ -50,8 +51,9 @@
 - **历史记录**：
   - `0f4b77d` (`49691433454`)：`MediaFilenameMetadataAndCache.swift:269` 引用 `CloudDriveHTTPPool` 漏 `import MediaTransportCloudDrive`。
   - `448f639` (`51626197223`)：`PanSearchSupportSheets.swift:259` 调用 `CloudDriveRefreshCoordinator.shared.refresh(...)`，但 `CloudDriveRefreshCoordinator` 在 `CloudDriveMediaTransport.swift:6` 为 `internal actor`。
+  - `edc6509` (`51631318136` rerun)：`CloudAndLocalBrowserView.swift:891` 引用 `ThemePalette.brandBlue` 漏 `import CoreUI`（已补充 `ThemePalette` / `NativeActionButton` / `SettingsSectionSurface` 到 `local-preflight.py` `KNOWN_MODULE_TYPES`，并剥离字符串字面量防止注释/字符串误报）。
   - `ef1d53a` (`48959300021`)：`PlozziOSDownloadsTabLabel` / `PlozziOSHomeLandingView` / `PlozziOSSearchTitle` 构造器为 `private`。
-- **铁律**：跨模块使用的类型、静态属性、构造器、方法及所有参数类型必须全部声明为 `public`；改完调用方必查被调方声明的访问级别。
+- **铁律**：跨模块使用的类型、静态属性、构造器、方法及所有参数类型必须全部声明为 `public`；改完调用方必查被调方声明的访问级别；每次引用 `CoreUI` / `MediaTransportCloudDrive` 符号必须确认文件头部有对应 `import`。
 
 ### C4. SwiftUI 独立子 `View` 作用域
 - **历史记录**：
