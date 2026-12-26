@@ -272,17 +272,31 @@ public actor CloudDriveSearchEngine {
                 let batch = Array(currentLevel[idx..<batchEnd])
                 idx = batchEnd
 
-                let results = try await withThrowingTaskGroup(of: (Int, [RemoteFileEntry]).self) { group in
+                let results = try await withThrowingTaskGroup(of: (Int, [RemoteFileEntry])?.self) { group in
                     for item in batch {
                         group.addTask {
                             try Task.checkCancellation()
-                            let entries = try await listOperation(item.path)
-                            return (item.depth, entries)
+                            do {
+                                let entries = try await listOperation(item.path)
+                                return (item.depth, entries)
+                            } catch is CancellationError {
+                                throw CancellationError()
+                            } catch MediaTransportError.cancelled {
+                                throw MediaTransportError.cancelled
+                            } catch {
+                                if item.depth == 0 {
+                                    throw error
+                                }
+                                // Skip isolated unreadable subfolders so one failure doesn't discard the whole index.
+                                return nil
+                            }
                         }
                     }
                     var collected: [(Int, [RemoteFileEntry])] = []
                     for try await r in group {
-                        collected.append(r)
+                        if let r {
+                            collected.append(r)
+                        }
                     }
                     return collected
                 }

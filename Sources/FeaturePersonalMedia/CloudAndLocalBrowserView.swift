@@ -354,6 +354,7 @@ struct CloudDirectoryListingView: View {
     let relativePath: String
     let onPlayURL: ((String, URL, TimeInterval) -> Void)?
 
+    @Environment(\.themePalette) private var palette
     @ObservedObject private var prefs = PersonalMediaPreferencesStore.shared
     @ObservedObject private var profileManager = MediaProfileManager.shared
 
@@ -571,7 +572,7 @@ struct CloudDirectoryListingView: View {
                         NavigationLink {
                             CloudDirectoryListingView(account: account, relativePath: entry.relativePath, onPlayURL: onPlayURL)
                         } label: {
-                            browserGridCell(name: entry.name, icon: "folder.fill", tint: .blue, size: nil)
+                            BrowserGridCellView(name: entry.name, icon: "folder.fill", tint: palette.accent, size: nil)
                         }
                         .buttonStyle(.plain)
                     } else {
@@ -579,7 +580,7 @@ struct CloudDirectoryListingView: View {
                             openFileTask?.cancel()
                             openFileTask = Task { await openCloudFile(entry) }
                         } label: {
-                            browserGridCell(name: entry.name, icon: iconName(for: entry.name), tint: .accentColor, size: entry.size)
+                            BrowserGridCellView(name: entry.name, icon: iconName(for: entry.name), tint: palette.accent, size: entry.size)
                         }
                         .buttonStyle(.plain)
                     }
@@ -868,6 +869,7 @@ struct CloudDirectoryListingView: View {
 private struct QuarkQuotaBannerSection: View {
     let info: QuarkPanMemberInfo
     let account: CloudDriveAccount
+    @Environment(\.themePalette) private var palette
 
     var body: some View {
         Section {
@@ -879,8 +881,8 @@ private struct QuarkQuotaBannerSection: View {
                         .font(.caption2.weight(.semibold))
                         .padding(.horizontal, 7)
                         .padding(.vertical, 2)
-                        .background(info.isVIP ? Color.orange.opacity(0.2) : Color.secondary.opacity(0.15), in: Capsule())
-                        .foregroundStyle(info.isVIP ? .orange : .secondary)
+                        .background(info.isVIP ? Color.orange.opacity(0.2) : palette.fill, in: Capsule())
+                        .foregroundStyle(info.isVIP ? Color.orange : palette.secondaryText)
                     Spacer()
                     NavigationLink("回收站") {
                         QuarkPanRecycleBinView(account: account)
@@ -909,6 +911,7 @@ struct LocalDirectoryListingView: View {
     let relativePath: String
     let onPlayURL: ((String, URL, TimeInterval) -> Void)?
 
+    @Environment(\.themePalette) private var palette
     @ObservedObject private var prefs = PersonalMediaPreferencesStore.shared
 
     @State private var entries: [RemoteFileEntry] = []
@@ -1094,7 +1097,7 @@ struct LocalDirectoryListingView: View {
                         NavigationLink {
                             LocalDirectoryListingView(source: source, relativePath: entry.relativePath, onPlayURL: onPlayURL)
                         } label: {
-                            browserGridCell(name: entry.name, icon: "folder.fill", tint: .blue, size: nil)
+                            BrowserGridCellView(name: entry.name, icon: "folder.fill", tint: palette.accent, size: nil)
                         }
                         .buttonStyle(.plain)
                     } else {
@@ -1105,7 +1108,7 @@ struct LocalDirectoryListingView: View {
                             if detectCategory(fileName: entry.name) == .image {
                                 LocalThumbnailGridCell(url: fileURL, name: entry.name)
                             } else {
-                                browserGridCell(name: entry.name, icon: iconName(for: entry.name), tint: .accentColor, size: entry.size)
+                                BrowserGridCellView(name: entry.name, icon: iconName(for: entry.name), tint: palette.accent, size: entry.size)
                             }
                         }
                         .buttonStyle(.plain)
@@ -1247,13 +1250,14 @@ struct LocalDirectoryListingView: View {
 private struct LocalThumbnailGridCell: View {
     let url: URL
     let name: String
+    @Environment(\.themePalette) private var palette
     @State private var thumb: CGImage?
 
     var body: some View {
         VStack(spacing: 6) {
             ZStack {
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(Color.secondary.opacity(0.14))
+                    .fill(palette.fill)
                 if let thumb {
                     Image(decorative: thumb, scale: 1.0)
                         .resizable()
@@ -1261,7 +1265,7 @@ private struct LocalThumbnailGridCell: View {
                 } else {
                     Image(systemName: "photo")
                         .font(.title2)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(palette.secondaryText)
                 }
             }
             .frame(height: 84)
@@ -1271,7 +1275,7 @@ private struct LocalThumbnailGridCell: View {
                 .font(.caption)
                 .lineLimit(2)
                 .multilineTextAlignment(.center)
-                .foregroundStyle(.primary)
+                .foregroundStyle(palette.primaryText)
         }
         .task(id: url) {
             thumb = await PhotoGalleryImageCache.shared.loadDownsampledImage(from: url, maxPixelSize: 240)
@@ -1282,6 +1286,7 @@ private struct LocalThumbnailGridCell: View {
 struct FnOSLibraryBrowserView: View {
     let account: FnOSServerAccount
     let onPlayURL: ((String, URL, TimeInterval) -> Void)?
+    @Environment(\.themePalette) private var palette
 
     @State private var items: [FnOSMediaItem] = []
     @State private var displayedItems: [FnOSMediaItem] = []
@@ -1297,7 +1302,7 @@ struct FnOSLibraryBrowserView: View {
             if isLoading {
                 ProgressView("正在加载飞牛媒体库…")
             } else if let errorMessage {
-                Text(errorMessage).foregroundStyle(.red).font(.footnote)
+                Text(errorMessage).foregroundStyle(palette.errorText).font(.footnote)
             } else if displayedItems.isEmpty {
                 ContentUnavailableView(debouncedSearch.isEmpty ? "暂无内容" : "无匹配影片", systemImage: "film")
             } else {
@@ -1310,7 +1315,7 @@ struct FnOSLibraryBrowserView: View {
                             AsyncImage(url: item.posterURL) { image in
                                 image.resizable().scaledToFill()
                             } placeholder: {
-                                Color.secondary.opacity(0.2)
+                                palette.fill
                             }
                             .frame(width: 48, height: 68)
                             .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
@@ -1417,27 +1422,35 @@ struct FnOSLibraryBrowserView: View {
     }
 }
 
-private func browserGridCell(name: String, icon: String, tint: Color, size: Int64?) -> some View {
-    VStack(spacing: 6) {
-        ZStack {
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(Color.secondary.opacity(0.12))
-            Image(systemName: icon)
-                .font(.title2)
-                .foregroundStyle(tint)
-        }
-        .frame(height: 84)
+private struct BrowserGridCellView: View {
+    let name: String
+    let icon: String
+    let tint: Color
+    let size: Int64?
+    @Environment(\.themePalette) private var palette
 
-        Text(name)
-            .font(.caption)
-            .lineLimit(2)
-            .multilineTextAlignment(.center)
-            .foregroundStyle(.primary)
+    var body: some View {
+        VStack(spacing: 6) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(palette.fill)
+                Image(systemName: icon)
+                    .font(.title2)
+                    .foregroundStyle(tint)
+            }
+            .frame(height: 84)
 
-        if let size, size > 0 {
-            Text(ByteCountFormatter.string(fromByteCount: size, countStyle: .file))
-                .font(.caption2)
-                .foregroundStyle(.secondary)
+            Text(name)
+                .font(.caption)
+                .lineLimit(2)
+                .multilineTextAlignment(.center)
+                .foregroundStyle(palette.primaryText)
+
+            if let size, size > 0 {
+                Text(ByteCountFormatter.string(fromByteCount: size, countStyle: .file))
+                    .font(.caption2)
+                    .foregroundStyle(palette.secondaryText)
+            }
         }
     }
 }

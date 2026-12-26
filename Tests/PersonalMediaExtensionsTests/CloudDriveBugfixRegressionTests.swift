@@ -710,6 +710,84 @@ final class CloudDriveBugfixRegressionTests: XCTestCase {
         """
         XCTAssertThrowsError(try MediaBackupExportService.decodeJSON(Data(invalidBackup.utf8)))
     }
+
+    // MARK: - 13. Baidu Cookie Case Cleanup, Duplicate Finder Self-Dedupe & Partial Index Resilience
+
+    func testCookieCaseDedupAndPartialSubfolderIndexing() async throws {
+        // 1. BaiduPanClient.buildCookieTokens removes case-variant stale Cookie headers.
+        let cleaned = BaiduPanClient.buildCookieTokens(
+            cookieHeader: "BDUSS=fresh; STOKEN=fresh_st",
+            preservingHeaders: ["COOKIE": "BDUSS=stale_upper", "cookie": "BDUSS=stale_lower", "X-Keep": "ok"]
+        )
+        let cookieKeys = cleaned.extraHeaders.keys.filter { $0.caseInsensitiveCompare("Cookie") == .orderedSame }
+        XCTAssertEqual(cookieKeys.count, 1)
+        XCTAssertEqual(cleaned.extraHeaders["Cookie"], "BDUSS=fresh; STOKEN=fresh_st")
+        XCTAssertEqual(cleaned.extraHeaders["X-Keep"], "ok")
+
+        // 2. CloudDriveDuplicateFinder deduplicates identical (accountID, relativePath) entries.
+        let entryA = try RemoteFileEntry(relativePath: "Movies/Dune.mkv", kind: .file, size: 4096)
+        let entryB = try RemoteFileEntry(relativePath: "Backup/Dune.mkv", kind: .file, size: 4096)
+        let sameCopy = CloudDriveDuplicateGroup.Item(accountID: "acc1", provider: .quarkPan, entry: entryA)
+        let otherCopy = CloudDriveDuplicateGroup.Item(accountID: "acc1", provider: .quarkPan, entry: entryB)
+
+        let noSelfDupes = CloudDriveDuplicateFinder.findDuplicates(in: [sameCopy, sameCopy])
+        XCTAssertTrue(noSelfDupes.isEmpty)
+
+        let realDupes = CloudDriveDuplicateFinder.findDuplicates(in: [sameCopy, sameCopy, otherCopy])
+        XCTAssertEqual(realDupes.count, 1)
+        XCTAssertEqual(realDupes.first?.items.count, 2)
+        XCTAssertEqual(realDupes.first?.reclaimableBytes, 4096)
+
+        // 3. CloudDriveSearchEngine skips isolated unreadable subfolders while still throwing on root failure.
+        let suiteName = "plozz.tests.partialindex.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let store = CloudDriveAccountStore(defaults: defaults, tokenStorage: InMemoryCloudDriveTokenStorage())
+        let acc = CloudDriveAccount(id: "idx-acc", provider: .quarkPan, displayName: "Quark")
+        try await store.save(account: acc, tokens: CloudDriveTokens(accessToken: "tok"))
+
+        let engine = CloudDriveSearchEngine(accountStore: store, defaults: defaults)
+        let stats = try await engine.indexAccount(acc, client: MockPartialFailureBackend(failRoot: false), maxDepth: 2, maxConcurrency: 2)
+        XCTAssertEqual(stats.indexedEntryCount, 3)
+
+        do {
+            _ = try await engine.indexAccount(acc, client: MockPartialFailureBackend(failRoot: true), maxDepth: 2, maxConcurrency: 2)
+            XCTFail("Expected root listing failure to throw")
+        } catch {
+            // Expected.
+        }
+    }
+}
+
+private struct MockPartialFailureBackend: CloudDriveBackendClient {
+    let provider: CloudDriveProvider = .quarkPan
+    let failRoot: Bool
+
+    func fetchUserDisplayName(tokens: CloudDriveTokens) async throws -> String? { "User" }
+
+    func list(relativePath: String, rootPath: String, tokens: CloudDriveTokens) async throws -> [RemoteFileEntry] {
+        if relativePath.isEmpty {
+            if failRoot {
+                throw MediaTransportError.transport(code: -1009)
+            }
+            return [
+                try RemoteFileEntry(relativePath: "Good", kind: .directory),
+                try RemoteFileEntry(relativePath: "Bad", kind: .directory)
+            ]
+        }
+        if relativePath == "Bad" {
+            throw MediaTransportError.protocolViolation(reason: "permission denied")
+        }
+        return [try RemoteFileEntry(relativePath: "Good/Movie.mkv", kind: .file, size: 2048)]
+    }
+
+    func stat(relativePath: String, rootPath: String, tokens: CloudDriveTokens) async throws -> RemoteFileEntry {
+        try RemoteFileEntry(relativePath: relativePath, kind: .file, size: 2048)
+    }
+
+    func resolveDownload(relativePath: String, rootPath: String, tokens: CloudDriveTokens) async throws -> CloudDriveDownloadDescriptor {
+        CloudDriveDownloadDescriptor(url: URL(string: "https://cdn.test.plozz/movie.mkv")!, byteSize: 2048)
+    }
 }
 
 // MARK: - Helpers & Deterministic Stubs

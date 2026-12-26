@@ -825,6 +825,7 @@ public struct StorageSwitchDestination: Identifiable, Hashable, Sendable {
 
 /// Horizontal quick-switcher pill strip for jumping instantly between Quark, Baidu, 123, Local, and fnOS sources (N084).
 public struct StorageQuickSwitcherBar: View {
+    @Environment(\.themePalette) private var palette
     public let destinations: [StorageSwitchDestination]
     public let selectedID: String?
     public var onSelect: (StorageSwitchDestination) -> Void
@@ -863,10 +864,10 @@ public struct StorageQuickSwitcherBar: View {
                             .padding(.horizontal, 12)
                             .padding(.vertical, 7)
                             .background(
-                                isSelected ? PersonalMediaButtonTheme.primaryBlue : Color.secondary.opacity(0.14),
+                                isSelected ? palette.accent : palette.fill,
                                 in: Capsule()
                             )
-                            .foregroundStyle(isSelected ? .white : .primary)
+                            .foregroundStyle(isSelected ? palette.onAccent : palette.primaryText)
                         }
                         .buttonStyle(.plain)
                     }

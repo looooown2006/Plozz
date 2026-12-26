@@ -13,6 +13,7 @@ import ProviderFnOS
 /// 4. 媒体服务器 (Emby / Jellyfin / Plex / fnOS)
 public struct AddNetworkStorageView: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.themePalette) private var palette
     public var onSelectNativeShare: (() -> Void)?
     public var onSelectNativeServer: (() -> Void)?
 
@@ -184,13 +185,13 @@ public struct AddNetworkStorageView: View {
             HStack {
                 Image(systemName: "cloud.bolt.fill")
                     .font(.title2)
-                    .foregroundStyle(ThemePalette.brandBlue)
+                    .foregroundStyle(palette.accent)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("夸克网盘")
                         .font(.headline)
                     Text("扫码 / Cookie 登录 · 4K 原画直链播放")
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(palette.secondaryText)
                 }
                 Spacer()
                 if quarkCount > 0 {
@@ -198,8 +199,8 @@ public struct AddNetworkStorageView: View {
                         .font(.caption.weight(.semibold))
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3)
-                        .background(ThemePalette.brandBlue.opacity(0.14), in: Capsule())
-                        .foregroundStyle(ThemePalette.brandBlue)
+                        .background(palette.fill, in: Capsule())
+                        .foregroundStyle(palette.primaryText)
                 }
             }
 

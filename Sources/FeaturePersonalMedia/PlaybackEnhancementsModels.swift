@@ -1,5 +1,6 @@
 import Foundation
 import SwiftUI
+import CoreUI
 
 // MARK: - N073: PlaybackPresetProfileStore
 
@@ -285,6 +286,7 @@ public final class VideoPictureAdjustmentsStore: ObservableObject {
 
 /// Compact picture adjustments control strip (N074) usable in player sheets or settings.
 public struct VideoPictureAdjustmentsStrip: View {
+    @Environment(\.themePalette) private var palette
     @ObservedObject private var store: VideoPictureAdjustmentsStore
 
     public init(store: VideoPictureAdjustmentsStore = .shared) {
@@ -317,10 +319,10 @@ public struct VideoPictureAdjustmentsStrip: View {
                             .padding(.horizontal, 12)
                             .padding(.vertical, 6)
                             .background(
-                                isSelected ? PersonalMediaButtonTheme.primaryBlue : Color.secondary.opacity(0.16),
+                                isSelected ? palette.accent : palette.fill,
                                 in: Capsule()
                             )
-                            .foregroundStyle(isSelected ? .white : .primary)
+                            .foregroundStyle(isSelected ? palette.onAccent : palette.primaryText)
                     }
                     .buttonStyle(.plain)
                 }
@@ -829,6 +831,7 @@ public struct ChapterScrubberModel: Equatable, Sendable {
 
 /// Interactive timeline bar showing chapter / intro / outro / danmaku-peak markers (N077).
 public struct ChapterScrubberBarView: View {
+    @Environment(\.themePalette) private var palette
     public let model: ChapterScrubberModel
     public let currentTime: TimeInterval
     public var onSeekTo: (TimeInterval) -> Void
@@ -855,8 +858,8 @@ public struct ChapterScrubberBarView: View {
                 let width = max(1, geo.size.width)
                 let progressWidth = width * model.normalizedPosition(for: currentTime)
                 ZStack(alignment: .leading) {
-                    Capsule().fill(Color.secondary.opacity(0.25))
-                    Capsule().fill(Color.accentColor).frame(width: progressWidth)
+                    Capsule().fill(palette.fill)
+                    Capsule().fill(ThemePalette.brandBlue).frame(width: progressWidth)
 
                     ForEach(model.markers) { marker in
                         let x = width * model.normalizedPosition(for: marker.startSeconds)
@@ -886,7 +889,7 @@ public struct ChapterScrubberBarView: View {
                                 }
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 4)
-                                .background(Color.secondary.opacity(0.14), in: Capsule())
+                                .background(palette.fill, in: Capsule())
                             }
                             .buttonStyle(.plain)
                         }

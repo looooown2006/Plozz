@@ -182,6 +182,19 @@ public final class DirectMediaPlayerController: ObservableObject {
     private var attemptedQuarkFallbackIDs: Set<String> = []
     private var attemptedDirectRefreshIDs: Set<String> = []
 
+    private static let nonNativeAVPlayerExtensions: Set<String> = [
+        "mkv", "avi", "flv", "wmv", "rmvb", "webm", "rm", "mpg", "mpeg", "vob", "divx", "asf"
+    ]
+
+    private static func isNonNativeAVPlayerContainer(_ fileName: String) -> Bool {
+        let ext = URL(fileURLWithPath: fileName).pathExtension.lowercased()
+        return nonNativeAVPlayerExtensions.contains(ext)
+    }
+
+    private static func isFormatUnsupportedError(code: Int) -> Bool {
+        [-11828, -11829, -11800, -12847, -12848].contains(code)
+    }
+
     public init() {}
 
     public func load(
@@ -219,17 +232,83 @@ public final class DirectMediaPlayerController: ObservableObject {
         playbackSetupTask?.cancel()
         playbackSetupTask = Task { @MainActor [weak self] in
             async let cachedSubtitleTask = PlozzSubtitleDiskCache.shared.load(for: item.id)
-            var playbackURL = item.url
-            if let scheme = item.url.scheme?.lowercased(), ["http", "https"].contains(scheme), item.url.host != "127.0.0.1", (!item.normalizedStreamingHeaders.isEmpty || item.sourceKind.contains("pan")) {
-                playbackURL = (try? await CloudMediaLoopbackProxy.shared.register(url: item.url, headers: item.normalizedStreamingHeaders, preferredFileName: item.fileName, accountID: item.cloudAccountID)) ?? item.url
+            guard let self else { return }
+
+            var effectiveItem = item
+            // For non-native containers (e.g. MKV/FLV/AVI) on Quark Pan, proactively resolve the HLS/MP4
+            // transcode stream first so AVPlayer starts playing immediately instead of failing twice.
+            let isQuarkVideo = item.inferredCategory != .audio
+                && (item.cloudProvider == "quark_pan" || item.sourceKind == "quark_pan")
+            if isQuarkVideo,
+               item.url.host != "127.0.0.1",
+               Self.isNonNativeAVPlayerContainer(item.fileName),
+               let fileID = item.cloudFileID,
+               let accountID = item.cloudAccountID,
+               !self.attemptedQuarkFallbackIDs.contains(item.id),
+               let tokens = await CloudDriveAccountStore.shared.tokens(for: accountID) {
+                self.attemptedQuarkFallbackIDs.insert(item.id)
+                if let streams = try? await QuarkPanClient().resolveVideoPlayStreams(fid: fileID, tokens: tokens),
+                   let stream = streams.first {
+                    let streamHeaders = !stream.headers.isEmpty
+                        ? stream.headers
+                        : ((try? QuarkPanClient.scopedDownloadHeaders(for: stream.url, tokens: tokens)) ?? [:])
+                    let streamExt: String = {
+                        let urlExt = stream.url.pathExtension.lowercased()
+                        if urlExt == "m3u8" || stream.format.lowercased().contains("m3u8") || stream.format.lowercased().contains("hls") {
+                            return "m3u8"
+                        }
+                        return "mp4"
+                    }()
+                    let baseName = URL(fileURLWithPath: item.fileName).deletingPathExtension().lastPathComponent
+                    let transcodeName = "\(baseName.isEmpty ? "transcode" : baseName).\(streamExt)"
+                    effectiveItem = DirectPlaybackItem(
+                        id: item.id,
+                        title: item.title,
+                        fileName: transcodeName,
+                        url: stream.url,
+                        startPosition: item.startPosition,
+                        httpHeaders: streamHeaders,
+                        sourceName: item.sourceName,
+                        sourceKind: item.sourceKind,
+                        byteSize: stream.sizeBytes > 0 ? stream.sizeBytes : item.byteSize,
+                        cloudProvider: item.cloudProvider,
+                        cloudAccountID: item.cloudAccountID,
+                        cloudFileID: item.cloudFileID
+                    )
+                    plozzDebugLog("播放", "非原生容器自动切换夸克转码流", meta: ["file": item.fileName, "ext": streamExt])
+                }
             }
-            guard let self, !Task.isCancelled, self.playbackGeneration == generation else { return }
+            guard !Task.isCancelled, self.playbackGeneration == generation else { return }
+
+            var playbackURL = effectiveItem.url
+            let lowerKind = effectiveItem.sourceKind.lowercased()
+            let needsLoopback = !effectiveItem.normalizedStreamingHeaders.isEmpty
+                || lowerKind.contains("pan")
+                || lowerKind.contains("cloud123")
+                || lowerKind.contains("fnos")
+            if let scheme = effectiveItem.url.scheme?.lowercased(),
+               ["http", "https"].contains(scheme),
+               effectiveItem.url.host != "127.0.0.1",
+               needsLoopback {
+                do {
+                    playbackURL = try await CloudMediaLoopbackProxy.shared.register(
+                        url: effectiveItem.url,
+                        headers: effectiveItem.normalizedStreamingHeaders,
+                        preferredFileName: effectiveItem.fileName,
+                        accountID: effectiveItem.cloudAccountID
+                    )
+                } catch {
+                    plozzDebugLog("播放", level: "error", "loopback 注册失败，回退直链", meta: ["file": effectiveItem.fileName, "error": error.localizedDescription])
+                    playbackURL = effectiveItem.url
+                }
+            }
+            guard !Task.isCancelled, self.playbackGeneration == generation else { return }
 #if os(iOS)
-            let sessionMode: AVAudioSession.Mode = item.inferredCategory == .audio ? .default : .moviePlayback
+            let sessionMode: AVAudioSession.Mode = effectiveItem.inferredCategory == .audio ? .default : .moviePlayback
             try? AVAudioSession.sharedInstance().setCategory(.playback, mode: sessionMode)
             try? AVAudioSession.sharedInstance().setActive(true)
 #endif
-            self.createPlayer(item: item, playbackURL: playbackURL, defaultSpeed: defaultSpeed, generation: generation)
+            self.createPlayer(item: effectiveItem, playbackURL: playbackURL, defaultSpeed: defaultSpeed, generation: generation)
             if let cachedSub = await cachedSubtitleTask,
                !Task.isCancelled,
                self.playbackGeneration == generation,
@@ -279,14 +358,30 @@ public final class DirectMediaPlayerController: ObservableObject {
                         self.player?.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero)
                     }
                 case .failed:
-                    self.loadErrorMessage = errorDesc ?? "视频加载失败，请检查网络或访问凭证"
+                    let numericCode = Int(errorCode) ?? 0
+                    let isFormatError = Self.isFormatUnsupportedError(code: numericCode)
+                    let baseMessage = errorDesc ?? "视频加载失败，请检查网络或访问凭证"
+                    let codeSuffix = errorDomain.isEmpty ? "" : "（\(errorDomain) \(errorCode)）"
+                    if isFormatError && Self.isNonNativeAVPlayerContainer(item.fileName) {
+                        self.loadErrorMessage = "当前格式（\(URL(fileURLWithPath: item.fileName).pathExtension.uppercased())）系统播放器不支持直解，可切换在线转码流或使用 Infuse / VLC 播放\(codeSuffix)"
+                    } else {
+                        self.loadErrorMessage = "\(baseMessage)\(codeSuffix)"
+                    }
                     self.isPaused = true
-                    plozzDebugLog("播放", level: "error", "播放器加载失败", meta: ["domain": errorDomain, "code": errorCode, "underlying": underlyingError, "description": errorDesc ?? ""])
+                    plozzDebugLog("播放", level: "error", "播放器加载失败", meta: ["domain": errorDomain, "code": errorCode, "underlying": underlyingError, "description": errorDesc ?? "", "file": item.fileName])
                     if let active = self.activeItem,
-                       active.cloudAccountID != nil,
-                       active.cloudProvider != nil,
-                       !self.attemptedDirectRefreshIDs.contains(active.id),
-                       active.id.split(separator: "::", maxSplits: 1).count == 2 {
+                       isFormatError,
+                       active.inferredCategory != .audio,
+                       (active.cloudProvider == "quark_pan" || active.sourceKind == "quark_pan"),
+                       active.cloudFileID != nil, active.cloudAccountID != nil,
+                       !self.attemptedQuarkFallbackIDs.contains(active.id) {
+                        self.triggerQuarkTranscodeSwitch(force: false)
+                    } else if let active = self.activeItem,
+                              !isFormatError,
+                              active.cloudAccountID != nil,
+                              active.cloudProvider != nil,
+                              !self.attemptedDirectRefreshIDs.contains(active.id),
+                              active.id.split(separator: "::", maxSplits: 1).count == 2 {
                         self.triggerDirectCloudURLRefresh()
                     } else if let active = self.activeItem,
                               active.inferredCategory != .audio,
@@ -1153,11 +1248,46 @@ public struct DirectMediaPlayerSheet: View {
                 .tint(.cyan)
                 .foregroundStyle(.white)
             }
+            #if os(iOS)
+            if let scheme = currentItem.url.scheme?.lowercased(), ["http", "https"].contains(scheme) {
+                HStack(spacing: 10) {
+                    Button("用 Infuse 打开") {
+                        openInExternalPlayer(scheme: "infuse")
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(.white)
+                    .foregroundStyle(.white)
+
+                    Button("用 VLC 打开") {
+                        openInExternalPlayer(scheme: "vlc")
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(.white)
+                    .foregroundStyle(.white)
+                }
+            }
+            #endif
         }
         .padding(24)
         .background(.black.opacity(0.75), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
+
+    #if os(iOS)
+    private func openInExternalPlayer(scheme: String) {
+        let queryValueAllowed = CharacterSet.urlQueryAllowed.subtracting(CharacterSet(charactersIn: "&=+#?"))
+        guard let encoded = currentItem.url.absoluteString.addingPercentEncoding(withAllowedCharacters: queryValueAllowed) else { return }
+        let targetString: String
+        if scheme == "infuse" {
+            targetString = "infuse://x-callback-url/play?url=\(encoded)"
+        } else {
+            targetString = "vlc-x-callback://x-callback-url/stream?url=\(encoded)"
+        }
+        if let targetURL = URL(string: targetString) {
+            UIApplication.shared.open(targetURL)
+        }
+    }
+    #endif
 
     private func nextEpisodeToast(countdown: Int, upcoming: DirectPlaybackItem) -> some View {
         VStack {
@@ -1265,6 +1395,7 @@ private struct DirectPlayerQuickSettingsSheet: View {
     let onOpenDanmakuPanel: () -> Void
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.themePalette) private var palette
 
     var body: some View {
         NavigationStack {
@@ -1303,8 +1434,8 @@ private struct DirectPlayerQuickSettingsSheet: View {
                                 .font(.subheadline.weight(.semibold))
                                 .padding(.horizontal, 12)
                                 .padding(.vertical, 6)
-                                .background(selected ? ThemePalette.brandBlue : Color.secondary.opacity(0.15), in: Capsule())
-                                .foregroundStyle(selected ? .white : .primary)
+                                .background(selected ? palette.accent : palette.fill, in: Capsule())
+                                .foregroundStyle(selected ? palette.onAccent : palette.primaryText)
                         }
                         .buttonStyle(.plain)
                     }

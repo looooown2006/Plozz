@@ -70,7 +70,9 @@ public struct BaiduPanClient: CloudDriveBackendClient, Sendable {
     ) -> CloudDriveTokens {
         let trimmed = cookieHeader.trimmingCharacters(in: .whitespacesAndNewlines)
         var mergedHeaders = preservingHeaders
-        mergedHeaders.removeValue(forKey: "cookie")
+        for existingKey in Array(mergedHeaders.keys) where existingKey.caseInsensitiveCompare("Cookie") == .orderedSame {
+            mergedHeaders.removeValue(forKey: existingKey)
+        }
         mergedHeaders["Cookie"] = trimmed
         if mergedHeaders["Referer"]?.isEmpty != false {
             mergedHeaders["Referer"] = defaultReferer

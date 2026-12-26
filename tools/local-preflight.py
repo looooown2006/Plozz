@@ -40,6 +40,7 @@ FORBIDDEN_IDENTIFIERS = {
     ".pansouAPI": "Use .panSouAPI instead (run 50431904513)",
     "NWEndpoint.Port.hostPort": "Use NWEndpoint.hostPort(host:port:) instead (run 49241368395)",
     ".deduplicatedCookieHeader": "Removed/nonexistent member on Self (run 49469111709)",
+    "MediaTransportError.network": "Nonexistent case; use MediaTransportError.transport(code:) instead",
 }
 
 # C6: Non-Optional conditional binding for String.Index(utf16Offset:in:).

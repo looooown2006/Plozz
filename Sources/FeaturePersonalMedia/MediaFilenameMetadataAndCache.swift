@@ -258,13 +258,36 @@ public actor PlozzSubtitleDiskCache {
     }
 }
 
-// MARK: - Optional TMDB Poster Scraper Cache (OpenList beta-media pattern)
+// MARK: - Optional TMDB Poster & Showcase Metadata Cache (OpenList beta-media pattern)
+
+public struct HomeMediaMetadata: Equatable, Sendable {
+    public let posterURL: URL?
+    public let backdropURL: URL?
+    public let overview: String?
+    public let releaseDate: String?
+    public let isSeries: Bool
+
+    public init(
+        posterURL: URL? = nil,
+        backdropURL: URL? = nil,
+        overview: String? = nil,
+        releaseDate: String? = nil,
+        isSeries: Bool = false
+    ) {
+        self.posterURL = posterURL
+        self.backdropURL = backdropURL
+        self.overview = overview
+        self.releaseDate = releaseDate
+        self.isSeries = isSeries
+    }
+}
 
 public actor MediaPosterMetadataResolver {
     public static let shared = MediaPosterMetadataResolver()
 
     private let session: URLSession
     private var memoryCache: [String: URL] = [:]
+    private var richCache: [String: HomeMediaMetadata] = [:]
     private var missCache: Set<String> = []
     private var missOrder: [String] = []
 
@@ -272,11 +295,11 @@ public actor MediaPosterMetadataResolver {
         self.session = session
     }
 
-    /// Resolves a TMDB `w342` poster URL when a TMDB API key is configured in UserDefaults (`plozz.tmdb.api_key`)
-    /// or `Info.plist` (`TMDBAPIKey`). Safe no-op (`nil`) when unconfigured.
-    public func resolvePosterURL(for parsed: ParsedMediaFilename, explicitAPIKey: String? = nil) async -> URL? {
+    /// Resolves rich TMDB poster, backdrop, overview, and release date when a TMDB API key is configured.
+    /// Safe no-op (`nil`) when unconfigured.
+    public func resolveRichMetadata(for parsed: ParsedMediaFilename, explicitAPIKey: String? = nil) async -> HomeMediaMetadata? {
         let cacheKey = "\(parsed.title.lowercased())|\(parsed.year.map(String.init) ?? "")"
-        if let hit = memoryCache[cacheKey] { return hit }
+        if let hit = richCache[cacheKey] { return hit }
         if missCache.contains(cacheKey) { return nil }
 
         let apiKey = (explicitAPIKey ?? Self.configuredAPIKey())?
@@ -309,30 +332,66 @@ public actor MediaPosterMetadataResolver {
         }
 
         let yearPrefix = parsed.year.map { "\($0)-" }
-        let matchedPosterPath: String? = {
-            if let yearPrefix {
-                if let exact = results.first(where: { item in
-                    guard let poster = item["poster_path"] as? String, !poster.isEmpty else { return false }
-                    let releaseDate = (item["release_date"] as? String) ?? ""
-                    let firstAir = (item["first_air_date"] as? String) ?? ""
-                    return releaseDate.hasPrefix(yearPrefix) || firstAir.hasPrefix(yearPrefix)
-                })?["poster_path"] as? String {
-                    return exact
-                }
+        let matchedItem: [String: Any]? = {
+            if let yearPrefix,
+               let exact = results.first(where: { item in
+                   let poster = (item["poster_path"] as? String) ?? ""
+                   let releaseDate = (item["release_date"] as? String) ?? ""
+                   let firstAir = (item["first_air_date"] as? String) ?? ""
+                   return !poster.isEmpty && (releaseDate.hasPrefix(yearPrefix) || firstAir.hasPrefix(yearPrefix))
+               }) {
+                return exact
             }
-            return results.compactMap({ $0["poster_path"] as? String }).first(where: { !$0.isEmpty })
+            return results.first(where: { item in
+                let poster = (item["poster_path"] as? String) ?? ""
+                return !poster.isEmpty
+            }) ?? results.first
         }()
 
-        guard let posterPath = matchedPosterPath,
-              let posterURL = URL(string: "https://image.tmdb.org/t/p/w342\(posterPath)") else {
+        guard let item = matchedItem else {
             recordMiss(cacheKey)
             return nil
         }
-        if memoryCache.count >= 512 {
-            memoryCache.removeAll()
+
+        let posterPath = (item["poster_path"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        let backdropPath = (item["backdrop_path"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        let posterURL = posterPath.flatMap { URL(string: "https://image.tmdb.org/t/p/w500\($0)") }
+        let backdropURL = backdropPath.flatMap { URL(string: "https://image.tmdb.org/t/p/w1280\($0)") }
+        let rawOverview = (item["overview"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let overview = (rawOverview?.isEmpty == false) ? rawOverview : nil
+        let rawDate = ((item["release_date"] as? String) ?? (item["first_air_date"] as? String))?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let releaseDate = (rawDate?.isEmpty == false) ? rawDate : nil
+        let mediaType = (item["media_type"] as? String)?.lowercased() ?? ""
+        let resolvedIsSeries = isSeries || mediaType == "tv" || (item["first_air_date"] != nil)
+
+        guard posterURL != nil || backdropURL != nil else {
+            recordMiss(cacheKey)
+            return nil
         }
-        memoryCache[cacheKey] = posterURL
-        return posterURL
+
+        let metadata = HomeMediaMetadata(
+            posterURL: posterURL,
+            backdropURL: backdropURL,
+            overview: overview,
+            releaseDate: releaseDate,
+            isSeries: resolvedIsSeries
+        )
+        if richCache.count >= 512 { richCache.removeAll() }
+        if memoryCache.count >= 512 { memoryCache.removeAll() }
+        richCache[cacheKey] = metadata
+        if let posterURL { memoryCache[cacheKey] = posterURL }
+        return metadata
+    }
+
+    /// Resolves a TMDB `w342` poster URL when a TMDB API key is configured in UserDefaults (`plozz.tmdb.api_key`)
+    /// or `Info.plist` (`TMDBAPIKey`). Safe no-op (`nil`) when unconfigured.
+    public func resolvePosterURL(for parsed: ParsedMediaFilename, explicitAPIKey: String? = nil) async -> URL? {
+        let cacheKey = "\(parsed.title.lowercased())|\(parsed.year.map(String.init) ?? "")"
+        if let hit = memoryCache[cacheKey] { return hit }
+        if let rich = await resolveRichMetadata(for: parsed, explicitAPIKey: explicitAPIKey), let posterURL = rich.posterURL {
+            return posterURL
+        }
+        return nil
     }
 
     private func recordMiss(_ key: String) {

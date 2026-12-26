@@ -16,6 +16,7 @@ public struct CloudFolderPickerSheet: View {
     public var onConfirm: (CloudDriveAccount, String, Bool) -> Void
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.themePalette) private var palette
     @State private var selectedAccountID: String
     @State private var currentRelativePath: String
     @State private var customPathDraft: String
@@ -134,9 +135,9 @@ public struct CloudFolderPickerSheet: View {
                                 .font(.caption)
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 6)
-                                .foregroundStyle(customPathDraft == folder ? Color.white : Color.primary)
+                                .foregroundStyle(customPathDraft == folder ? palette.onAccent : palette.primaryText)
                                 .background(
-                                    customPathDraft == folder ? PersonalMediaButtonTheme.primaryBlue : Color.secondary.opacity(0.12),
+                                    customPathDraft == folder ? palette.accent : palette.fill,
                                     in: Capsule()
                                 )
                         }

@@ -1,5 +1,6 @@
 import Foundation
 import SwiftUI
+import CoreUI
 
 // MARK: - N069: UpNextQueueStore
 
@@ -848,6 +849,7 @@ public final class MediaProfileManager: ObservableObject {
 }
 
 public struct MediaProfileSwitcherView: View {
+    @Environment(\.themePalette) private var palette
     @ObservedObject private var manager: MediaProfileManager
     @State private var showingAdd = false
     @State private var draftName = ""
@@ -878,7 +880,7 @@ public struct MediaProfileSwitcherView: View {
                             Spacer()
                             if profile.id == manager.activeProfileID {
                                 Image(systemName: "checkmark")
-                                    .foregroundStyle(Color.accentColor)
+                                    .foregroundStyle(palette.accent)
                             }
                         }
                     }
@@ -1043,6 +1045,7 @@ public extension PosterWallFilterCriteria {
 
 /// Compact multi-facet filter bar for poster walls & libraries (N080).
 public struct PosterWallFilterBar: View {
+    @Environment(\.themePalette) private var palette
     @Binding public var criteria: PosterWallFilterCriteria
     public let availableGenres: [String]
     public let availableYears: [Int]
@@ -1142,7 +1145,7 @@ public struct PosterWallFilterBar: View {
         .font(.caption.weight(.medium))
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
-        .background(active ? PersonalMediaButtonTheme.primaryBlue : Color.secondary.opacity(0.14), in: Capsule())
-        .foregroundStyle(active ? .white : .primary)
+        .background(active ? palette.accent : palette.fill, in: Capsule())
+        .foregroundStyle(active ? palette.onAccent : palette.primaryText)
     }
 }

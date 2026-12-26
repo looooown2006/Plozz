@@ -43,9 +43,13 @@ public enum CloudDriveDuplicateFinder {
         minimumSizeBytes: Int64 = 1024
     ) -> [CloudDriveDuplicateGroup] {
         var buckets: [String: (basis: String, size: Int64, items: [CloudDriveDuplicateGroup.Item])] = [:]
+        var seenItemKeys: Set<String> = []
         buckets.reserveCapacity(items.count / 2)
+        seenItemKeys.reserveCapacity(items.count)
 
         for item in items where item.entry.kind == .file {
+            let identityKey = "\(item.accountID)\u{0}\(item.entry.relativePath)"
+            guard seenItemKeys.insert(identityKey).inserted else { continue }
             let size = item.entry.size ?? 0
             guard size >= minimumSizeBytes else { continue }
             let key: String

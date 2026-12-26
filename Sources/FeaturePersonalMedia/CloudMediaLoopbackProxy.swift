@@ -132,6 +132,7 @@ public final class CloudMediaLoopbackProxy {
             sendSimple(connection, status: 404, reason: "Not Found")
             return
         }
+        let requestedFileName = pathParts.count >= 3 ? String(pathParts[2]) : route.url.lastPathComponent
         var range: String?
         for line in lines.dropFirst() {
             guard let colon = line.firstIndex(of: ":") else { continue }
@@ -159,7 +160,7 @@ public final class CloudMediaLoopbackProxy {
             } else if let range, !range.isEmpty {
                 upstream.setValue(range, forHTTPHeaderField: "Range")
             }
-            relay(upstream, routeToken: routeToken, headers: route.headers, accountID: route.accountID, routes: routes, connection: connection, clientHeadOnly: method == "HEAD", emulatedHead: emulateHead)
+            relay(upstream, routeToken: routeToken, headers: route.headers, accountID: route.accountID, routes: routes, connection: connection, fileName: requestedFileName, clientHeadOnly: method == "HEAD", emulatedHead: emulateHead)
         }
     }
 
@@ -209,10 +210,10 @@ public final class CloudMediaLoopbackProxy {
                 let latestHeaders = routes.get(routeToken)?.headers ?? headers
                 let rewritten = try await rewritePlaylist(text, baseURL: baseURL, headers: latestHeaders, accountID: accountID, routes: routes)
                 let body = Data(rewritten.utf8)
-                var fields = http.allHeaderFields
+                var fields = Self.headersWithoutKeys(http.allHeaderFields, removing: ["Content-Type", "Content-Length", "Content-Range"])
                 fields["Content-Type"] = "application/vnd.apple.mpegurl"
                 fields["Content-Length"] = String(body.count)
-                sendResponseHeaders(connection, status: http.statusCode, headers: fields, contentLength: body.count, headOnly: headOnly)
+                sendResponseHeaders(connection, status: http.statusCode, headers: fields, contentLength: body.count, headOnly: headOnly, fileName: "playlist.m3u8")
                 if !headOnly {
                     connection.send(content: body, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in connection.cancel() })
                 }
@@ -265,6 +266,7 @@ public final class CloudMediaLoopbackProxy {
         accountID: String?,
         routes: LoopbackRouteStore,
         connection: NWConnection,
+        fileName: String = "",
         clientHeadOnly: Bool = false,
         emulatedHead: Bool = false
     ) {
@@ -275,6 +277,7 @@ public final class CloudMediaLoopbackProxy {
             headers: headers,
             accountID: accountID,
             routes: routes,
+            fileName: fileName,
             clientHeadOnly: clientHeadOnly,
             emulatedHead: emulatedHead
         )
@@ -290,20 +293,67 @@ public final class CloudMediaLoopbackProxy {
         if case .cancelled = connection.state { task.cancel() } else { task.resume() }
     }
 
-    fileprivate nonisolated static func sendResponseHeaders(_ connection: NWConnection, status: Int, headers: [AnyHashable: Any], contentLength: Int?, headOnly: Bool) {
-        let reason = HTTPURLResponse.localizedString(forStatusCode: status)
-        var output = "HTTP/1.1 \(status) \(reason)\r\nConnection: close\r\n"
-        let allowed = ["Content-Type", "Content-Length", "Content-Range", "Accept-Ranges"]
-        var sentLength = false
-        var sentRanges = false
+    fileprivate nonisolated static func headersWithoutKeys(_ headers: [AnyHashable: Any], removing keys: [String]) -> [AnyHashable: Any] {
+        var result: [AnyHashable: Any] = [:]
         for (key, value) in headers {
-            guard let key = key as? String, allowed.contains(where: { $0.caseInsensitiveCompare(key) == .orderedSame }) else { continue }
-            output += "\(key): \(value)\r\n"
-            if key.caseInsensitiveCompare("Content-Length") == .orderedSame { sentLength = true }
-            if key.caseInsensitiveCompare("Accept-Ranges") == .orderedSame { sentRanges = true }
+            if let keyString = key as? String,
+               keys.contains(where: { $0.caseInsensitiveCompare(keyString) == .orderedSame }) {
+                continue
+            }
+            result[key] = value
         }
-        if !sentLength, let contentLength { output += "Content-Length: \(contentLength)\r\n" }
-        if !sentRanges && (status == 200 || status == 206) { output += "Accept-Ranges: bytes\r\n" }
+        return result
+    }
+
+    fileprivate nonisolated static func inferredMIMEType(for fileName: String) -> String? {
+        let ext = URL(fileURLWithPath: fileName).pathExtension.lowercased()
+        switch ext {
+        case "mp4", "m4v": return "video/mp4"
+        case "mov": return "video/quicktime"
+        case "m3u8": return "application/vnd.apple.mpegurl"
+        case "ts", "m2ts": return "video/mp2t"
+        case "mkv": return "video/x-matroska"
+        case "webm": return "video/webm"
+        case "avi": return "video/x-msvideo"
+        case "flv": return "video/x-flv"
+        case "mp3": return "audio/mpeg"
+        case "m4a": return "audio/mp4"
+        case "aac": return "audio/aac"
+        case "flac": return "audio/flac"
+        case "wav": return "audio/wav"
+        case "ogg", "opus": return "audio/ogg"
+        default: return nil
+        }
+    }
+
+    fileprivate nonisolated static func sendResponseHeaders(_ connection: NWConnection, status: Int, headers: [AnyHashable: Any], contentLength: Int?, headOnly: Bool, fileName: String = "") {
+        let reason = HTTPURLResponse.localizedString(forStatusCode: status)
+        var canonical: [String: (name: String, value: String)] = [:]
+        let allowed = ["Content-Type", "Content-Length", "Content-Range", "Accept-Ranges"]
+        for (rawKey, rawValue) in headers {
+            guard let key = rawKey as? String,
+                  let matched = allowed.first(where: { $0.caseInsensitiveCompare(key) == .orderedSame }) else { continue }
+            canonical[matched.lowercased()] = (matched, "\(rawValue)")
+        }
+        // Replace missing or generic binary MIME types so AVPlayer does not fail with -11828 Cannot Open.
+        if (200...299).contains(status), !fileName.isEmpty, let inferred = inferredMIMEType(for: fileName) {
+            let currentType = canonical["content-type"]?.value.lowercased() ?? ""
+            if currentType.isEmpty || currentType.contains("octet-stream") || currentType == "binary/octet-stream" {
+                canonical["content-type"] = ("Content-Type", inferred)
+            }
+        }
+        if canonical["content-length"] == nil, let contentLength {
+            canonical["content-length"] = ("Content-Length", "\(contentLength)")
+        }
+        if canonical["accept-ranges"] == nil && (status == 200 || status == 206) {
+            canonical["accept-ranges"] = ("Accept-Ranges", "bytes")
+        }
+        var output = "HTTP/1.1 \(status) \(reason)\r\nConnection: close\r\n"
+        for headerName in allowed {
+            if let pair = canonical[headerName.lowercased()] {
+                output += "\(pair.name): \(pair.value)\r\n"
+            }
+        }
         output += "\r\n"
         connection.send(content: Data(output.utf8), completion: .contentProcessed { error in
             if error != nil || headOnly { connection.cancel() }
@@ -436,6 +486,7 @@ private final class CloudMediaStreamRelay: NSObject, URLSessionDataDelegate, @un
     weak var session: URLSession?
     var task: URLSessionDataTask?
 
+    private let fileName: String
     private let isHeadRequest: Bool
     private let emulatedHead: Bool
 
@@ -481,6 +532,7 @@ private final class CloudMediaStreamRelay: NSObject, URLSessionDataDelegate, @un
         headers: [String: String],
         accountID: String? = nil,
         routes: LoopbackRouteStore,
+        fileName: String = "",
         clientHeadOnly: Bool = false,
         emulatedHead: Bool = false
     ) {
@@ -490,6 +542,7 @@ private final class CloudMediaStreamRelay: NSObject, URLSessionDataDelegate, @un
         self.headers = headers
         self.accountID = accountID
         self.routes = routes
+        self.fileName = fileName
         self.isHeadRequest = clientHeadOnly
         self.emulatedHead = emulatedHead
         super.init()
@@ -559,11 +612,11 @@ private final class CloudMediaStreamRelay: NSObject, URLSessionDataDelegate, @un
             if let totalLength {
                 responseHeaders["Content-Length"] = String(totalLength)
             }
-            CloudMediaLoopbackProxy.sendResponseHeaders(connection, status: 200, headers: responseHeaders, contentLength: totalLength, headOnly: true)
+            CloudMediaLoopbackProxy.sendResponseHeaders(connection, status: 200, headers: responseHeaders, contentLength: totalLength, headOnly: true, fileName: fileName)
             completionHandler(.cancel)
             return
         }
-        CloudMediaLoopbackProxy.sendResponseHeaders(connection, status: http.statusCode, headers: http.allHeaderFields, contentLength: http.expectedContentLength >= 0 ? Int(http.expectedContentLength) : nil, headOnly: isHeadRequest)
+        CloudMediaLoopbackProxy.sendResponseHeaders(connection, status: http.statusCode, headers: http.allHeaderFields, contentLength: http.expectedContentLength >= 0 ? Int(http.expectedContentLength) : nil, headOnly: isHeadRequest, fileName: fileName)
         completionHandler(isHeadRequest ? .cancel : .allow)
     }
 
@@ -576,6 +629,7 @@ private final class CloudMediaStreamRelay: NSObject, URLSessionDataDelegate, @un
             playlistData.append(data)
             return
         }
+        guard !data.isEmpty else { return }
         dataTask.suspend()
         connection.send(content: data, completion: .contentProcessed { [weak self, weak dataTask] error in
             guard let self else { dataTask?.cancel(); return }
@@ -607,10 +661,10 @@ private final class CloudMediaStreamRelay: NSObject, URLSessionDataDelegate, @un
                     do {
                         let rewritten = try await CloudMediaLoopbackProxy.rewritePlaylist(text, baseURL: baseURL, headers: latestHeaders, accountID: accountID, routes: routes)
                         let body = Data(rewritten.utf8)
-                        var responseHeaders = response.allHeaderFields
+                        var responseHeaders = CloudMediaLoopbackProxy.headersWithoutKeys(response.allHeaderFields, removing: ["Content-Type", "Content-Length", "Content-Range"])
                         responseHeaders["Content-Type"] = "application/vnd.apple.mpegurl"
                         responseHeaders["Content-Length"] = String(body.count)
-                        CloudMediaLoopbackProxy.sendResponseHeaders(connection, status: response.statusCode, headers: responseHeaders, contentLength: body.count, headOnly: false)
+                        CloudMediaLoopbackProxy.sendResponseHeaders(connection, status: response.statusCode, headers: responseHeaders, contentLength: body.count, headOnly: false, fileName: "playlist.m3u8")
                         connection.send(content: body, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in connection.cancel() })
                     } catch {
                         CloudMediaLoopbackProxy.sendSimple(connection, status: 502, reason: "Bad Gateway")

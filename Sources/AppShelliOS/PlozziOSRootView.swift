@@ -3492,17 +3492,18 @@ private struct PlozziOSHomeLandingView: View {
                             onAddServer: onAddServer,
                             onReceiveSetup: { showingReceive = true }
                         )
+                        .toolbar(.hidden, for: .navigationBar)
                     } else {
                         PlozziOSHomeEmptyState(
                             hasAccounts: false, onAddSource: onAddServer,
                             onReceiveSetup: { showingReceive = true }, isOfflineMode: appModel.isOfflineMode
                         )
+                        .navigationTitle(navigationTitles(NavigationLibraryLayout.homeKey, default: Text("Home")))
+                        .toolbarTitleDisplayMode(isOverflowDestination ? .inline : .large)
+                        .toolbar {
+                            PlozziOSSettingsToolbarItem(action: onShowSettings)
+                        }
                     }
-                }
-                .navigationTitle(navigationTitles(NavigationLibraryLayout.homeKey, default: Text("Home")))
-                .toolbarTitleDisplayMode(isOverflowDestination ? .inline : .large)
-                .toolbar {
-                    PlozziOSSettingsToolbarItem(action: onShowSettings)
                 }
                 .plozzFullScreenCover(isPresented: $showingReceive) {
                     PlozziOSSyncSetupReceiveView(appModel: appModel) { showingReceive = false }
