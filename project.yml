@@ -54,6 +54,12 @@ settings:
       PLOZZ_DEV_FEATURE: "$(PLOZZ_DEV_FEATURE_LABEL)"
     Release:
       PLOZZ_DEV_FEATURE: ""
+      DEAD_CODE_STRIPPING: YES
+      STRIP_INSTALLED_PRODUCT: YES
+      STRIP_STYLE: non-global
+      COPY_PHASE_STRIP: YES
+      DEPLOYMENT_POSTPROCESSING: YES
+      GCC_GENERATE_DEBUGGING_SYMBOLS: NO
 
 # Local Swift package providing all modular feature/code libraries.
 packages:

@@ -13,13 +13,16 @@ import FeaturePlayback
 /// Plozz — an open-source tvOS client for Jellyfin, Emby, Plex, and media shares.
 @main
 struct PlozzApp: App {
+    @StateObject private var authStore = PlozzAuthStore()
     @State private var launchProfiles: ProfilesModel?
     @State private var shell = LazyViewState<AppState>()
+    @Environment(\.scenePhase) private var scenePhase
     #if DEBUG
     @State private var showsSubtitleFileMatchPreview = SubtitleFileMatchPreview.isRequested()
     #endif
 
     init() {
+        PlozzIntegrityGuard.applyDebuggerProtection()
         if !TopShelfSettingsModel.shared.settings.isEnabled { TopShelfPublisher.revoke() }
         _ = AppInstallation.current
         _launchProfiles = State(initialValue: SyncSetupLaunchPreparation.prepareProfiles())
@@ -43,7 +46,9 @@ struct PlozzApp: App {
             // only way a household can run Plozz in a language other than the
             // device's. See CoreUI.AppLanguageScope.
             AppLanguageScope {
-                if !ReleaseChannelLaunch.shared.isReady {
+                if !authStore.isUnlocked {
+                    PlozzAuthLockView(authStore: authStore)
+                } else if !ReleaseChannelLaunch.shared.isReady {
                     ProgressView()
                 } else if let launchProfiles {
                     #if DEBUG
@@ -67,6 +72,13 @@ struct PlozzApp: App {
             // see `TVBackButtonGuard`.
             .tvBackButtonGuard()
             .environment(SearchPlozzIntent.inbox)
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .active {
+                    Task { @MainActor in
+                        await authStore.handleBecomeActive()
+                    }
+                }
+            }
             .plozzBrandScope()
             .diagnosticRecordingStatus()
         }

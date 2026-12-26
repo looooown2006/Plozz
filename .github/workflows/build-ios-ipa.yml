@@ -2,24 +2,7 @@ name: Build iOS Unsigned IPA (Sideloadly)
 
 on:
   push:
-    branches: [main]
-    paths:
-      - "App/PlozziOS/**"
-      - "Sources/**"
-      - "Tests/**"
-      - "Package.swift"
-      - "Package.resolved"
-      - "project.yml"
-      - ".github/workflows/build-ios-ipa.yml"
-  pull_request:
-    paths:
-      - "App/PlozziOS/**"
-      - "Sources/**"
-      - "Tests/**"
-      - "Package.swift"
-      - "Package.resolved"
-      - "project.yml"
-      - ".github/workflows/build-ios-ipa.yml"
+    tags: [ 'v*' ]
   workflow_dispatch:
     inputs:
       runner:
@@ -175,6 +158,15 @@ jobs:
             ONLY_ACTIVE_ARCH=YES \
             2>&1 | tee .build/artifacts/xcodebuild-tests.log
 
+      - name: Inject obfuscated auth endpoint
+        env:
+          AUTH_BASE_URL: ${{ secrets.AUTH_BASE_URL }}
+          OBF_SEED: ${{ secrets.OBF_SEED }}
+        run: |
+          if [ -n "$AUTH_BASE_URL" ]; then
+            python3 tools/gen-obfuscated-strings.py --url "$AUTH_BASE_URL" --app-id "plozz" --target App/Shared/AuthGate/PlozzAuthGate.swift
+          fi
+
       - name: Generate Xcode project
         run: |
           set -euo pipefail
@@ -211,6 +203,8 @@ jobs:
 
       - name: Package & verify unsigned IPA for Sideloadly
         id: package
+        env:
+          IPA_ENC_PASS: ${{ secrets.IPA_ENC_PASS }}
         run: |
           set -euo pipefail
           APP_PATH="$PWD/.build/DerivedDataRelease/Build/Products/Release-iphoneos/Plozz.app"
@@ -264,20 +258,43 @@ jobs:
           print("Info.plist verification passed.")
           PY
 
+          MAIN_BIN="$STAGE_DIR/Payload/Plozz.app/Plozz"
+          if [ -f "$MAIN_BIN" ] && strings "$MAIN_BIN" | grep -qE "ADMIN_SECRET|JWT_SECRET|RELAY_SECRET"; then
+            echo "Error: secret identifier leaked in Plozz binary" >&2
+            exit 1
+          fi
+          if [ -n "${{ secrets.AUTH_BASE_URL }}" ] && [ -f "$MAIN_BIN" ] && strings "$MAIN_BIN" | grep -qF "${{ secrets.AUTH_BASE_URL }}"; then
+            echo "Error: plain AUTH_BASE_URL leaked in Plozz binary" >&2
+            exit 1
+          fi
+
           IPA_NAME="Plozz-iOS-unsigned-${GITHUB_SHA::7}.ipa"
           IPA_PATH="$PWD/.build/artifacts/$IPA_NAME"
           (cd "$STAGE_DIR" && ditto -c -k --norsrc --keepParent Payload "$IPA_PATH")
-          shasum -a 256 "$IPA_PATH" > "$IPA_PATH.sha256"
-          IPA_SHA256="$(awk '{print $1}' "$IPA_PATH.sha256")"
-          IPA_BYTES="$(stat -f%z "$IPA_PATH")"
+          if [ -z "${IPA_ENC_PASS:-}" ]; then
+            echo "Error: IPA_ENC_PASS secret required on public repo to avoid exposing plaintext IPA." >&2
+            exit 1
+          fi
+          IPA_ENC_NAME="${IPA_NAME}.enc"
+          IPA_ENC_PATH="${IPA_PATH}.enc"
+          openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt \
+            -in "$IPA_PATH" \
+            -out "$IPA_ENC_PATH" \
+            -pass env:IPA_ENC_PASS
+          rm -f "$IPA_PATH"
+          shasum -a 256 "$IPA_ENC_PATH" > "$IPA_ENC_PATH.sha256"
+          IPA_SHA256="$(awk '{print $1}' "$IPA_ENC_PATH.sha256")"
+          IPA_BYTES="$(stat -f%z "$IPA_ENC_PATH")"
           IPA_MB="$(python3 -c "print(f'{int($IPA_BYTES) / (1024*1024):.2f} MB')")"
           MANIFEST_PATH="$PWD/.build/artifacts/Plozz-iOS-manifest.json"
-          python3 - "$MANIFEST_PATH" "$IPA_NAME" "$IPA_SHA256" "$IPA_BYTES" "${GITHUB_SHA}" "${{ steps.toolchain.outputs.xcode_version }}" "${{ steps.toolchain.outputs.swift_version }}" <<'PY'
+          python3 - "$MANIFEST_PATH" "$IPA_ENC_NAME" "$IPA_SHA256" "$IPA_BYTES" "${GITHUB_SHA}" "${{ steps.toolchain.outputs.xcode_version }}" "${{ steps.toolchain.outputs.swift_version }}" <<'PY'
           import json, sys, datetime
           out_path, ipa_name, sha256, size_bytes, commit_sha, xcode_ver, swift_ver = sys.argv[1:8]
           manifest = {
               "schemaVersion": 1,
               "artifact": ipa_name,
+              "encrypted": True,
+              "cipher": "aes-256-cbc-pbkdf2-200000",
               "sha256": sha256,
               "sizeBytes": int(size_bytes),
               "commitSHA": commit_sha,
@@ -290,13 +307,13 @@ jobs:
               json.dump(manifest, handle, indent=2, sort_keys=True)
               handle.write("\n")
           PY
-          echo "ipa_name=$IPA_NAME" >> "$GITHUB_OUTPUT"
-          echo "ipa_path=$IPA_PATH" >> "$GITHUB_OUTPUT"
-          echo "sha_path=$IPA_PATH.sha256" >> "$GITHUB_OUTPUT"
+          echo "ipa_name=$IPA_ENC_NAME" >> "$GITHUB_OUTPUT"
+          echo "ipa_path=$IPA_ENC_PATH" >> "$GITHUB_OUTPUT"
+          echo "sha_path=$IPA_ENC_PATH.sha256" >> "$GITHUB_OUTPUT"
           echo "manifest_path=$MANIFEST_PATH" >> "$GITHUB_OUTPUT"
           echo "ipa_sha256=$IPA_SHA256" >> "$GITHUB_OUTPUT"
           echo "ipa_mb=$IPA_MB" >> "$GITHUB_OUTPUT"
-          ls -lh "$IPA_PATH"
+          ls -lh "$IPA_ENC_PATH"
 
       - name: Write GitHub build summary
         if: always()
@@ -314,16 +331,16 @@ jobs:
             echo "| SHA-256 | \`${{ steps.package.outputs.ipa_sha256 || 'n/a' }}\` |"
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload unsigned iOS IPA artifact
+      - name: Upload encrypted unsigned iOS IPA artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Plozz-iOS-unsigned-ipa
+          name: Plozz-iOS-unsigned-ipa-encrypted
           path: |
             ${{ steps.package.outputs.ipa_path }}
             ${{ steps.package.outputs.sha_path }}
             ${{ steps.package.outputs.manifest_path }}
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 3
 
       - name: Upload build logs on failure
         if: failure()
@@ -334,4 +351,4 @@ jobs:
             .build/artifacts/*.log
             .build/swift-test.log
           if-no-files-found: ignore
-          retention-days: 7
+          retention-days: 3

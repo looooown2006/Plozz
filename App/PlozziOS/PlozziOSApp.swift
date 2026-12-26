@@ -37,10 +37,13 @@ private final class PlozziOSAppDelegate: NSObject, UIApplicationDelegate {
 
 @main
 struct PlozziOSApp: App {
+    @StateObject private var authStore = PlozzAuthStore()
     @State private var launchProfiles: ProfilesModel?
+    @Environment(\.scenePhase) private var scenePhase
     @UIApplicationDelegateAdaptor(PlozziOSAppDelegate.self) private var appDelegate
 
     init() {
+        PlozzIntegrityGuard.applyDebuggerProtection()
         _ = AppInstallation.current
         _launchProfiles = State(initialValue: SyncSetupLaunchPreparation.prepareProfiles())
         ProcessSignalPolicy.ignoreBrokenPipe()
@@ -58,13 +61,22 @@ struct PlozziOSApp: App {
     var body: some Scene {
         WindowGroup {
             Group {
-                if !ReleaseChannelLaunch.shared.isReady {
+                if !authStore.isUnlocked {
+                    PlozzAuthLockView(authStore: authStore)
+                } else if !ReleaseChannelLaunch.shared.isReady {
                     ProgressView()
                 } else if let launchProfiles {
                     PlozziOSRootView(profiles: launchProfiles)
                 } else {
                     ICloudSetupUnavailableView {
                         launchProfiles = SyncSetupLaunchPreparation.prepareProfiles()
+                    }
+                }
+            }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .active {
+                    Task { @MainActor in
+                        await authStore.handleBecomeActive()
                     }
                 }
             }

@@ -35,6 +35,14 @@ jobs:
           persist-credentials: false
       - name: Install XcodeGen if missing
         run: command -v xcodegen || brew install xcodegen
+      - name: Inject obfuscated auth endpoint
+        env:
+          AUTH_BASE_URL: ${{ secrets.AUTH_BASE_URL }}
+          OBF_SEED: ${{ secrets.OBF_SEED }}
+        run: |
+          if [ -n "$AUTH_BASE_URL" ]; then
+            python3 tools/gen-obfuscated-strings.py --url "$AUTH_BASE_URL" --app-id "plozz" --target App/Shared/AuthGate/PlozzAuthGate.swift
+          fi
       # The script verifies the Info.plist keys playback needs and strips the app
       # signature. It cannot grant entitlements or Local Network access — those
       # come from the signer and the device. See docs/unsigned-ipa-signing.md.
@@ -43,15 +51,36 @@ jobs:
         env:
           PLATFORM: ${{ matrix.platform }}
         run: tools/build-unsigned-ipa.sh "$PLATFORM"
-      - name: Upload unsigned IPA and provenance
+      - name: Encrypt IPA before upload
+        id: encrypt
+        env:
+          IPA_ENC_PASS: ${{ secrets.IPA_ENC_PASS }}
+          SRC_IPA: ${{ steps.build.outputs.ipa_path }}
+        run: |
+          set -euo pipefail
+          if [ -z "${IPA_ENC_PASS:-}" ]; then
+            echo "Error: IPA_ENC_PASS secret required on public repo to avoid exposing plaintext IPA." >&2
+            exit 1
+          fi
+          ENC_IPA="${SRC_IPA}.enc"
+          openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt \
+            -in "$SRC_IPA" \
+            -out "$ENC_IPA" \
+            -pass env:IPA_ENC_PASS
+          rm -f "$SRC_IPA"
+          shasum -a 256 "$ENC_IPA" > "${ENC_IPA}.sha256"
+          echo "enc_ipa_path=$ENC_IPA" >> "$GITHUB_OUTPUT"
+          echo "enc_sha_path=${ENC_IPA}.sha256" >> "$GITHUB_OUTPUT"
+      - name: Upload encrypted unsigned IPA and provenance
         uses: actions/upload-artifact@v7
         with:
-          name: Plozz-${{ matrix.platform }}-unsigned
+          name: Plozz-${{ matrix.platform }}-unsigned-encrypted
           path: |
-            ${{ steps.build.outputs.ipa_path }}
+            ${{ steps.encrypt.outputs.enc_ipa_path }}
+            ${{ steps.encrypt.outputs.enc_sha_path }}
             ${{ steps.build.outputs.receipt_path }}
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 3
       - name: Upload unsigned build diagnostics
         if: failure()
         uses: actions/upload-artifact@v7
@@ -59,10 +88,10 @@ jobs:
           name: Plozz-${{ matrix.platform }}-unsigned-diagnostics
           path: .build/unsigned-ipa/${{ matrix.platform }}/run-*/*.log
           if-no-files-found: ignore
-          retention-days: 7
+          retention-days: 3
 
   release:
-    name: Attach unsigned IPAs to release
+    name: Attach encrypted unsigned IPAs to release
     needs: build
     if: github.event_name == 'release'
     runs-on: ubuntu-26.04
@@ -73,17 +102,17 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       RELEASE_TAG: ${{ github.event.release.tag_name }}
     steps:
-      - name: Download unsigned IPAs
+      - name: Download encrypted unsigned IPAs
         uses: actions/download-artifact@v8
         with:
-          pattern: Plozz-*-unsigned
+          pattern: Plozz-*-unsigned-encrypted
           merge-multiple: true
           path: dist
       - name: Verify the release exists
         run: gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" > /dev/null
-      - name: Upload unsigned IPAs
+      - name: Upload encrypted unsigned IPAs
         run: |
           set -euo pipefail
-          mapfile -t ipas < <(find dist -type f -name '*.ipa' | sort)
+          mapfile -t ipas < <(find dist -type f -name '*.ipa.enc' | sort)
           test "${#ipas[@]}" -gt 0
           gh release upload "$RELEASE_TAG" "${ipas[@]}" --clobber --repo "$GITHUB_REPOSITORY"
