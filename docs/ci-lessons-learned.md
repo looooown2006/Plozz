@@ -89,6 +89,7 @@
 
 ### C8. iOS Simulator / 运行时行为回归
 - **历史记录**：
+  - `b6ed785` (`51926537647`)：`PersonalMediaHomeDashboardView.swift:948` 混用 `.frame(maxWidth: .infinity, height: 500)`（SwiftUI `frame` 不允许同时传 `min/maxWidth` 与 `height`，应改用 `minHeight: 500, maxHeight: 500`）。
   - `af61b98` (`49241368395`)：`CloudMediaLoopbackProxy.swift:33` 误写 `NWEndpoint.Port.hostPort(...)`（应为 `NWEndpoint.hostPort(host:port:)`）。
   - `484de56` (`50604490323`)：`CloudMediaLoopbackProxy` `listener.start` 早于 `stateUpdateHandler =` 导致 5 秒超时（`-1001`）。
   - `a01b5f3` (`49246464229`)：Keychain 在未签名 iOS Simulator 返回 `NSOSStatusErrorDomain Code=-34018`（需模拟器 fallback）；`QuarkPan` 明文 HTTP 转码地址未拒绝。

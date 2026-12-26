@@ -945,7 +945,7 @@ private struct HomeHeroSlideView: View {
                 }
                 .padding(.bottom, 36)
             }
-            .frame(maxWidth: .infinity, height: 500)
+            .frame(maxWidth: .infinity, minHeight: 500, maxHeight: 500)
             .clipped()
         }
         .buttonStyle(.plain)

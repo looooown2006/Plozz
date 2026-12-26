@@ -49,6 +49,11 @@ UTF16_BINDING_RE = re.compile(r"\b(?:if|guard)\s+.*\bString\.Index\s*\(\s*utf16O
 # C8: ICU raw regex double-backslash mistakes inside #"..."# literals.
 RAW_REGEX_DOUBLE_ESC_RE = re.compile(r'#"[^"]*(?:\\\\[dDsSwWbB])[^"]*"#')
 
+# C8: SwiftUI .frame() mixing min/maxWidth with fixed height (or min/maxHeight with fixed width).
+INVALID_FRAME_MIX_RE = re.compile(
+    r"\.frame\([^)]*(?:\b(?:minWidth|maxWidth)\b[^)]*,\s*height\s*:|\b(?:minHeight|maxHeight)\b[^)]*,\s*width\s*:)"
+)
+
 # C7: Covariant Self used in stored property initializer inside a class.
 STORED_SELF_RE = re.compile(
     r"^\s{4}(?:@Published(?:\([^)]*\))?\s+)+(?:public\s+|private\s+|internal\s+|fileprivate\s+|private\(set\)\s+)*var\s+\w+[^=]*=\s*Self\."
@@ -212,6 +217,11 @@ def check_swift_patterns() -> tuple[list[str], list[str]]:
             if RAW_REGEX_DOUBLE_ESC_RE.search(code):
                 warnings.append(
                     f"[R6/C8] {rel}:{lineno}: double-escaped regex token inside raw string literal `#\"...\"#` (use single backslash)"
+                )
+            # R8 / C8: Invalid SwiftUI .frame() mixing flexible and fixed axis parameters
+            if INVALID_FRAME_MIX_RE.search(code):
+                errors.append(
+                    f"[R8/C8] {rel}:{lineno}: invalid `.frame(...)` mixes `min/maxWidth` with `height` (or `min/maxHeight` with `width`); split `.frame(...)` or use `minHeight`/`maxHeight`"
                 )
 
         # R1 / C3: Cross-module KNOWN_MODULE_TYPES missing import check (strip string literals to avoid doc/prose hits)
