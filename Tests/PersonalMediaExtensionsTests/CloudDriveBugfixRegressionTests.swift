@@ -757,6 +757,52 @@ final class CloudDriveBugfixRegressionTests: XCTestCase {
             // Expected.
         }
     }
+
+    // MARK: - 16. Device Playback, Quark Quality, Baidu Redirect, Loopback & Home Artwork Regressions
+
+    func testDevicePlaybackAndHomeArtworkRegressions() {
+        // Baidu Pan redirects from d.pcs.baidu.com to *.baidupcs.com must preserve Cookie over HTTPS.
+        XCTAssertTrue(CloudDriveRedirectHeaderPolicy.shouldPreserveCookie(fromHost: "d.pcs.baidu.com", toHost: "yqall02.baidupcs.com"))
+        XCTAssertTrue(CloudDriveRedirectHeaderPolicy.shouldPreserveCookie(fromHost: "pan.baidu.com", toHost: "bjhw-pcs.baidupcs.com"))
+        XCTAssertFalse(CloudDriveRedirectHeaderPolicy.shouldPreserveCookie(fromHost: "pan.baidu.com", toHost: "evil.example.com"))
+
+        // Quark resolution ranking prefers highest quality aliases first.
+        XCTAssertLessThan(QuarkPanClient.resolutionRank("raw"), QuarkPanClient.resolutionRank("4k"))
+        XCTAssertEqual(QuarkPanClient.resolutionRank("4k"), QuarkPanClient.resolutionRank("uhd"))
+        XCTAssertLessThan(QuarkPanClient.resolutionRank("4k"), QuarkPanClient.resolutionRank("2k"))
+        XCTAssertLessThan(QuarkPanClient.resolutionRank("2k"), QuarkPanClient.resolutionRank("super"))
+        XCTAssertEqual(QuarkPanClient.resolutionRank("super"), QuarkPanClient.resolutionRank("1080p"))
+        XCTAssertLessThan(QuarkPanClient.resolutionRank("super"), QuarkPanClient.resolutionRank("high"))
+        XCTAssertLessThan(QuarkPanClient.resolutionRank("high"), QuarkPanClient.resolutionRank("normal"))
+        XCTAssertLessThan(QuarkPanClient.resolutionRank("normal"), QuarkPanClient.resolutionRank("low"))
+        XCTAssertEqual(QuarkPanClient.resolutionDisplayName("super"), "超清 1080P")
+
+        // Loopback proxy strips lowercase HTTP/2 headers case-insensitively and infers real MIME types.
+        let rawHeaders: [AnyHashable: Any] = [
+            "content-type": "application/octet-stream",
+            "Content-Length": "123",
+            "Accept-Ranges": "bytes"
+        ]
+        let stripped = CloudMediaLoopbackProxy.headersWithoutKeys(rawHeaders, removing: ["Content-Type", "Content-Length"])
+        XCTAssertEqual(stripped.count, 1)
+        XCTAssertEqual(stripped["Accept-Ranges"] as? String, "bytes")
+        XCTAssertEqual(CloudMediaLoopbackProxy.inferredMIMEType(for: "movie.mp4"), "video/mp4")
+        XCTAssertEqual(CloudMediaLoopbackProxy.inferredMIMEType(for: "playlist.m3u8"), "application/vnd.apple.mpegurl")
+        XCTAssertEqual(CloudMediaLoopbackProxy.inferredMIMEType(for: "show.mkv"), "video/x-matroska")
+
+        // Episode-only filenames resolve display/search title from the parent show folder.
+        let parsedEpisode = MediaFilenameParser.resolveDisplayTitle(
+            fileName: "S01E01.mkv",
+            relativePath: "电视剧/洛基/Season 1/S01E01.mkv"
+        )
+        XCTAssertEqual(parsedEpisode.title, "洛基")
+        XCTAssertEqual(parsedEpisode.season, 1)
+        XCTAssertEqual(parsedEpisode.episode, 1)
+
+        // iTunes artwork URLs upgrade to HTTPS 600x600 posters.
+        let upgraded = MediaPosterMetadataResolver.upgradedITunesArtworkURL("http://is1-ssl.mzstatic.com/image/thumb/100x100bb.jpg")
+        XCTAssertEqual(upgraded?.absoluteString, "https://is1-ssl.mzstatic.com/image/thumb/600x600bb.jpg")
+    }
 }
 
 private struct MockPartialFailureBackend: CloudDriveBackendClient {

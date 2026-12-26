@@ -14,6 +14,9 @@ public enum PlozziOSWindowOrientation {
     private static let owners = NSMapTable<UIWindow, PlozziOSOrientationHostingController>.weakToWeakObjects()
 
     public static func supportedOrientations(for window: UIWindow?) -> UIInterfaceOrientationMask {
+        if PlozzPlaybackOrientationLock.isUnlocked {
+            return .allButUpsideDown
+        }
         guard let window else { return .all }
         return owner(for: window)?.supportedInterfaceOrientations
             ?? browsingMask(for: window.traitCollection.userInterfaceIdiom, windowSize: window.bounds.size)

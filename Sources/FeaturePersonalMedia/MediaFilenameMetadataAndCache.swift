@@ -153,6 +153,42 @@ public enum MediaFilenameParser {
         )
     }
 
+    /// Extracts clean display title for Home/posters; falls back to the parent folder name when `fileName`
+    /// only carries an episode marker (e.g. `Season 1/S01E01.mp4` or `洛基/01.mkv`).
+    public static func resolveDisplayTitle(fileName: String, relativePath: String) -> ParsedMediaFilename {
+        let parsed = parse(fileName)
+        let trimmedTitle = parsed.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isEpisodeOnly = firstMatch(#"(?i)^(?:S\d{1,2}\s*E\d{1,4}|EP?\d{1,4}|\d{1,4})$"#, in: trimmedTitle) != nil
+        guard trimmedTitle.isEmpty || isEpisodeOnly else {
+            return parsed
+        }
+        let components = relativePath
+            .replacingOccurrences(of: "\\", with: "/")
+            .split(separator: "/")
+            .map(String.init)
+        guard components.count >= 2 else { return parsed }
+        for ancestor in components.dropLast().reversed() {
+            let lower = ancestor.lowercased()
+            if lower.range(of: #"^(?:season\s*\d+|s\d{1,2}|第\s*\d+\s*季|specials?|extras?)$"#, options: .regularExpression) != nil {
+                continue
+            }
+            let folderParsed = parse(ancestor)
+            let cleanFolder = folderParsed.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleanFolder.isEmpty {
+                return ParsedMediaFilename(
+                    title: cleanFolder,
+                    year: parsed.year ?? folderParsed.year,
+                    season: parsed.season ?? folderParsed.season,
+                    episode: parsed.episode,
+                    resolution: parsed.resolution ?? folderParsed.resolution,
+                    hdrTag: parsed.hdrTag ?? folderParsed.hdrTag,
+                    codec: parsed.codec ?? folderParsed.codec
+                )
+            }
+        }
+        return parsed
+    }
+
     private struct RegexCapture {
         let range: Range<String.Index>
         let groups: [String]
@@ -295,25 +331,57 @@ public actor MediaPosterMetadataResolver {
         self.session = session
     }
 
-    /// Resolves rich TMDB poster, backdrop, overview, and release date when a TMDB API key is configured.
-    /// Safe no-op (`nil`) when unconfigured.
+    /// Resolves rich poster, backdrop, overview, and release date.
+    /// Prefers bundled/user TMDB (`plozz.tmdb.api_key`, `TMDBAPIKey`, `TMDBBearerToken`, or `TMDBProxyBaseURL`)
+    /// and falls back to keyless HTTPS public endpoints (iTunes Search CN + TVmaze) so Home posters still load
+    /// without manual API key setup.
     public func resolveRichMetadata(for parsed: ParsedMediaFilename, explicitAPIKey: String? = nil) async -> HomeMediaMetadata? {
         let cacheKey = "\(parsed.title.lowercased())|\(parsed.year.map(String.init) ?? "")"
         if let hit = richCache[cacheKey] { return hit }
         if missCache.contains(cacheKey) { return nil }
-
-        let apiKey = (explicitAPIKey ?? Self.configuredAPIKey())?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard !apiKey.isEmpty, !parsed.title.isEmpty else { return nil }
+        guard !parsed.title.isEmpty else { return nil }
 
         let isSeries = parsed.season != nil || parsed.episode != nil
-        let endpointPath = isSeries ? "https://api.themoviedb.org/3/search/tv" : "https://api.themoviedb.org/3/search/multi"
-        var comps = URLComponents(string: endpointPath)!
+
+        if let tmdbMeta = await fetchTMDBMetadata(for: parsed, isSeries: isSeries, explicitAPIKey: explicitAPIKey) {
+            storeRich(tmdbMeta, for: cacheKey)
+            return tmdbMeta
+        }
+
+        if let itunesMeta = await fetchITunesMetadata(for: parsed, isSeries: isSeries) {
+            storeRich(itunesMeta, for: cacheKey)
+            return itunesMeta
+        }
+
+        if isSeries, let tvmazeMeta = await fetchTVmazeMetadata(for: parsed) {
+            storeRich(tvmazeMeta, for: cacheKey)
+            return tvmazeMeta
+        }
+
+        recordMiss(cacheKey)
+        return nil
+    }
+
+    private func fetchTMDBMetadata(for parsed: ParsedMediaFilename, isSeries: Bool, explicitAPIKey: String?) async -> HomeMediaMetadata? {
+        let config = Self.resolvedTMDBConfig(explicitAPIKey: explicitAPIKey)
+        guard let config else { return nil }
+
+        let endpointPath = isSeries ? "/search/tv" : "/search/multi"
+        let baseString: String
+        switch config {
+        case .proxy(let baseURL):
+            baseString = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + endpointPath
+        case .apiKey, .bearer:
+            baseString = "https://api.themoviedb.org/3" + endpointPath
+        }
+        guard var comps = URLComponents(string: baseString) else { return nil }
         var items = [
-            URLQueryItem(name: "api_key", value: apiKey),
             URLQueryItem(name: "query", value: parsed.title),
             URLQueryItem(name: "language", value: "zh-CN")
         ]
+        if case .apiKey(let apiKey) = config {
+            items.append(URLQueryItem(name: "api_key", value: apiKey))
+        }
         if isSeries, let year = parsed.year {
             items.append(URLQueryItem(name: "first_air_date_year", value: String(year)))
         }
@@ -322,12 +390,15 @@ public actor MediaPosterMetadataResolver {
 
         var request = URLRequest(url: url)
         request.timeoutInterval = 6
+        request.setValue("application/json", forHTTPHeaderField: "accept")
+        if case .bearer(let token) = config {
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
         guard let (data, response) = try? await session.data(for: request),
               let http = response as? HTTPURLResponse,
               (200...299).contains(http.statusCode),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let results = json["results"] as? [[String: Any]] else {
-            recordMiss(cacheKey)
             return nil
         }
 
@@ -347,11 +418,7 @@ public actor MediaPosterMetadataResolver {
                 return !poster.isEmpty
             }) ?? results.first
         }()
-
-        guard let item = matchedItem else {
-            recordMiss(cacheKey)
-            return nil
-        }
+        guard let item = matchedItem else { return nil }
 
         let posterPath = (item["poster_path"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         let backdropPath = (item["backdrop_path"] as? String).flatMap { $0.isEmpty ? nil : $0 }
@@ -364,23 +431,132 @@ public actor MediaPosterMetadataResolver {
         let mediaType = (item["media_type"] as? String)?.lowercased() ?? ""
         let resolvedIsSeries = isSeries || mediaType == "tv" || (item["first_air_date"] != nil)
 
-        guard posterURL != nil || backdropURL != nil else {
-            recordMiss(cacheKey)
-            return nil
-        }
-
-        let metadata = HomeMediaMetadata(
+        guard posterURL != nil || backdropURL != nil else { return nil }
+        return HomeMediaMetadata(
             posterURL: posterURL,
             backdropURL: backdropURL,
             overview: overview,
             releaseDate: releaseDate,
             isSeries: resolvedIsSeries
         )
+    }
+
+    private func fetchITunesMetadata(for parsed: ParsedMediaFilename, isSeries: Bool) async -> HomeMediaMetadata? {
+        for country in ["cn", "us"] {
+            guard var comps = URLComponents(string: "https://itunes.apple.com/search") else { return nil }
+            comps.queryItems = [
+                URLQueryItem(name: "term", value: parsed.title),
+                URLQueryItem(name: "country", value: country),
+                URLQueryItem(name: "media", value: isSeries ? "tvShow" : "movie"),
+                URLQueryItem(name: "entity", value: isSeries ? "tvSeason" : "movie"),
+                URLQueryItem(name: "limit", value: "5")
+            ]
+            guard let url = comps.url else { continue }
+            var request = URLRequest(url: url)
+            request.timeoutInterval = 6
+            guard let (data, response) = try? await session.data(for: request),
+                  let http = response as? HTTPURLResponse,
+                  (200...299).contains(http.statusCode),
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let results = json["results"] as? [[String: Any]],
+                  !results.isEmpty else {
+                continue
+            }
+            let preferred = results.first(where: { item in
+                guard let yr = parsed.year, let release = item["releaseDate"] as? String else { return false }
+                return release.hasPrefix("\(yr)-")
+            }) ?? results.first
+            guard let item = preferred,
+                  let posterURL = Self.upgradedITunesArtworkURL(item["artworkUrl100"] as? String) else {
+                continue
+            }
+            let rawDesc = ((item["longDescription"] as? String) ?? (item["shortDescription"] as? String))?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawDate = (item["releaseDate"] as? String).map { String($0.prefix(10)) }
+            return HomeMediaMetadata(
+                posterURL: posterURL,
+                backdropURL: posterURL,
+                overview: (rawDesc?.isEmpty == false) ? rawDesc : nil,
+                releaseDate: rawDate,
+                isSeries: isSeries
+            )
+        }
+        return nil
+    }
+
+    private func fetchTVmazeMetadata(for parsed: ParsedMediaFilename) async -> HomeMediaMetadata? {
+        guard var comps = URLComponents(string: "https://api.tvmaze.com/search/shows") else { return nil }
+        comps.queryItems = [URLQueryItem(name: "q", value: parsed.title)]
+        guard let url = comps.url else { return nil }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 6
+        guard let (data, response) = try? await session.data(for: request),
+              let http = response as? HTTPURLResponse,
+              (200...299).contains(http.statusCode),
+              let results = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]],
+              let show = results.first?["show"] as? [String: Any],
+              let image = show["image"] as? [String: Any],
+              let rawURL = (image["original"] as? String) ?? (image["medium"] as? String),
+              let posterURL = URL(string: rawURL.replacingOccurrences(of: "http://", with: "https://")) else {
+            return nil
+        }
+        let summary = (show["summary"] as? String)?
+            .replacingOccurrences(of: #"<[^>]+>"#, with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let premiered = show["premiered"] as? String
+        return HomeMediaMetadata(
+            posterURL: posterURL,
+            backdropURL: posterURL,
+            overview: (summary?.isEmpty == false) ? summary : nil,
+            releaseDate: premiered,
+            isSeries: true
+        )
+    }
+
+    private func storeRich(_ metadata: HomeMediaMetadata, for cacheKey: String) {
         if richCache.count >= 512 { richCache.removeAll() }
         if memoryCache.count >= 512 { memoryCache.removeAll() }
         richCache[cacheKey] = metadata
-        if let posterURL { memoryCache[cacheKey] = posterURL }
-        return metadata
+        if let posterURL = metadata.posterURL { memoryCache[cacheKey] = posterURL }
+    }
+
+    static func upgradedITunesArtworkURL(_ raw: String?) -> URL? {
+        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+        let upgraded = raw
+            .replacingOccurrences(of: "100x100bb", with: "600x600bb")
+            .replacingOccurrences(of: "100x100-75", with: "600x600-75")
+            .replacingOccurrences(of: "http://", with: "https://")
+        return URL(string: upgraded)
+    }
+
+    private enum TMDBResolvedConfig {
+        case proxy(String)
+        case bearer(String)
+        case apiKey(String)
+    }
+
+    private static func resolvedTMDBConfig(explicitAPIKey: String?) -> TMDBResolvedConfig? {
+        func sanitized(_ value: String?) -> String? {
+            guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !trimmed.isEmpty,
+                  !trimmed.hasPrefix("$(") else { return nil }
+            return trimmed
+        }
+        if let explicit = sanitized(explicitAPIKey) {
+            return .apiKey(explicit)
+        }
+        if let userKey = sanitized(UserDefaults.standard.string(forKey: "plozz.tmdb.api_key")) {
+            return .apiKey(userKey)
+        }
+        if let proxy = sanitized(Bundle.main.object(forInfoDictionaryKey: "TMDBProxyBaseURL") as? String) {
+            return .proxy(proxy)
+        }
+        if let bearer = sanitized(Bundle.main.object(forInfoDictionaryKey: "TMDBBearerToken") as? String) {
+            return .bearer(bearer)
+        }
+        if let plistKey = sanitized(Bundle.main.object(forInfoDictionaryKey: "TMDBAPIKey") as? String) {
+            return .apiKey(plistKey)
+        }
+        return nil
     }
 
     /// Resolves a TMDB `w342` poster URL when a TMDB API key is configured in UserDefaults (`plozz.tmdb.api_key`)
@@ -401,12 +577,5 @@ public actor MediaPosterMetadataResolver {
             let evicted = missOrder.removeFirst()
             missCache.remove(evicted)
         }
-    }
-
-    private static func configuredAPIKey() -> String? {
-        if let key = UserDefaults.standard.string(forKey: "plozz.tmdb.api_key"), !key.isEmpty {
-            return key
-        }
-        return Bundle.main.object(forInfoDictionaryKey: "TMDBAPIKey") as? String
     }
 }

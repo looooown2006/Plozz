@@ -439,10 +439,11 @@ public struct PersonalMediaHomeDashboardView: View {
                     limit: 12,
                     to: &collected,
                     makeItem: { entry in
-                        let cat = Self.inferCategory(title: cleanTitle(from: entry.name), fileName: entry.name, path: entry.relativePath, mediaType: nil)
+                        let displayTitle = cleanTitle(from: entry.name, relativePath: entry.relativePath)
+                        let cat = Self.inferCategory(title: displayTitle, fileName: entry.name, path: entry.relativePath, mediaType: nil)
                         return HomeShowcaseVideoItem(
                             id: "local::\(source.resolveURL().appendingPathComponent(entry.relativePath).path)",
-                            title: cleanTitle(from: entry.name),
+                            title: displayTitle,
                             fileName: entry.name,
                             relativePath: entry.relativePath,
                             sourceLabel: source.displayName,
@@ -498,7 +499,7 @@ public struct PersonalMediaHomeDashboardView: View {
         var anyChanged = false
         for idx in updated.indices where updated[idx].posterURL == nil || updated[idx].backdropURL == nil {
             guard !Task.isCancelled else { return }
-            let parsed = MediaFilenameParser.parse(updated[idx].fileName)
+            let parsed = MediaFilenameParser.resolveDisplayTitle(fileName: updated[idx].fileName, relativePath: updated[idx].relativePath)
             if let rich = await MediaPosterMetadataResolver.shared.resolveRichMetadata(for: parsed) {
                 if updated[idx].posterURL == nil { updated[idx].posterURL = rich.posterURL }
                 if updated[idx].backdropURL == nil { updated[idx].backdropURL = rich.backdropURL }
@@ -530,7 +531,7 @@ public struct PersonalMediaHomeDashboardView: View {
     }
 
     private func makeCloudShowcaseItem(account: CloudDriveAccount, entry: RemoteFileEntry) -> HomeShowcaseVideoItem {
-        let title = cleanTitle(from: entry.name)
+        let title = cleanTitle(from: entry.name, relativePath: entry.relativePath)
         let cat = Self.inferCategory(title: title, fileName: entry.name, path: entry.relativePath, mediaType: nil)
         return HomeShowcaseVideoItem(
             id: "\(account.id)::\(entry.relativePath)",
@@ -781,8 +782,10 @@ public struct PersonalMediaHomeDashboardView: View {
         return Self.videoExtensions.contains(ext)
     }
 
-    private func cleanTitle(from fileName: String) -> String {
-        let parsed = MediaFilenameParser.parse(fileName)
+    private func cleanTitle(from fileName: String, relativePath: String = "") -> String {
+        let parsed = relativePath.isEmpty
+            ? MediaFilenameParser.parse(fileName)
+            : MediaFilenameParser.resolveDisplayTitle(fileName: fileName, relativePath: relativePath)
         if let ep = parsed.episodeLabel {
             return "\(parsed.title) · \(ep)"
         }
@@ -900,6 +903,7 @@ private struct HomeHeroSlideView: View {
                                 homePosterGradient(for: item.title)
                             }
                         }
+                        .id(artworkURL)
                     } else {
                         homePosterGradient(for: item.title)
                     }
@@ -1133,6 +1137,7 @@ private struct HomePosterTileView: View {
                                 fallbackPoster
                             }
                         }
+                        .id(posterURL)
                     } else {
                         fallbackPoster
                     }

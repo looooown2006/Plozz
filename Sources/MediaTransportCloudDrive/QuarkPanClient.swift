@@ -706,6 +706,32 @@ public struct QuarkPanClient: CloudDriveMutableBackendClient, Sendable {
         return fallbackStreams
     }
 
+    public static func resolutionRank(_ resolution: String) -> Int {
+        switch resolution.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "raw", "original", "原画": return 0
+        case "4k", "uhd", "2160p", "2160": return 1
+        case "2k", "qhd", "1440p", "1440": return 2
+        case "super", "fhd", "1080p", "1080", "超清": return 3
+        case "high", "hd", "720p", "720", "高清": return 4
+        case "normal", "sd", "480p", "480", "标清": return 5
+        case "low", "ld", "360p", "360", "流畅": return 6
+        default: return 7
+        }
+    }
+
+    public static func resolutionDisplayName(_ resolution: String) -> String {
+        switch resolution.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "raw", "original", "原画": return "原画"
+        case "4k", "uhd", "2160p", "2160": return "4K"
+        case "2k", "qhd", "1440p", "1440": return "2K"
+        case "super", "fhd", "1080p", "1080", "超清": return "超清 1080P"
+        case "high", "hd", "720p", "720", "高清": return "高清 720P"
+        case "normal", "sd", "480p", "480", "标清": return "标清 480P"
+        case "low", "ld", "360p", "360", "流畅": return "流畅 360P"
+        default: return resolution.uppercased()
+        }
+    }
+
     private func fetchVideoPlayStreams(
         path: String,
         supports: String,
@@ -734,20 +760,39 @@ public struct QuarkPanClient: CloudDriveMutableBackendClient, Sendable {
         let refreshedTokens = Self.mergingSetCookies(from: response, into: tokens)
         let videoList = (json["data"] as? [String: Any])?["video_list"]
         let list = videoList as? [[String: Any]] ?? []
-        let order = ["4k", "2k", "super", "high", "normal", "low"]
         let streams = try list.compactMap { (item: [String: Any]) throws -> QuarkPanPlayableStream? in
             let info = item["video_info"] as? [String: Any]
             guard let raw = (info?["url"] as? String) ?? (item["url"] as? String), !raw.isEmpty else { return nil }
             let streamURL = try CloudDriveURLValidator.validateDownloadURL(raw, provider: "Quark Pan", requireHTTPS: true)
             let streamHeaders = (try? Self.scopedDownloadHeaders(for: streamURL, tokens: refreshedTokens)) ?? [:]
+            let rawResolution = (item["resolution"] as? String)
+                ?? (info?["resolution"] as? String)
+                ?? "normal"
+            let format = (item["format"] as? String)
+                ?? (info?["format"] as? String)
+                ?? ""
+            let sizeBytes = (item["size"] as? NSNumber)?.int64Value
+                ?? (info?["size"] as? NSNumber)?.int64Value
+                ?? 0
             return QuarkPanPlayableStream(
-                resolution: item["resolution"] as? String ?? "normal",
+                resolution: rawResolution,
                 url: streamURL,
-                format: item["format"] as? String ?? "",
-                sizeBytes: (item["size"] as? NSNumber)?.int64Value ?? (info?["size"] as? NSNumber)?.int64Value ?? 0,
+                format: format,
+                sizeBytes: sizeBytes,
                 headers: streamHeaders
             )
-        }.sorted { order.firstIndex(of: $0.resolution.lowercased()) ?? order.count < order.firstIndex(of: $1.resolution.lowercased()) ?? order.count }
+        }.sorted { lhs, rhs in
+            let lr = Self.resolutionRank(lhs.resolution)
+            let rr = Self.resolutionRank(rhs.resolution)
+            if lr != rr { return lr < rr }
+            return lhs.sizeBytes > rhs.sizeBytes
+        }
+        if !streams.isEmpty {
+            plozzDebugLog("播放", "夸克转码清晰度列表", meta: [
+                "path": path,
+                "streams": streams.map { "\($0.resolution)(\($0.format),\($0.sizeBytes))" }.joined(separator: ",")
+            ])
+        }
         return streams
     }
 

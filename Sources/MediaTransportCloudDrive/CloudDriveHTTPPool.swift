@@ -130,6 +130,12 @@ public enum CloudDriveRedirectHeaderPolicy {
         if isQuarkOrigin && isQuarkCDN {
             return true
         }
+        // Baidu Pan (`pan.baidu.com`, `d.pcs.baidu.com`) 302-redirects to PCS CDN (`*.baidupcs.com`).
+        let isBaiduOrigin = a == "baidu.com" || a.hasSuffix(".baidu.com") || a == "baidupcs.com" || a.hasSuffix(".baidupcs.com")
+        let isBaiduCDN = b == "baidu.com" || b.hasSuffix(".baidu.com") || b == "baidupcs.com" || b.hasSuffix(".baidupcs.com")
+        if isBaiduOrigin && isBaiduCDN {
+            return true
+        }
         return false
     }
 }

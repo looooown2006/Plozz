@@ -103,21 +103,26 @@ private final class MainActorPlayerObserverBag {
     private var timeObserver: Any?
     private var endObserver: NSObjectProtocol?
     private var statusObservation: NSKeyValueObservation?
+    private var timeControlObservation: NSKeyValueObservation?
 
     func store(
         player: AVPlayer,
         timeObserver: Any?,
         endObserver: NSObjectProtocol?,
-        statusObservation: NSKeyValueObservation?
+        statusObservation: NSKeyValueObservation?,
+        timeControlObservation: NSKeyValueObservation? = nil
     ) {
         clear()
         self.player = player
         self.timeObserver = timeObserver
         self.endObserver = endObserver
         self.statusObservation = statusObservation
+        self.timeControlObservation = timeControlObservation
     }
 
     func clear() {
+        timeControlObservation?.invalidate()
+        timeControlObservation = nil
         statusObservation?.invalidate()
         statusObservation = nil
         if let endObserver {
@@ -154,6 +159,11 @@ public final class DirectMediaPlayerController: ObservableObject {
     @Published public private(set) var externalSubtitleName: String?
     @Published public private(set) var didReachEnd: Bool = false
     @Published public private(set) var loadErrorMessage: String?
+    @Published public private(set) var isBuffering: Bool = true
+    @Published public private(set) var bufferingStatusText: String = "正在连接视频…"
+    @Published public private(set) var availableQuarkStreams: [QuarkPanPlayableStream] = []
+    @Published public private(set) var selectedQuarkResolution: String?
+    @Published public private(set) var isPlayingDirectOriginal: Bool = true
     @Published public var isPiPRequested: Bool = false
 
     public var isPiPSupported: Bool {
@@ -179,6 +189,8 @@ public final class DirectMediaPlayerController: ObservableObject {
     private var playbackSetupTask: Task<Void, Never>?
     private var transcodeSwitchTask: Task<Void, Never>?
     private var directRefreshTask: Task<Void, Never>?
+    private var quarkQualityProbeTask: Task<Void, Never>?
+    private var originalDirectItem: DirectPlaybackItem?
     private var attemptedQuarkFallbackIDs: Set<String> = []
     private var attemptedDirectRefreshIDs: Set<String> = []
 
@@ -201,7 +213,8 @@ public final class DirectMediaPlayerController: ObservableObject {
         item: DirectPlaybackItem,
         recordsStore: PersonalMediaRecordsStore = .shared,
         defaultSpeed: Double = 1.0,
-        forceReload: Bool = false
+        forceReload: Bool = false,
+        preserveQualityState: Bool = false
     ) {
         if !forceReload, activeItem?.id == item.id, player != nil, loadErrorMessage == nil {
             return
@@ -209,14 +222,24 @@ public final class DirectMediaPlayerController: ObservableObject {
         let preservedHistoryItem: DirectPlaybackItem? = (item.url.host == "127.0.0.1" && persistentHistoryItem?.id == item.id)
             ? persistentHistoryItem
             : (item.url.host == "127.0.0.1" ? nil : item)
+        let savedStreams = (preserveQualityState && activeItem?.id == item.id) ? availableQuarkStreams : []
+        let savedOriginal = (preserveQualityState && activeItem?.id == item.id) ? originalDirectItem : nil
+        let savedResolution = (preserveQualityState && activeItem?.id == item.id) ? selectedQuarkResolution : nil
+        let savedIsDirect = (preserveQualityState && activeItem?.id == item.id) ? isPlayingDirectOriginal : true
         teardown(saveHistory: activeItem != nil)
         playbackGeneration &+= 1
         let generation = playbackGeneration
         self.recordsStore = recordsStore
         self.activeItem = item
         self.persistentHistoryItem = preservedHistoryItem
+        self.availableQuarkStreams = savedStreams
+        self.originalDirectItem = savedOriginal ?? (item.url.host != "127.0.0.1" ? item : nil)
+        self.selectedQuarkResolution = savedResolution
+        self.isPlayingDirectOriginal = savedIsDirect
         self.didReachEnd = false
         self.loadErrorMessage = nil
+        self.isBuffering = true
+        self.bufferingStatusText = "正在连接视频…"
         self.duration = 0
         self.currentTime = item.startPosition
         self.didPerformInitialSeek = (item.startPosition <= 0)
@@ -240,6 +263,7 @@ public final class DirectMediaPlayerController: ObservableObject {
             let isQuarkVideo = item.inferredCategory != .audio
                 && (item.cloudProvider == "quark_pan" || item.sourceKind == "quark_pan")
             if isQuarkVideo,
+               !preserveQualityState,
                item.url.host != "127.0.0.1",
                Self.isNonNativeAVPlayerContainer(item.fileName),
                let fileID = item.cloudFileID,
@@ -247,39 +271,30 @@ public final class DirectMediaPlayerController: ObservableObject {
                !self.attemptedQuarkFallbackIDs.contains(item.id),
                let tokens = await CloudDriveAccountStore.shared.tokens(for: accountID) {
                 self.attemptedQuarkFallbackIDs.insert(item.id)
+                self.bufferingStatusText = "正在获取夸克转码流…"
                 if let streams = try? await QuarkPanClient().resolveVideoPlayStreams(fid: fileID, tokens: tokens),
                    let stream = streams.first {
-                    let streamHeaders = !stream.headers.isEmpty
-                        ? stream.headers
-                        : ((try? QuarkPanClient.scopedDownloadHeaders(for: stream.url, tokens: tokens)) ?? [:])
-                    let streamExt: String = {
-                        let urlExt = stream.url.pathExtension.lowercased()
-                        if urlExt == "m3u8" || stream.format.lowercased().contains("m3u8") || stream.format.lowercased().contains("hls") {
-                            return "m3u8"
-                        }
-                        return "mp4"
-                    }()
-                    let baseName = URL(fileURLWithPath: item.fileName).deletingPathExtension().lastPathComponent
-                    let transcodeName = "\(baseName.isEmpty ? "transcode" : baseName).\(streamExt)"
-                    effectiveItem = DirectPlaybackItem(
-                        id: item.id,
-                        title: item.title,
-                        fileName: transcodeName,
-                        url: stream.url,
-                        startPosition: item.startPosition,
-                        httpHeaders: streamHeaders,
-                        sourceName: item.sourceName,
-                        sourceKind: item.sourceKind,
-                        byteSize: stream.sizeBytes > 0 ? stream.sizeBytes : item.byteSize,
-                        cloudProvider: item.cloudProvider,
-                        cloudAccountID: item.cloudAccountID,
-                        cloudFileID: item.cloudFileID
-                    )
-                    plozzDebugLog("播放", "非原生容器自动切换夸克转码流", meta: ["file": item.fileName, "ext": streamExt])
+                    self.availableQuarkStreams = streams
+                    self.selectedQuarkResolution = stream.resolution
+                    self.isPlayingDirectOriginal = false
+                    effectiveItem = Self.buildQuarkStreamItem(base: item, stream: stream, startPosition: item.startPosition, tokens: tokens)
+                    plozzDebugLog("播放", "非原生容器自动切换夸克转码流", meta: [
+                        "file": item.fileName,
+                        "resolution": stream.resolution,
+                        "format": stream.format,
+                        "availableCount": String(streams.count)
+                    ])
                 }
+            } else if isQuarkVideo,
+                      !preserveQualityState,
+                      self.availableQuarkStreams.isEmpty,
+                      let fileID = item.cloudFileID,
+                      let accountID = item.cloudAccountID {
+                self.probeQuarkQualitiesInBackground(fileID: fileID, accountID: accountID, generation: generation)
             }
             guard !Task.isCancelled, self.playbackGeneration == generation else { return }
 
+            self.bufferingStatusText = "正在缓冲…"
             var playbackURL = effectiveItem.url
             let lowerKind = effectiveItem.sourceKind.lowercased()
             let needsLoopback = !effectiveItem.normalizedStreamingHeaders.isEmpty
@@ -349,6 +364,9 @@ public final class DirectMediaPlayerController: ObservableObject {
                 switch status {
                 case .readyToPlay:
                     self.loadErrorMessage = nil
+                    if self.player?.timeControlStatus != .waitingToPlayAtSpecifiedRate {
+                        self.isBuffering = false
+                    }
                     if dur.isFinite, dur > 0 {
                         self.duration = dur
                     }
@@ -358,6 +376,7 @@ public final class DirectMediaPlayerController: ObservableObject {
                         self.player?.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero)
                     }
                 case .failed:
+                    self.isBuffering = false
                     let numericCode = Int(errorCode) ?? 0
                     let isFormatError = Self.isFormatUnsupportedError(code: numericCode)
                     let baseMessage = errorDesc ?? "视频加载失败，请检查网络或访问凭证"
@@ -433,11 +452,37 @@ public final class DirectMediaPlayerController: ObservableObject {
             }
         }
 
+        let timeControlObs = avPlayer.observe(\.timeControlStatus, options: [.initial, .new]) { [weak self] observedPlayer, _ in
+            let state = observedPlayer.timeControlStatus
+            let itemStatus = observedPlayer.currentItem?.status ?? .unknown
+            Task { @MainActor [weak self] in
+                guard let self, self.playbackGeneration == generation else { return }
+                switch state {
+                case .waitingToPlayAtSpecifiedRate:
+                    if self.loadErrorMessage == nil {
+                        self.isBuffering = true
+                        self.bufferingStatusText = "正在缓冲…"
+                    }
+                case .playing:
+                    self.isBuffering = false
+                    self.isPaused = false
+                case .paused:
+                    self.isPaused = true
+                    if itemStatus == .readyToPlay || itemStatus == .failed {
+                        self.isBuffering = false
+                    }
+                @unknown default:
+                    break
+                }
+            }
+        }
+
         observerBag.store(
             player: avPlayer,
             timeObserver: timeObs,
             endObserver: endObs,
-            statusObservation: statusObs
+            statusObservation: statusObs,
+            timeControlObservation: timeControlObs
         )
 
         avPlayer.play()
@@ -483,6 +528,91 @@ public final class DirectMediaPlayerController: ObservableObject {
         }
     }
 
+    private static func buildQuarkStreamItem(
+        base: DirectPlaybackItem,
+        stream: QuarkPanPlayableStream,
+        startPosition: TimeInterval,
+        tokens: CloudDriveTokens?
+    ) -> DirectPlaybackItem {
+        let streamHeaders: [String: String] = {
+            if !stream.headers.isEmpty { return stream.headers }
+            if let tokens {
+                return (try? QuarkPanClient.scopedDownloadHeaders(for: stream.url, tokens: tokens)) ?? [:]
+            }
+            return [:]
+        }()
+        let streamExt: String = {
+            let urlExt = stream.url.pathExtension.lowercased()
+            if urlExt == "m3u8" || stream.format.lowercased().contains("m3u8") || stream.format.lowercased().contains("hls") {
+                return "m3u8"
+            }
+            return "mp4"
+        }()
+        let baseName = URL(fileURLWithPath: base.fileName).deletingPathExtension().lastPathComponent
+        let transcodeName = "\(baseName.isEmpty ? "transcode" : baseName).\(streamExt)"
+        return DirectPlaybackItem(
+            id: base.id,
+            title: base.title,
+            fileName: transcodeName,
+            url: stream.url,
+            startPosition: startPosition,
+            httpHeaders: streamHeaders,
+            sourceName: base.sourceName,
+            sourceKind: base.sourceKind,
+            byteSize: stream.sizeBytes > 0 ? stream.sizeBytes : base.byteSize,
+            cloudProvider: base.cloudProvider,
+            cloudAccountID: base.cloudAccountID,
+            cloudFileID: base.cloudFileID
+        )
+    }
+
+    private func probeQuarkQualitiesInBackground(fileID: String, accountID: String, generation: UInt64) {
+        quarkQualityProbeTask?.cancel()
+        quarkQualityProbeTask = Task { @MainActor [weak self] in
+            guard let tokens = await CloudDriveAccountStore.shared.tokens(for: accountID),
+                  let streams = try? await QuarkPanClient().resolveVideoPlayStreams(fid: fileID, tokens: tokens),
+                  !Task.isCancelled,
+                  let self,
+                  self.playbackGeneration == generation else { return }
+            self.availableQuarkStreams = streams
+        }
+    }
+
+    public func switchToQuarkQuality(_ stream: QuarkPanPlayableStream) async {
+        guard let base = originalDirectItem ?? activeItem else { return }
+        let accountID = base.cloudAccountID
+        let tokens: CloudDriveTokens? = if let accountID {
+            await CloudDriveAccountStore.shared.tokens(for: accountID)
+        } else {
+            nil
+        }
+        selectedQuarkResolution = stream.resolution
+        isPlayingDirectOriginal = false
+        let nextItem = Self.buildQuarkStreamItem(base: base, stream: stream, startPosition: currentTime, tokens: tokens)
+        load(item: nextItem, recordsStore: recordsStore ?? .shared, defaultSpeed: playbackSpeed, forceReload: true, preserveQualityState: true)
+    }
+
+    public func switchToOriginalDirectStream() {
+        guard let original = originalDirectItem else { return }
+        selectedQuarkResolution = nil
+        isPlayingDirectOriginal = true
+        let resumeOriginal = DirectPlaybackItem(
+            id: original.id,
+            title: original.title,
+            fileName: original.fileName,
+            url: original.url,
+            startPosition: currentTime,
+            httpHeaders: original.httpHeaders,
+            sourceName: original.sourceName,
+            sourceKind: original.sourceKind,
+            byteSize: original.byteSize,
+            cloudProvider: original.cloudProvider,
+            cloudAccountID: original.cloudAccountID,
+            cloudFileID: original.cloudFileID
+        )
+        load(item: resumeOriginal, recordsStore: recordsStore ?? .shared, defaultSpeed: playbackSpeed, forceReload: true, preserveQualityState: true)
+    }
+
     public func switchToQuarkTranscodeStream() async {
         await performQuarkTranscodeSwitch(force: true)
     }
@@ -505,28 +635,22 @@ public final class DirectMediaPlayerController: ObservableObject {
         } else {
             attemptedQuarkFallbackIDs.insert(item.id)
         }
+        isBuffering = true
+        bufferingStatusText = "正在获取夸克转码流…"
         guard let tokens = await CloudDriveAccountStore.shared.tokens(for: accountID) else { return }
         guard !Task.isCancelled, self.playbackGeneration == generation else { return }
         do {
             let streams = try await QuarkPanClient().resolveVideoPlayStreams(fid: fileID, tokens: tokens)
             guard !Task.isCancelled, self.playbackGeneration == generation else { return }
             guard let stream = streams.first else { throw MediaTransportError.protocolViolation(reason: "Quark Pan transcode stream missing") }
-            let headers = !stream.headers.isEmpty ? stream.headers : (try QuarkPanClient.scopedDownloadHeaders(for: stream.url, tokens: tokens))
-            let streamExt: String = {
-                let urlExt = stream.url.pathExtension.lowercased()
-                if urlExt == "m3u8" || stream.format.lowercased().contains("m3u8") || stream.format.lowercased().contains("hls") {
-                    return "m3u8"
-                }
-                return "mp4"
-            }()
-            let baseName = URL(fileURLWithPath: item.fileName).deletingPathExtension().lastPathComponent
-            let transcodeName = "\(baseName.isEmpty ? "transcode" : baseName).\(streamExt)"
-            let localURL = try await CloudMediaLoopbackProxy.shared.register(url: stream.url, headers: headers, preferredFileName: transcodeName, accountID: item.cloudAccountID)
-            guard !Task.isCancelled, self.playbackGeneration == generation else { return }
-            let fallbackItem = DirectPlaybackItem(id: item.id, title: item.title, fileName: transcodeName, url: localURL, startPosition: currentTime, httpHeaders: [:], sourceName: item.sourceName, sourceKind: item.sourceKind, byteSize: stream.sizeBytes, cloudProvider: item.cloudProvider, cloudAccountID: item.cloudAccountID, cloudFileID: item.cloudFileID)
-            load(item: fallbackItem, recordsStore: recordsStore ?? .shared, defaultSpeed: playbackSpeed, forceReload: true)
+            availableQuarkStreams = streams
+            selectedQuarkResolution = stream.resolution
+            isPlayingDirectOriginal = false
+            let fallbackItem = Self.buildQuarkStreamItem(base: originalDirectItem ?? item, stream: stream, startPosition: currentTime, tokens: tokens)
+            load(item: fallbackItem, recordsStore: recordsStore ?? .shared, defaultSpeed: playbackSpeed, forceReload: true, preserveQualityState: true)
         } catch {
             guard !Task.isCancelled, self.playbackGeneration == generation else { return }
+            isBuffering = false
             loadErrorMessage = "在线转码流切换失败：\(error.localizedDescription)"
             plozzDebugLog("播放", level: "error", "夸克在线转码流切换失败", meta: ["file": item.fileName, "error": error.localizedDescription])
         }
@@ -771,6 +895,8 @@ public final class DirectMediaPlayerController: ObservableObject {
         transcodeSwitchTask = nil
         directRefreshTask?.cancel()
         directRefreshTask = nil
+        quarkQualityProbeTask?.cancel()
+        quarkQualityProbeTask = nil
         trackLoaderTask?.cancel()
         trackLoaderTask = nil
         subtitleLoaderTask?.cancel()
@@ -944,6 +1070,9 @@ public struct DirectMediaPlayerSheet: View {
             videoSurfaceLayer
             externalSubtitleLayer
             enhancementOverlayLayer
+            if (controller.player == nil || controller.isBuffering) && controller.loadErrorMessage == nil {
+                bufferingOverlay
+            }
             topLeadingButtonsBar
             if let errorMessage = controller.loadErrorMessage {
                 playbackErrorOverlay(message: errorMessage)
@@ -953,6 +1082,11 @@ public struct DirectMediaPlayerSheet: View {
             }
         }
         #if os(iOS)
+        .background {
+            DirectPlayerOrientationAttachment()
+                .frame(width: 0, height: 0)
+                .allowsHitTesting(false)
+        }
         .statusBarHidden()
         #endif
         .task(id: currentItem.id) {
@@ -1219,10 +1353,54 @@ public struct DirectMediaPlayerSheet: View {
             .buttonStyle(.plain)
             #endif
             .accessibilityLabel("播放选项")
+
+            #if os(iOS)
+            Button {
+                togglePlayerOrientation()
+            } label: {
+                Image(systemName: "rotate.right")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.white.opacity(0.92))
+                    .padding(10)
+                    .background(.black.opacity(0.45), in: Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("切换横竖屏")
+            #endif
+
+            if currentItem.inferredCategory != .audio,
+               (currentItem.cloudProvider == "quark_pan" || currentItem.sourceKind == "quark_pan") {
+                Button {
+                    showingQuickSettings = true
+                } label: {
+                    Text(controller.isPlayingDirectOriginal ? "原画" : QuarkPanClient.resolutionDisplayName(controller.selectedQuarkResolution ?? "normal"))
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.white.opacity(0.92))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(.black.opacity(0.45), in: Capsule())
+                }
+                #if os(iOS)
+                .buttonStyle(.plain)
+                #endif
+                .accessibilityLabel("切换清晰度")
+            }
         }
         .padding(.leading, 16)
         .padding(.top, 16)
     }
+
+    #if os(iOS)
+    private func togglePlayerOrientation() {
+        guard let scene = UIApplication.shared.connectedScenes
+            .compactMap({ $0 as? UIWindowScene })
+            .first(where: { $0.activationState == .foregroundActive }) else { return }
+        let target: UIInterfaceOrientationMask = scene.effectiveGeometry.interfaceOrientation.isLandscape ? .portrait : .landscapeRight
+        scene.requestGeometryUpdate(.iOS(interfaceOrientations: target)) { error in
+            plozzDebugLog("播放", level: "error", "手动切换横竖屏失败", meta: ["error": error.localizedDescription])
+        }
+    }
+    #endif
 
     private func playbackErrorOverlay(message: String) -> some View {
         VStack(spacing: 14) {
@@ -1327,11 +1505,24 @@ public struct DirectMediaPlayerSheet: View {
         .transition(.move(edge: .bottom).combined(with: .opacity))
     }
 
+    private var bufferingOverlay: some View {
+        VStack(spacing: 10) {
+            ProgressView()
+                .controlSize(.large)
+                .tint(.white)
+            Text(controller.bufferingStatusText)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.white.opacity(0.92))
+        }
+        .padding(.horizontal, 22)
+        .padding(.vertical, 16)
+        .background(.black.opacity(0.62), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .allowsHitTesting(false)
+    }
+
     private var loadingIndicator: some View {
-        ProgressView("正在加载视频…")
-            .tint(.white)
-            .foregroundStyle(.white)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        Color.black.ignoresSafeArea()
     }
 
     private func bindSleepTimerHooks() {
@@ -1381,6 +1572,54 @@ public struct DirectMediaPlayerSheet: View {
     }
 }
 
+#if os(iOS)
+private struct DirectPlayerOrientationAttachment: UIViewControllerRepresentable {
+    func makeUIViewController(context: Context) -> OrientationController {
+        OrientationController()
+    }
+
+    func updateUIViewController(_ uiViewController: OrientationController, context: Context) {}
+
+    static func dismantleUIViewController(_ uiViewController: OrientationController, coordinator: ()) {
+        uiViewController.releaseOrientation()
+    }
+
+    final class OrientationController: UIViewController {
+        private var didAcquire = false
+        private weak var trackedWindow: UIWindow?
+
+        override func viewDidAppear(_ animated: Bool) {
+            super.viewDidAppear(animated)
+            trackedWindow = view.window
+            if !didAcquire {
+                didAcquire = true
+                PlozzPlaybackOrientationLock.acquire()
+            }
+            view.window?.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
+            parent?.setNeedsUpdateOfSupportedInterfaceOrientations()
+            setNeedsUpdateOfSupportedInterfaceOrientations()
+            view.window?.windowScene?.requestGeometryUpdate(.iOS(interfaceOrientations: .allButUpsideDown)) { _ in }
+        }
+
+        func releaseOrientation() {
+            guard didAcquire else { return }
+            didAcquire = false
+            PlozzPlaybackOrientationLock.release()
+            let window = trackedWindow ?? viewIfLoaded?.window
+            window?.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
+            if !PlozzPlaybackOrientationLock.isUnlocked,
+               let window,
+               let scene = window.windowScene,
+               window.traitCollection.userInterfaceIdiom == .phone,
+               min(window.bounds.width, window.bounds.height) < 600,
+               scene.effectiveGeometry.interfaceOrientation.isLandscape {
+                scene.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait)) { _ in }
+            }
+        }
+    }
+}
+#endif
+
 /// Extracted quick settings sheet preventing SwiftUI expression type-check timeouts (Codex #10).
 private struct DirectPlayerQuickSettingsSheet: View {
     @ObservedObject var controller: DirectMediaPlayerController
@@ -1400,6 +1639,7 @@ private struct DirectPlayerQuickSettingsSheet: View {
     var body: some View {
         NavigationStack {
             List {
+                quarkQualitySection
                 speedSection
                 aspectRatioSection
                 chapterSection
@@ -1416,6 +1656,53 @@ private struct DirectPlayerQuickSettingsSheet: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("关闭") { dismiss() }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var quarkQualitySection: some View {
+        if currentItem.inferredCategory != .audio,
+           (currentItem.cloudProvider == "quark_pan" || currentItem.sourceKind == "quark_pan"),
+           !controller.availableQuarkStreams.isEmpty {
+            Section("清晰度（夸克）") {
+                Button {
+                    controller.switchToOriginalDirectStream()
+                    dismiss()
+                } label: {
+                    HStack {
+                        Text("原画直链")
+                            .foregroundStyle(.primary)
+                        Spacer()
+                        if controller.isPlayingDirectOriginal {
+                            Image(systemName: "checkmark").foregroundStyle(palette.accent)
+                        }
+                    }
+                }
+                ForEach(controller.availableQuarkStreams, id: \.self) { stream in
+                    let isSelected = !controller.isPlayingDirectOriginal
+                        && controller.selectedQuarkResolution?.caseInsensitiveCompare(stream.resolution) == .orderedSame
+                    Button {
+                        Task { await controller.switchToQuarkQuality(stream) }
+                        dismiss()
+                    } label: {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(QuarkPanClient.resolutionDisplayName(stream.resolution))
+                                    .foregroundStyle(.primary)
+                                if stream.sizeBytes > 0 {
+                                    Text(ByteCountFormatter.string(fromByteCount: stream.sizeBytes, countStyle: .file))
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            Spacer()
+                            if isSelected {
+                                Image(systemName: "checkmark").foregroundStyle(palette.accent)
+                            }
+                        }
+                    }
                 }
             }
         }

@@ -377,30 +377,41 @@ public struct BaiduPanClient: CloudDriveBackendClient, Sendable {
             ]
 
             var resolved: (dlink: String, size: Int64)?
-            for endpoint in [fileMetas, mediaInfo] {
+            let probeRetry = CloudDriveRetryPolicy(maxAttempts: 0)
+            for (endpoint, useWebUA) in [(fileMetas, true), (mediaInfo, false)] {
                 try Task.checkCancellation()
                 do {
                     let json = try await performGETJSON(
                         url: endpoint.url!,
                         tokens: effectiveTokens,
-                        useWebUA: true
+                        useWebUA: useWebUA,
+                        timeoutOverride: 8,
+                        retryPolicyOverride: probeRetry
                     )
                     try checkBaiduErrno(json)
                     let meta = (json["info"] as? [[String: Any]])?.first
                         ?? (json["list"] as? [[String: Any]])?.first
                         ?? (json["info"] as? [String: Any])
-                    guard let meta,
-                          let candidate = meta["dlink"] as? String,
-                          !candidate.isEmpty else {
+                    let candidate = (meta?["dlink"] as? String)
+                        ?? (json["dlink"] as? String)
+                        ?? (meta?["video_url"] as? String)
+                    guard let candidate, !candidate.isEmpty else {
+                        plozzDebugLog("播放", level: "error", "百度直链接口未返回 dlink", meta: ["path": endpoint.path, "file": relativePath])
                         continue
                     }
                     _ = try CloudDriveURLValidator.validateDownloadURL(candidate, provider: "Baidu Pan")
-                    resolved = (candidate, (meta["size"] as? NSNumber)?.int64Value ?? entry.size ?? 0)
+                    let resolvedSize = (meta?["size"] as? NSNumber)?.int64Value ?? entry.size ?? 0
+                    resolved = (candidate, resolvedSize)
                     break
                 } catch {
                     if error is CancellationError || (error as? URLError)?.code == .cancelled || Task.isCancelled {
                         throw error
                     }
+                    plozzDebugLog("播放", level: "error", "百度直链探测失败", meta: [
+                        "path": endpoint.path,
+                        "file": relativePath,
+                        "error": error.localizedDescription
+                    ])
                     if let transportError = error as? MediaTransportError,
                        case .authentication = transportError {
                         throw error
@@ -422,6 +433,7 @@ public struct BaiduPanClient: CloudDriveBackendClient, Sendable {
                 ]
                 dlink = pcs.url!.absoluteString
                 size = entry.size ?? 0
+                plozzDebugLog("播放", "百度回退 PCS 下载直链", meta: ["file": relativePath])
             }
         } else {
             var comps = URLComponents(string: "https://pan.baidu.com/rest/2.0/xpan/multimedia")!
@@ -541,10 +553,16 @@ public struct BaiduPanClient: CloudDriveBackendClient, Sendable {
         return Self.buildCookieTokens(cookieHeader: mergedCookie)
     }
 
-    private func performGETData(url: URL, tokens: CloudDriveTokens, useWebUA: Bool = false) async throws -> Data {
+    private func performGETData(
+        url: URL,
+        tokens: CloudDriveTokens,
+        useWebUA: Bool = false,
+        timeoutOverride: TimeInterval? = nil,
+        retryPolicyOverride: CloudDriveRetryPolicy? = nil
+    ) async throws -> Data {
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
-        request.timeoutInterval = 15
+        request.timeoutInterval = timeoutOverride ?? 15
         for (key, value) in tokens.extraHeaders where key != "X-Plozz-Auth-Mode" {
             request.setValue(value, forHTTPHeaderField: key)
         }
@@ -554,9 +572,9 @@ public struct BaiduPanClient: CloudDriveBackendClient, Sendable {
                 request.setValue(cookie, forHTTPHeaderField: "Cookie")
             }
         }
-        if useWebUA || Self.isWebCookieAuth(tokens) {
+        if useWebUA {
             request.setValue(Self.webBrowserUserAgent, forHTTPHeaderField: "User-Agent")
-        } else if request.value(forHTTPHeaderField: "User-Agent")?.isEmpty != false {
+        } else if request.value(forHTTPHeaderField: "User-Agent")?.isEmpty != false || Self.isWebCookieAuth(tokens) {
             request.setValue(Self.requiredUserAgent, forHTTPHeaderField: "User-Agent")
         }
         if request.value(forHTTPHeaderField: "Referer")?.isEmpty != false {
@@ -566,13 +584,25 @@ public struct BaiduPanClient: CloudDriveBackendClient, Sendable {
             request: request,
             session: session,
             providerName: "Baidu Pan",
-            retryPolicy: retryPolicy
+            retryPolicy: retryPolicyOverride ?? retryPolicy
         )
         return data
     }
 
-    private func performGETJSON(url: URL, tokens: CloudDriveTokens, useWebUA: Bool = false) async throws -> [String: Any] {
-        let data = try await performGETData(url: url, tokens: tokens, useWebUA: useWebUA)
+    private func performGETJSON(
+        url: URL,
+        tokens: CloudDriveTokens,
+        useWebUA: Bool = false,
+        timeoutOverride: TimeInterval? = nil,
+        retryPolicyOverride: CloudDriveRetryPolicy? = nil
+    ) async throws -> [String: Any] {
+        let data = try await performGETData(
+            url: url,
+            tokens: tokens,
+            useWebUA: useWebUA,
+            timeoutOverride: timeoutOverride,
+            retryPolicyOverride: retryPolicyOverride
+        )
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw MediaTransportError.protocolViolation(reason: "invalid JSON from Baidu Pan")
         }

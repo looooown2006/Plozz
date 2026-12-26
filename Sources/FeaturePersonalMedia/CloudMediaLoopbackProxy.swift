@@ -29,7 +29,12 @@ public final class CloudMediaLoopbackProxy {
     }
 
     private func startIfNeeded() async throws {
-        if port != nil { return }
+        if case .ready = listener?.state, port != nil { return }
+        if let staleListener = listener {
+            staleListener.cancel()
+            listener = nil
+            port = nil
+        }
         if let readyTask {
             port = try await readyTask.value
             return
@@ -48,11 +53,15 @@ public final class CloudMediaLoopbackProxy {
             port = try await task.value
             readyTask = nil
             listener.stateUpdateHandler = { [weak self, weak listener] (state: NWListener.State) in
-                guard case .failed = state else { return }
-                Task { @MainActor in
-                    guard let self, self.listener === listener else { return }
-                    self.port = nil
-                    self.listener = nil
+                switch state {
+                case .failed, .cancelled, .waiting:
+                    Task { @MainActor in
+                        guard let self, self.listener === listener else { return }
+                        self.port = nil
+                        self.listener = nil
+                    }
+                default:
+                    break
                 }
             }
         } catch {
@@ -166,7 +175,10 @@ public final class CloudMediaLoopbackProxy {
 
     nonisolated private static func shouldEmulateHeadWithZeroByteRange(_ url: URL) -> Bool {
         let host = url.host?.lowercased() ?? ""
-        if host.hasSuffix(".pds.quark.cn") || host.hasSuffix(".drive.quark.cn") {
+        if host.hasSuffix(".pds.quark.cn")
+            || host.hasSuffix(".drive.quark.cn")
+            || host.hasSuffix(".baidupcs.com")
+            || host == "d.pcs.baidu.com" {
             return true
         }
         let query = url.query?.lowercased() ?? ""
@@ -293,7 +305,7 @@ public final class CloudMediaLoopbackProxy {
         if case .cancelled = connection.state { task.cancel() } else { task.resume() }
     }
 
-    fileprivate nonisolated static func headersWithoutKeys(_ headers: [AnyHashable: Any], removing keys: [String]) -> [AnyHashable: Any] {
+    nonisolated static func headersWithoutKeys(_ headers: [AnyHashable: Any], removing keys: [String]) -> [AnyHashable: Any] {
         var result: [AnyHashable: Any] = [:]
         for (key, value) in headers {
             if let keyString = key as? String,
@@ -305,7 +317,7 @@ public final class CloudMediaLoopbackProxy {
         return result
     }
 
-    fileprivate nonisolated static func inferredMIMEType(for fileName: String) -> String? {
+    nonisolated static func inferredMIMEType(for fileName: String) -> String? {
         let ext = URL(fileURLWithPath: fileName).pathExtension.lowercased()
         switch ext {
         case "mp4", "m4v": return "video/mp4"
@@ -644,7 +656,11 @@ private final class CloudMediaStreamRelay: NSObject, URLSessionDataDelegate, @un
         if let error {
             let isExpectedHeadCancel = head && sent && (error as? URLError)?.code == .cancelled
             if !isExpectedHeadCancel {
-                plozzDebugLog("播放", level: "error", "loopback upstream failed", meta: ["host": sourceURL?.host ?? "", "error": error.localizedDescription])
+                plozzDebugLog("播放", level: "error", "loopback upstream failed", meta: [
+                    "host": sourceURL?.host ?? "",
+                    "code": String((error as NSError).code),
+                    "error": error.localizedDescription
+                ])
             }
             if !sent {
                 CloudMediaLoopbackProxy.sendSimple(connection, status: 502, reason: "Bad Gateway")
