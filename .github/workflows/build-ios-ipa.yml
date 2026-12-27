@@ -44,21 +44,44 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Select latest Xcode & inspect toolchain
+      - name: Select compatible Xcode & inspect toolchain
         id: toolchain
         run: |
           set -euo pipefail
-          LATEST_XCODE="$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -n 1 || true)"
-          if [ -n "$LATEST_XCODE" ]; then
-            echo "Selecting $LATEST_XCODE"
-            sudo xcode-select -s "$LATEST_XCODE/Contents/Developer"
+          echo "Installed Xcode bundles:"
+          ls -d /Applications/Xcode*.app 2>/dev/null | sort -V || true
+          # AetherEngine@25f828b3 hits a Swift 6.3 type-checker timeout in PerFrameBenchmark.swift:383
+          # on Xcode 26.6+, so prefer Xcode 26.3 (proven green) and other pre-26.6 toolchains first.
+          SELECTED_XCODE=""
+          for pattern in \
+            "/Applications/Xcode_26.3"*.app \
+            "/Applications/Xcode_26.5"*.app \
+            "/Applications/Xcode_26.4"*.app \
+            "/Applications/Xcode_26.2"*.app \
+            "/Applications/Xcode_26.1"*.app \
+            "/Applications/Xcode_26.0"*.app \
+            "/Applications/Xcode_16"*.app; do
+            MATCH="$(ls -d $pattern 2>/dev/null | sort -V | tail -n 1 || true)"
+            if [ -n "$MATCH" ]; then
+              SELECTED_XCODE="$MATCH"
+              break
+            fi
+          done
+          if [ -z "$SELECTED_XCODE" ]; then
+            SELECTED_XCODE="$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -n 1 || true)"
+          fi
+          if [ -n "$SELECTED_XCODE" ]; then
+            echo "Selecting $SELECTED_XCODE"
+            sudo xcode-select -s "$SELECTED_XCODE/Contents/Developer"
           fi
           XCODE_VER="$(xcodebuild -version | tr '\n' ' ' | xargs)"
           SWIFT_VER="$(swift --version | head -n 1)"
+          SWIFT_MM="$(swift --version | head -n 1 | sed -nE 's/.*Swift version ([0-9]+\.[0-9]+).*/\1/p')"
           echo "$XCODE_VER"
           echo "$SWIFT_VER"
           echo "xcode_version=$XCODE_VER" >> "$GITHUB_OUTPUT"
           echo "swift_version=$SWIFT_VER" >> "$GITHUB_OUTPUT"
+          echo "swift_mm=${SWIFT_MM:-unknown}" >> "$GITHUB_OUTPUT"
           echo "xcode_key=$(xcodebuild -version | awk 'NR==1{print $2}')" >> "$GITHUB_OUTPUT"
 
       - name: Install XcodeGen if missing
@@ -90,6 +113,63 @@ jobs:
             exit 1
           fi
           printf '// Intentionally empty for unsigned CI build (zero hardcoded secrets).\n' > Config/Secrets.local.xcconfig
+
+      - name: Work around AetherEngine Swift 6.3 type-checker timeout
+        if: ${{ steps.toolchain.outputs.swift_mm != 'unknown' }}
+        env:
+          SWIFT_MM: ${{ steps.toolchain.outputs.swift_mm }}
+        run: |
+          set -euo pipefail
+          if python3 - "$SWIFT_MM" <<'PY'
+          import sys
+          parts = sys.argv[1].split(".")
+          major, minor = int(parts[0]), int(parts[1])
+          raise SystemExit(0 if (major, minor) >= (6, 3) else 1)
+          PY
+          then
+            mkdir -p .build/SourcePackages
+            if [ ! -f ".build/SourcePackages/checkouts/AetherEngine/Sources/AetherEngine/Diagnostics/PerFrameBenchmark.swift" ]; then
+              xcodebuild -resolvePackageDependencies \
+                -clonedSourcePackagesDirPath "$PWD/.build/SourcePackages" \
+                -onlyUsePackageVersionsFromResolvedFile || true
+            fi
+            TARGET=".build/SourcePackages/checkouts/AetherEngine/Sources/AetherEngine/Diagnostics/PerFrameBenchmark.swift"
+            if [ -f "$TARGET" ]; then
+              chmod u+w "$TARGET" || true
+              python3 - "$TARGET" <<'PY'
+          from pathlib import Path
+          import sys
+
+          path = Path(sys.argv[1])
+          text = path.read_text(encoding="utf-8")
+          old = (
+              "        return nals.flatMap { nal in\n"
+              "            [UInt8(nal.count >> 24 & 0xFF), UInt8(nal.count >> 16 & 0xFF), UInt8(nal.count >> 8 & 0xFF),\n"
+              "             UInt8(nal.count & 0xFF)] + nal\n"
+              "        }"
+          )
+          new = (
+              "        var out: [UInt8] = []\n"
+              "        for nal in nals {\n"
+              "            let count = nal.count\n"
+              "            out.append(UInt8((count >> 24) & 0xFF))\n"
+              "            out.append(UInt8((count >> 16) & 0xFF))\n"
+              "            out.append(UInt8((count >> 8) & 0xFF))\n"
+              "            out.append(UInt8(count & 0xFF))\n"
+              "            out.append(contentsOf: nal)\n"
+              "        }\n"
+              "        return out"
+          )
+          if old in text:
+              path.write_text(text.replace(old, new, 1), encoding="utf-8")
+              print("Patched AetherEngine PerFrameBenchmark.swift for Swift 6.3+")
+          else:
+              print("PerFrameBenchmark.swift already patched or changed; skipping.")
+          PY
+            fi
+          else
+            echo "Swift $SWIFT_MM < 6.3; no AetherEngine workaround needed."
+          fi
 
       - name: Run PersonalMediaExtensionsTests (iOS Simulator)
         id: tests
@@ -205,6 +285,7 @@ jobs:
         id: package
         env:
           IPA_ENC_PASS: ${{ secrets.IPA_ENC_PASS }}
+          AUTH_BASE_URL: ${{ secrets.AUTH_BASE_URL }}
         run: |
           set -euo pipefail
           APP_PATH="$PWD/.build/DerivedDataRelease/Build/Products/Release-iphoneos/Plozz.app"
@@ -263,7 +344,7 @@ jobs:
             echo "Error: secret identifier leaked in Plozz binary" >&2
             exit 1
           fi
-          if [ -n "${{ secrets.AUTH_BASE_URL }}" ] && [ -f "$MAIN_BIN" ] && strings "$MAIN_BIN" | grep -qF "${{ secrets.AUTH_BASE_URL }}"; then
+          if [ -n "${AUTH_BASE_URL:-}" ] && [ -f "$MAIN_BIN" ] && strings "$MAIN_BIN" | grep -qF "$AUTH_BASE_URL"; then
             echo "Error: plain AUTH_BASE_URL leaked in Plozz binary" >&2
             exit 1
           fi
