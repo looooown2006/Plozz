@@ -1312,9 +1312,7 @@ struct FnOSLibraryBrowserView: View {
                         playTask = Task { await playItem(item) }
                     } label: {
                         HStack(spacing: 12) {
-                            AsyncImage(url: item.posterURL) { image in
-                                image.resizable().scaledToFill()
-                            } placeholder: {
+                            CachedPosterImage(url: item.posterURL, variant: .posterPreview) {
                                 palette.fill
                             }
                             .frame(width: 48, height: 68)
