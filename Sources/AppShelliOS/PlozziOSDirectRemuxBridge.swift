@@ -84,7 +84,9 @@ private final class PlozzigenDirectRemuxSession: DirectRemuxPlaybackSession {
         switch engine.status {
         case .ready:
             engine.play()
-            onReady?()
+            if engine.hasPresentedVideoFrame {
+                onReady?()
+            }
         case .failed(let error):
             guard !didReportFailure else { return }
             didReportFailure = true

@@ -226,6 +226,8 @@ public final class DirectMediaPlayerController: ObservableObject {
     private var quarkQualityProbeTask: Task<Void, Never>?
     private var remuxLoadTask: Task<Void, Never>?
     private var remuxPollTask: Task<Void, Never>?
+    private var remuxSeekTask: Task<Void, Never>?
+    private var pendingRemuxSeekTarget: TimeInterval?
     private var originalDirectItem: DirectPlaybackItem?
     private var attemptedQuarkFallbackIDs: Set<String> = []
     private var attemptedDirectRefreshIDs: Set<String> = []
@@ -402,8 +404,8 @@ public final class DirectMediaPlayerController: ObservableObject {
         playbackSpeed = clampedDefaultRate
         plozzDebugLog("播放", "启用 AetherEngine 原画直解", meta: ["file": item.fileName, "host": item.url.host ?? ""])
 
-        session.onReady = { [weak self] in
-            guard let self, self.playbackGeneration == generation else { return }
+        session.onReady = { [weak self, weak session] in
+            guard let self, let session, self.playbackGeneration == generation, self.activeRemuxSession === session else { return }
             self.loadErrorMessage = nil
             self.isBuffering = false
             let dur = session.duration
@@ -411,26 +413,28 @@ public final class DirectMediaPlayerController: ObservableObject {
             session.setSpeed(self.playbackSpeed)
             session.setVolume(self.userVolume * self.sleepTimerVolumeFactor)
         }
-        session.onProgress = { [weak self] in
-            guard let self, self.playbackGeneration == generation else { return }
-            let sec = session.currentTime
-            if sec.isFinite {
-                let clamped = max(0, sec)
-                if abs(clamped - self.currentTime) >= 0.2 { self.currentTime = clamped }
-                self.updateActiveSubtitle(at: clamped)
+        session.onProgress = { [weak self, weak session] in
+            guard let self, let session, self.playbackGeneration == generation, self.activeRemuxSession === session else { return }
+            if self.remuxSeekTask == nil && self.pendingRemuxSeekTarget == nil {
+                let sec = session.currentTime
+                if sec.isFinite {
+                    let clamped = max(0, sec)
+                    if abs(clamped - self.currentTime) >= 0.2 { self.currentTime = clamped }
+                    self.updateActiveSubtitle(at: clamped)
+                }
             }
             let dur = session.duration
             if dur.isFinite, dur > 0, abs(dur - self.duration) >= 0.5 { self.duration = dur }
             self.isPaused = session.isPaused
             self.isBuffering = session.isBuffering
         }
-        session.onEnded = { [weak self] in
-            guard let self, self.playbackGeneration == generation else { return }
+        session.onEnded = { [weak self, weak session] in
+            guard let self, let session, self.playbackGeneration == generation, self.activeRemuxSession === session else { return }
             self.didReachEnd = true
             self.isPaused = true
         }
-        session.onFailure = { [weak self] message in
-            guard let self, self.playbackGeneration == generation else { return }
+        session.onFailure = { [weak self, weak session] message in
+            guard let self, let session, self.playbackGeneration == generation, self.activeRemuxSession === session else { return }
             self.isBuffering = false
             self.isPaused = true
             plozzDebugLog("播放", level: "error", "AetherEngine 原画直解失败", meta: ["file": item.fileName, "error": message])
@@ -457,11 +461,13 @@ public final class DirectMediaPlayerController: ObservableObject {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(250))
                 guard !Task.isCancelled, let self, self.playbackGeneration == generation, let s = self.activeRemuxSession else { break }
-                let sec = s.currentTime
-                if sec.isFinite {
-                    let clamped = max(0, sec)
-                    if abs(clamped - self.currentTime) >= 0.2 { self.currentTime = clamped }
-                    self.updateActiveSubtitle(at: clamped)
+                if self.remuxSeekTask == nil && self.pendingRemuxSeekTarget == nil {
+                    let sec = s.currentTime
+                    if sec.isFinite {
+                        let clamped = max(0, sec)
+                        if abs(clamped - self.currentTime) >= 0.2 { self.currentTime = clamped }
+                        self.updateActiveSubtitle(at: clamped)
+                    }
                 }
                 let dur = s.duration
                 if dur.isFinite, dur > 0, abs(dur - self.duration) >= 0.5 { self.duration = dur }
@@ -933,7 +939,24 @@ public final class DirectMediaPlayerController: ObservableObject {
             currentTime = target
             if duration > 0, target < duration - 1.0 { didReachEnd = false }
             updateActiveSubtitle(at: target)
-            Task { @MainActor in await remux.seek(to: target) }
+            pendingRemuxSeekTarget = target
+            guard remuxSeekTask == nil else { return }
+            let generation = playbackGeneration
+            remuxSeekTask = Task { @MainActor [weak self, weak remux] in
+                guard let self, let remux else { return }
+                defer {
+                    if self.playbackGeneration == generation {
+                        self.remuxSeekTask = nil
+                    }
+                }
+                while let nextTarget = self.pendingRemuxSeekTarget,
+                      !Task.isCancelled,
+                      self.playbackGeneration == generation,
+                      self.activeRemuxSession === remux {
+                    self.pendingRemuxSeekTarget = nil
+                    await remux.seek(to: nextTarget)
+                }
+            }
             return
         }
         guard let player else { return }
@@ -1076,6 +1099,9 @@ public final class DirectMediaPlayerController: ObservableObject {
         remuxLoadTask = nil
         remuxPollTask?.cancel()
         remuxPollTask = nil
+        remuxSeekTask?.cancel()
+        remuxSeekTask = nil
+        pendingRemuxSeekTarget = nil
         trackLoaderTask?.cancel()
         trackLoaderTask = nil
         subtitleLoaderTask?.cancel()
@@ -1266,6 +1292,8 @@ public struct DirectMediaPlayerSheet: View {
     @State private var nextEpisodeTask: Task<Void, Never>?
     @State private var cancelledAutoNextForID: String?
     @State private var sleepTimerHookOwnerID = UUID()
+    @State private var isScrubbingRemux = false
+    @State private var scrubPreviewTime: TimeInterval = 0
 
     public init(
         item: DirectPlaybackItem,
@@ -1764,16 +1792,31 @@ public struct DirectMediaPlayerSheet: View {
                 .buttonStyle(.plain)
                 #endif
 
-                Text(Self.formatTime(controller.currentTime))
+                Text(Self.formatTime(isScrubbingRemux ? scrubPreviewTime : controller.currentTime))
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.white.opacity(0.9))
 
                 Slider(
                     value: Binding(
-                        get: { controller.duration > 0 ? min(controller.currentTime, controller.duration) : 0 },
-                        set: { controller.seek(to: $0) }
+                        get: {
+                            let raw = isScrubbingRemux ? scrubPreviewTime : controller.currentTime
+                            return controller.duration > 0 ? min(max(0, raw), controller.duration) : 0
+                        },
+                        set: { newValue in
+                            scrubPreviewTime = newValue
+                        }
                     ),
-                    in: 0...max(1, controller.duration)
+                    in: 0...max(1, controller.duration),
+                    onEditingChanged: { editing in
+                        if editing {
+                            scrubPreviewTime = controller.currentTime
+                            isScrubbingRemux = true
+                        } else {
+                            let target = scrubPreviewTime
+                            isScrubbingRemux = false
+                            controller.seek(to: target)
+                        }
+                    }
                 )
                 .tint(.white)
 
