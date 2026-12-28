@@ -150,11 +150,21 @@ public final class CloudMediaLoopbackProxy {
             }
         }
         let isPlaylistURL = route.url.pathExtension.lowercased() == "m3u8"
-        var upstream = URLRequest(url: route.url)
+        let cachedRedirect = isPlaylistURL ? nil : routes.validRedirectURL(for: routeToken)
+        let targetURL = cachedRedirect ?? route.url
+        let usedCachedRedirect = (cachedRedirect != nil)
+        var upstream = URLRequest(url: targetURL)
         upstream.httpMethod = method
+        var seedRequest = URLRequest(url: route.url)
         for key in ["Cookie", "Referer", "User-Agent", "Origin", "Authorization"] {
             if let value = route.headers.first(where: { $0.key.caseInsensitiveCompare(key) == .orderedSame })?.value {
+                seedRequest.setValue(value, forHTTPHeaderField: key)
                 upstream.setValue(value, forHTTPHeaderField: key)
+            }
+        }
+        if usedCachedRedirect {
+            if let filtered = CloudDriveRedirectHeaderPolicy.apply(original: seedRequest, redirected: upstream) {
+                upstream = filtered
             }
         }
         if isPlaylistURL {
@@ -162,14 +172,27 @@ public final class CloudMediaLoopbackProxy {
             upstream.httpMethod = "GET"
             fetchPlaylist(upstream, routeToken: routeToken, sourceURL: route.url, headers: route.headers, accountID: route.accountID, clientMethod: method, connection: connection, routes: routes)
         } else {
-            let emulateHead = (method == "HEAD") && Self.shouldEmulateHeadWithZeroByteRange(route.url)
+            let emulateHead = (method == "HEAD") && Self.shouldEmulateHeadWithZeroByteRange(targetURL)
             if emulateHead {
                 upstream.httpMethod = "GET"
                 upstream.setValue((range?.isEmpty == false) ? range : "bytes=0-0", forHTTPHeaderField: "Range")
             } else if let range, !range.isEmpty {
                 upstream.setValue(range, forHTTPHeaderField: "Range")
             }
-            relay(upstream, routeToken: routeToken, headers: route.headers, accountID: route.accountID, routes: routes, connection: connection, fileName: requestedFileName, clientHeadOnly: method == "HEAD", emulatedHead: emulateHead)
+            relay(
+                upstream,
+                routeToken: routeToken,
+                originalURL: route.url,
+                usedCachedRedirect: usedCachedRedirect,
+                rangeHeader: range,
+                headers: route.headers,
+                accountID: route.accountID,
+                routes: routes,
+                connection: connection,
+                fileName: requestedFileName,
+                clientHeadOnly: method == "HEAD",
+                emulatedHead: emulateHead
+            )
         }
     }
 
@@ -274,6 +297,9 @@ public final class CloudMediaLoopbackProxy {
     nonisolated private static func relay(
         _ request: URLRequest,
         routeToken: String,
+        originalURL: URL,
+        usedCachedRedirect: Bool,
+        rangeHeader: String?,
         headers: [String: String],
         accountID: String?,
         routes: LoopbackRouteStore,
@@ -282,10 +308,14 @@ public final class CloudMediaLoopbackProxy {
         clientHeadOnly: Bool = false,
         emulatedHead: Bool = false
     ) {
+        routes.recordRequest(for: routeToken, cacheHit: usedCachedRedirect)
         let relay = CloudMediaStreamRelay(
             connection: connection,
             routeToken: routeToken,
+            originalURL: originalURL,
             sourceURL: request.url,
+            usedCachedRedirect: usedCachedRedirect,
+            rangeHeader: rangeHeader,
             headers: headers,
             accountID: accountID,
             routes: routes,
@@ -293,16 +323,7 @@ public final class CloudMediaLoopbackProxy {
             clientHeadOnly: clientHeadOnly,
             emulatedHead: emulatedHead
         )
-        let config = URLSessionConfiguration.ephemeral
-        config.httpCookieStorage = nil
-        config.httpShouldSetCookies = false
-        config.urlCache = nil
-        config.requestCachePolicy = .reloadIgnoringLocalCacheData
-        let session = URLSession(configuration: config, delegate: relay, delegateQueue: { let queue = OperationQueue(); queue.maxConcurrentOperationCount = 1; return queue }())
-        relay.setSession(session)
-        let task = session.dataTask(with: request)
-        relay.setTask(task)
-        if case .cancelled = connection.state { task.cancel() } else { task.resume() }
+        LoopbackSharedStreamPool.shared.start(request: request, relay: relay)
     }
 
     nonisolated static func headersWithoutKeys(_ headers: [AnyHashable: Any], removing keys: [String]) -> [AnyHashable: Any] {
@@ -391,6 +412,12 @@ internal final class LoopbackRouteStore: @unchecked Sendable {
         let initialCookie: String
         let accountID: String?
         var createdAt: Date
+        var resolvedRedirectURL: URL?
+        var redirectExpiresAt: Date?
+        var requestCount: Int = 0
+        var redirectCacheHits: Int = 0
+        var cancelledCount: Int = 0
+        var errorCount: Int = 0
     }
 
     private let lock = NSLock()
@@ -398,6 +425,7 @@ internal final class LoopbackRouteStore: @unchecked Sendable {
     private var tokenByDedupeKey: [String: String] = [:]
     private let maximumRoutes = 16_384
     private let lifetime: TimeInterval = 4 * 3600
+    private let redirectTTL: TimeInterval = 15 * 60
 
     func registerOrReuse(url: URL, headers: [String: String], accountID: String?) -> String {
         let sortedNonCookieSig = headers
@@ -461,6 +489,63 @@ internal final class LoopbackRouteStore: @unchecked Sendable {
         }
     }
 
+    func validRedirectURL(for token: String) -> URL? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let entry = values[token],
+              let target = entry.resolvedRedirectURL,
+              let expires = entry.redirectExpiresAt,
+              expires > Date() else {
+            return nil
+        }
+        return target
+    }
+
+    func storeRedirectURL(_ target: URL, for token: String) {
+        guard !token.isEmpty else { return }
+        let scheme = target.scheme?.lowercased() ?? ""
+        guard scheme == "http" || scheme == "https", target.host != nil else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        guard var entry = values[token] else { return }
+        entry.resolvedRedirectURL = target
+        entry.redirectExpiresAt = Date().addingTimeInterval(redirectTTL)
+        values[token] = entry
+    }
+
+    func clearRedirectURL(for token: String) {
+        guard !token.isEmpty else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        guard var entry = values[token] else { return }
+        entry.resolvedRedirectURL = nil
+        entry.redirectExpiresAt = nil
+        values[token] = entry
+    }
+
+    func recordRequest(for token: String, cacheHit: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard var entry = values[token] else { return }
+        entry.requestCount += 1
+        if cacheHit { entry.redirectCacheHits += 1 }
+        values[token] = entry
+    }
+
+    func recordOutcome(for token: String, cancelled: Bool, failed: Bool) -> (requests: Int, cacheHits: Int, cancelled: Int, errors: Int)? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard var entry = values[token] else { return nil }
+        if cancelled { entry.cancelledCount += 1 }
+        if failed { entry.errorCount += 1 }
+        values[token] = entry
+        let total = entry.requestCount
+        if total > 0 && total % 50 == 0 {
+            return (total, entry.redirectCacheHits, entry.cancelledCount, entry.errorCount)
+        }
+        return nil
+    }
+
     private func pruneExpiredRoutes() {
         let cutoff = Date().addingTimeInterval(-lifetime)
         values = values.filter { $0.value.createdAt > cutoff }
@@ -484,19 +569,102 @@ private final class ListenerReadyGate: @unchecked Sendable {
     }
 }
 
-private final class CloudMediaStreamRelay: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+/// Single shared HTTP/2 + TLS-pooled URLSession backing all loopback range requests (A1).
+/// Each downstream NWConnection owns one `CloudMediaStreamRelay` keyed by `task.taskIdentifier`;
+/// disconnecting a client cancels only its task without tearing down the shared session.
+private final class LoopbackSharedStreamPool: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    static let shared = LoopbackSharedStreamPool()
+
+    private let lock = NSLock()
+    private var relaysByTaskID: [Int: CloudMediaStreamRelay] = [:]
+    private let delegateQueue: OperationQueue
+    private lazy var session: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpCookieStorage = nil
+        config.httpShouldSetCookies = false
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.httpMaximumConnectionsPerHost = 8
+        config.waitsForConnectivity = false
+        return URLSession(configuration: config, delegate: self, delegateQueue: delegateQueue)
+    }()
+
+    override private init() {
+        let queue = OperationQueue()
+        queue.name = "Plozz.CloudMediaLoopback.sharedPool"
+        queue.maxConcurrentOperationCount = 4
+        self.delegateQueue = queue
+        super.init()
+    }
+
+    func start(request: URLRequest, relay: CloudMediaStreamRelay) {
+        let task = session.dataTask(with: request)
+        relay.setTask(task)
+        lock.lock()
+        relaysByTaskID[task.taskIdentifier] = relay
+        lock.unlock()
+        if relay.isConnectionCancelled() {
+            task.cancel()
+        } else {
+            task.resume()
+        }
+    }
+
+    private func relay(for task: URLSessionTask) -> CloudMediaStreamRelay? {
+        lock.lock()
+        defer { lock.unlock() }
+        return relaysByTaskID[task.taskIdentifier]
+    }
+
+    private func removeRelay(for task: URLSessionTask) -> CloudMediaStreamRelay? {
+        lock.lock()
+        defer { lock.unlock() }
+        return relaysByTaskID.removeValue(forKey: task.taskIdentifier)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        guard let relay = relay(for: task) else { completionHandler(nil); return }
+        relay.handleRedirect(task: task, response: response, newRequest: request, completionHandler: completionHandler)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        guard let relay = relay(for: dataTask) else { completionHandler(.cancel); return }
+        relay.handleResponse(dataTask: dataTask, response: response, completionHandler: completionHandler)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        guard let relay = relay(for: dataTask) else { dataTask.cancel(); return }
+        relay.handleData(dataTask: dataTask, data: data)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        guard let relay = removeRelay(for: task) else { return }
+        relay.handleCompletion(error: error)
+    }
+}
+
+private final class CloudMediaStreamRelay: @unchecked Sendable {
+    private static let maxPendingBytes = 2 * 1_024 * 1_024
+    private static let maxPlaylistBytes = 8 * 1_024 * 1_024
+
     private let connection: NWConnection
     private let routeToken: String
+    private let originalURL: URL
     private let sourceURL: URL?
+    private let usedCachedRedirect: Bool
+    private let rangeHeader: String?
     private let headers: [String: String]
     private let accountID: String?
     private let routes: LoopbackRouteStore
     private let lock = NSLock()
     private var responseSent = false
+    private var handedOffToRetry = false
+    private let isOriginRetry: Bool
+    private var pendingBytes = 0
+    private var connectionDead = false
     private var playlistResponse: HTTPURLResponse?
     private var playlistData = Data()
-    weak var session: URLSession?
-    var task: URLSessionDataTask?
+    private var task: URLSessionDataTask?
 
     private let fileName: String
     private let isHeadRequest: Bool
@@ -507,13 +675,19 @@ private final class CloudMediaStreamRelay: NSObject, URLSessionDataDelegate, @un
         self.task = task
     }
 
-    func setSession(_ session: URLSession) {
-        lock.lock(); defer { lock.unlock() }
-        self.session = session
+    func isConnectionCancelled() -> Bool {
+        lock.lock(); let dead = connectionDead; lock.unlock()
+        if dead { return true }
+        if case .cancelled = connection.state { return true }
+        if case .failed = connection.state { return true }
+        return false
     }
 
     private func cancelTask() {
-        lock.lock(); let task = self.task; lock.unlock()
+        lock.lock()
+        connectionDead = true
+        let task = self.task
+        lock.unlock()
         task?.cancel()
     }
 
@@ -540,7 +714,11 @@ private final class CloudMediaStreamRelay: NSObject, URLSessionDataDelegate, @un
     init(
         connection: NWConnection,
         routeToken: String = "",
+        originalURL: URL,
         sourceURL: URL?,
+        usedCachedRedirect: Bool = false,
+        isOriginRetry: Bool = false,
+        rangeHeader: String? = nil,
         headers: [String: String],
         accountID: String? = nil,
         routes: LoopbackRouteStore,
@@ -550,14 +728,17 @@ private final class CloudMediaStreamRelay: NSObject, URLSessionDataDelegate, @un
     ) {
         self.connection = connection
         self.routeToken = routeToken
+        self.originalURL = originalURL
         self.sourceURL = sourceURL
+        self.usedCachedRedirect = usedCachedRedirect
+        self.isOriginRetry = isOriginRetry
+        self.rangeHeader = rangeHeader
         self.headers = headers
         self.accountID = accountID
         self.routes = routes
         self.fileName = fileName
         self.isHeadRequest = clientHeadOnly
         self.emulatedHead = emulatedHead
-        super.init()
         connection.stateUpdateHandler = { [weak self] state in
             if case .cancelled = state { self?.cancelTask() }
             if case .failed = state { self?.cancelTask() }
@@ -583,15 +764,69 @@ private final class CloudMediaStreamRelay: NSObject, URLSessionDataDelegate, @un
         }
     }
 
-    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+    func handleRedirect(task: URLSessionTask, response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
         captureRotatedCookies(from: response)
+        if !routeToken.isEmpty,
+           [301, 302, 303, 307, 308].contains(response.statusCode),
+           let target = request.url {
+            routes.storeRedirectURL(target, for: routeToken)
+        }
         let original = task.originalRequest ?? request
         completionHandler(CloudDriveRedirectHeaderPolicy.apply(original: original, redirected: request))
     }
 
-    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+    func handleResponse(dataTask: URLSessionDataTask, response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
         guard let http = response as? HTTPURLResponse else { completionHandler(.cancel); return }
         captureRotatedCookies(from: http)
+
+        // J3: If a cached 302 target expired (401/403/410) before anything was sent downstream,
+        // clear the cache and retry once from the original URL.
+        if usedCachedRedirect,
+           !isOriginRetry,
+           !hasSentResponse(),
+           [401, 403, 410].contains(http.statusCode),
+           !routeToken.isEmpty {
+            lock.lock()
+            let shouldRetry = !handedOffToRetry && !connectionDead
+            if shouldRetry { handedOffToRetry = true }
+            lock.unlock()
+            if shouldRetry {
+                routes.clearRedirectURL(for: routeToken)
+                var retryRequest = URLRequest(url: originalURL)
+                retryRequest.httpMethod = emulatedHead ? "GET" : (isHeadRequest ? "HEAD" : "GET")
+                let latestHeaders = routes.get(routeToken)?.headers ?? headers
+                for key in ["Cookie", "Referer", "User-Agent", "Origin", "Authorization"] {
+                    if let value = latestHeaders.first(where: { $0.key.caseInsensitiveCompare(key) == .orderedSame })?.value {
+                        retryRequest.setValue(value, forHTTPHeaderField: key)
+                    }
+                }
+                if emulatedHead {
+                    retryRequest.setValue((rangeHeader?.isEmpty == false) ? rangeHeader : "bytes=0-0", forHTTPHeaderField: "Range")
+                } else if let rangeHeader, !rangeHeader.isEmpty {
+                    retryRequest.setValue(rangeHeader, forHTTPHeaderField: "Range")
+                }
+                let retryRelay = CloudMediaStreamRelay(
+                    connection: connection,
+                    routeToken: routeToken,
+                    originalURL: originalURL,
+                    sourceURL: originalURL,
+                    usedCachedRedirect: false,
+                    isOriginRetry: true,
+                    rangeHeader: rangeHeader,
+                    headers: latestHeaders,
+                    accountID: accountID,
+                    routes: routes,
+                    fileName: fileName,
+                    clientHeadOnly: isHeadRequest,
+                    emulatedHead: emulatedHead
+                )
+                markResponseSent()
+                LoopbackSharedStreamPool.shared.start(request: retryRequest, relay: retryRelay)
+                completionHandler(.cancel)
+                return
+            }
+        }
+
         let isPlaylist = http.value(forHTTPHeaderField: "Content-Type")?.lowercased().contains("mpegurl") == true
         if isPlaylist, (200...299).contains(http.statusCode), !isHeadRequest {
             playlistResponse = http
@@ -601,8 +836,16 @@ private final class CloudMediaStreamRelay: NSObject, URLSessionDataDelegate, @un
         markResponseSent()
         if http.statusCode >= 400 {
             plozzDebugLog("播放", level: "error", "loopback upstream status", meta: ["host": sourceURL?.host ?? "", "status": String(http.statusCode)])
-        } else {
-            plozzDebugLog("播放", "loopback upstream", meta: ["host": sourceURL?.host ?? "", "status": String(http.statusCode)])
+        } else if !routeToken.isEmpty {
+            if let summary = routes.recordOutcome(for: routeToken, cancelled: false, failed: false) {
+                plozzDebugLog("播放", "loopback 汇总", meta: [
+                    "host": sourceURL?.host ?? "",
+                    "requests": String(summary.requests),
+                    "redirectHits": String(summary.cacheHits),
+                    "cancelled": String(summary.cancelled),
+                    "errors": String(summary.errors)
+                ])
+            }
         }
         if emulatedHead, (200...299).contains(http.statusCode) {
             var responseHeaders: [AnyHashable: Any] = [:]
@@ -632,9 +875,9 @@ private final class CloudMediaStreamRelay: NSObject, URLSessionDataDelegate, @un
         completionHandler(isHeadRequest ? .cancel : .allow)
     }
 
-    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+    func handleData(dataTask: URLSessionDataTask, data: Data) {
         if playlistResponse != nil {
-            guard playlistData.count <= 8 * 1_024 * 1_024 - data.count else {
+            guard playlistData.count <= Self.maxPlaylistBytes - data.count else {
                 dataTask.cancel()
                 return
             }
@@ -642,20 +885,52 @@ private final class CloudMediaStreamRelay: NSObject, URLSessionDataDelegate, @un
             return
         }
         guard !data.isEmpty else { return }
+        // A2: Strict pending-byte cap and immediate upstream cancel if downstream is dead.
+        lock.lock()
+        if connectionDead || pendingBytes + data.count > Self.maxPendingBytes {
+            connectionDead = true
+            lock.unlock()
+            dataTask.cancel()
+            connection.cancel()
+            return
+        }
+        pendingBytes += data.count
+        lock.unlock()
+
         dataTask.suspend()
+        let chunkBytes = data.count
         connection.send(content: data, completion: .contentProcessed { [weak self, weak dataTask] error in
             guard let self else { dataTask?.cancel(); return }
-            if error != nil { dataTask?.cancel(); self.connection.cancel() } else { dataTask?.resume() }
+            self.lock.lock()
+            self.pendingBytes = max(0, self.pendingBytes - chunkBytes)
+            let dead = self.connectionDead
+            self.lock.unlock()
+            if error != nil || dead {
+                dataTask?.cancel()
+                self.connection.cancel()
+            } else {
+                dataTask?.resume()
+            }
         })
     }
 
-    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+    func handleCompletion(error: Error?) {
         let head = isHead()
         let sent = hasSentResponse()
+        let handedOff: Bool = {
+            lock.lock(); defer { lock.unlock() }
+            return handedOffToRetry
+        }()
+        if handedOff {
+            return
+        }
         var delayedCancel = false
         if let error {
             let nsError = error as NSError
             let isCancelled = nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled
+            if !routeToken.isEmpty {
+                _ = routes.recordOutcome(for: routeToken, cancelled: isCancelled, failed: !isCancelled)
+            }
             if !isCancelled {
                 plozzDebugLog("播放", level: "error", "loopback upstream failed", meta: [
                     "host": sourceURL?.host ?? "",
@@ -687,11 +962,9 @@ private final class CloudMediaStreamRelay: NSObject, URLSessionDataDelegate, @un
                         CloudMediaLoopbackProxy.sendSimple(connection, status: 502, reason: "Bad Gateway")
                     }
                 }
-                session.finishTasksAndInvalidate()
                 return
             }
             CloudMediaLoopbackProxy.sendSimple(connection, status: 502, reason: "Bad Gateway")
-            session.finishTasksAndInvalidate()
             return
         }
         if !(head && sent) && !delayedCancel {
@@ -701,6 +974,5 @@ private final class CloudMediaStreamRelay: NSObject, URLSessionDataDelegate, @un
                 closeConnectionAfterFlush()
             }
         }
-        session.finishTasksAndInvalidate()
     }
 }
