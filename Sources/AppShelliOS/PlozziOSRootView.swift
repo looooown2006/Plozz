@@ -3505,11 +3505,11 @@ private struct PlozziOSHomeLandingView: View {
             }
             var waitFirst = debounced
             repeat {
-                contentCheckNeedsRerun = false
                 if waitFirst {
                     try? await Task.sleep(for: .milliseconds(150))
                     guard !Task.isCancelled else { return }
                 }
+                contentCheckNeedsRerun = false
                 waitFirst = true
                 let generation = contentCheckGeneration
                 let result = await PersonalMediaHomeDashboardView.hasAnyContent()

@@ -179,6 +179,17 @@ final class HomeOptimizationRegressionTests: XCTestCase {
         XCTAssertNotNil(reloadedA)
         XCTAssertNil(reloadedB)
         XCTAssertNotNil(reloadedC)
+
+        // Schema mismatch file must be safely discarded without crashing.
+        let badDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("plozz-meta-badver-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: badDir) }
+        try FileManager.default.createDirectory(at: badDir, withIntermediateDirectories: true)
+        try Data(#"{"schemaVersion":999,"entries":{},"lruKeys":[]}"#.utf8)
+            .write(to: badDir.appendingPathComponent("v1_cache.json"))
+        let badCache = MediaPosterMetadataDiskCache(directoryURL: badDir, maxEntries: 2)
+        let missing = await badCache.entry(for: "a", now: now)
+        XCTAssertNil(missing)
     }
 
     func testMetadataResolverCoalescesConcurrentRequestsAndExpiresTransientFailure() async throws {

@@ -349,12 +349,24 @@ public actor MediaPosterMetadataResolver {
     private var memoryEntries: [String: CacheState] = [:]
     private var lruOrder: [String] = []
     private var inFlightTasks: [String: Task<LookupOutcome, Never>] = [:]
-    private var inFlightWaiters: [String: Int] = [:]
+    private var inFlightWaiters: [String: Set<UUID>] = [:]
     private var customLoader: (@Sendable (ParsedMediaFilename, Bool, String?) async -> LookupOutcome)?
 
     public init(
+        session: URLSession = CloudDriveHTTPPool.shared.apiSession
+    ) {
+        self.session = session
+        self.diskCache = .shared
+        self.hitTTL = 7 * 24 * 3600
+        self.negativeTTL = 6 * 3600
+        self.transientTTL = 30
+        self.maxEntries = 512
+    }
+
+    /// Internal initializer with injectable disk cache for unit tests.
+    init(
         session: URLSession = CloudDriveHTTPPool.shared.apiSession,
-        diskCache: MediaPosterMetadataDiskCache = .shared,
+        diskCache: MediaPosterMetadataDiskCache,
         hitTTL: TimeInterval = 7 * 24 * 3600,
         negativeTTL: TimeInterval = 6 * 3600,
         transientTTL: TimeInterval = 30,
@@ -401,7 +413,21 @@ public actor MediaPosterMetadataResolver {
     public func resolveRichMetadata(for parsed: ParsedMediaFilename, explicitAPIKey: String? = nil) async -> HomeMediaMetadata? {
         guard !parsed.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
         let isSeries = parsed.season != nil || parsed.episode != nil
-        let cacheKey = Self.makeCacheKey(parsed: parsed, isSeries: isSeries, explicitAPIKey: explicitAPIKey)
+        let usesEphemeralKeyScope = explicitAPIKey?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+        if usesEphemeralKeyScope {
+            guard !Task.isCancelled else { return nil }
+            let outcome = await Self.performLookupChain(
+                parsed: parsed,
+                isSeries: isSeries,
+                explicitAPIKey: explicitAPIKey,
+                session: session
+            )
+            guard !Task.isCancelled else { return nil }
+            if case .hit(let meta) = outcome { return meta }
+            return nil
+        }
+
+        let cacheKey = Self.makeCacheKey(parsed: parsed, isSeries: isSeries)
         let now = Date().timeIntervalSince1970
 
         if let state = memoryEntry(for: cacheKey, now: now) {
@@ -447,18 +473,16 @@ public actor MediaPosterMetadataResolver {
             inFlightTasks[cacheKey] = sharedTask
         }
 
-        inFlightWaiters[cacheKey, default: 0] += 1
-        defer {
-            let remaining = max(0, (inFlightWaiters[cacheKey] ?? 1) - 1)
-            if remaining == 0 {
-                inFlightWaiters.removeValue(forKey: cacheKey)
-                inFlightTasks.removeValue(forKey: cacheKey)
-            } else {
-                inFlightWaiters[cacheKey] = remaining
+        let waiterID = UUID()
+        inFlightWaiters[cacheKey, default: []].insert(waiterID)
+        let outcome = await withTaskCancellationHandler {
+            await sharedTask.value
+        } onCancel: {
+            Task { [weak self] in
+                await self?.releaseWaiter(for: cacheKey, waiterID: waiterID, cancelIfUnused: true)
             }
         }
-
-        let outcome = await sharedTask.value
+        await releaseWaiter(for: cacheKey, waiterID: waiterID, cancelIfUnused: false)
         guard !Task.isCancelled else { return nil }
 
         let finishNow = Date().timeIntervalSince1970
@@ -522,12 +546,24 @@ public actor MediaPosterMetadataResolver {
         }
     }
 
-    private static func makeCacheKey(parsed: ParsedMediaFilename, isSeries: Bool, explicitAPIKey: String?) -> String {
+    private static func makeCacheKey(parsed: ParsedMediaFilename, isSeries: Bool) -> String {
         let normalizedTitle = parsed.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let yearPart = parsed.year.map(String.init) ?? ""
         let kindPart = isSeries ? "tv" : "movie"
-        let hasTMDB = resolvedTMDBConfig(explicitAPIKey: explicitAPIKey) != nil
+        let hasTMDB = resolvedTMDBConfig(explicitAPIKey: nil) != nil
         return "\(kindPart)|\(normalizedTitle)|\(yearPart)|tmdb:\(hasTMDB ? 1 : 0)"
+    }
+
+    private func releaseWaiter(for cacheKey: String, waiterID: UUID, cancelIfUnused: Bool) {
+        guard var waiters = inFlightWaiters[cacheKey], waiters.remove(waiterID) != nil else { return }
+        if waiters.isEmpty {
+            inFlightWaiters.removeValue(forKey: cacheKey)
+            if let task = inFlightTasks.removeValue(forKey: cacheKey), cancelIfUnused {
+                task.cancel()
+            }
+        } else {
+            inFlightWaiters[cacheKey] = waiters
+        }
     }
 
     private static func performLookupChain(
@@ -540,6 +576,7 @@ public actor MediaPosterMetadataResolver {
         let tmdbConfig = resolvedTMDBConfig(explicitAPIKey: explicitAPIKey)
 
         if let tmdbConfig {
+            guard !Task.isCancelled else { return .transientFailure }
             switch await fetchTMDBMetadata(for: parsed, isSeries: isSeries, config: tmdbConfig, session: session) {
             case .hit(let meta): return .hit(meta)
             case .transientFailure: sawTransientFailure = true
@@ -547,6 +584,7 @@ public actor MediaPosterMetadataResolver {
             }
         }
 
+        guard !Task.isCancelled else { return .transientFailure }
         switch await fetchITunesMetadata(for: parsed, isSeries: isSeries, session: session) {
         case .hit(let meta): return .hit(meta)
         case .transientFailure: sawTransientFailure = true
@@ -554,6 +592,7 @@ public actor MediaPosterMetadataResolver {
         }
 
         if isSeries {
+            guard !Task.isCancelled else { return .transientFailure }
             switch await fetchTVmazeMetadata(for: parsed, session: session) {
             case .hit(let meta): return .hit(meta)
             case .transientFailure: sawTransientFailure = true
@@ -562,6 +601,7 @@ public actor MediaPosterMetadataResolver {
         }
 
         if tmdbConfig == nil && BangumiMetadataProvider.containsCJKOrAnimeHint(parsed.title) {
+            guard !Task.isCancelled else { return .transientFailure }
             do {
                 if let bgmMeta = try await BangumiMetadataProvider.search(
                     title: parsed.title,

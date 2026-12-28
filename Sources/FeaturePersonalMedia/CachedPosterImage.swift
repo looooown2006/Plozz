@@ -43,7 +43,20 @@ public struct CachedPosterImage<Placeholder: View>: View {
         )
         .id(key)
         #else
-        placeholder()
+        if let url {
+            AsyncImage(url: url) { phase in
+                if case .success(let image) = phase {
+                    image
+                        .resizable()
+                        .aspectRatio(contentMode: contentMode)
+                } else {
+                    placeholder()
+                }
+            }
+            .clipped()
+        } else {
+            placeholder()
+        }
         #endif
     }
 }
@@ -64,6 +77,7 @@ private struct PosterImageContent<Placeholder: View>: View {
 
     @State private var decodedImage: UIImage?
     @State private var loadedKey: CacheTaskKey?
+    @State private var wasLoadedFromMemory = false
 
     var body: some View {
         let memoryImage = key.url.flatMap {
@@ -76,7 +90,7 @@ private struct PosterImageContent<Placeholder: View>: View {
                 Image(uiImage: image)
                     .resizable()
                     .aspectRatio(contentMode: contentMode)
-                    .transition(loadedKey == key && decodedImage != nil ? .opacity : .identity)
+                    .transition(wasLoadedFromMemory || decodedImage == nil ? .identity : .opacity)
             } else {
                 placeholder()
                     .transition(.opacity)
@@ -94,6 +108,11 @@ private struct PosterImageContent<Placeholder: View>: View {
         if let cached = (loadedKey == targetKey ? decodedImage : nil)
             ?? ArtworkImageCache.shared.cachedImage(for: url, variant: targetKey.variant) {
             guard !Task.isCancelled, key == targetKey else { return }
+            if loadedKey != targetKey || decodedImage == nil {
+                wasLoadedFromMemory = true
+                loadedKey = targetKey
+                decodedImage = cached
+            }
             reportColor(from: cached, for: url, variant: targetKey.variant)
             return
         }
@@ -103,6 +122,7 @@ private struct PosterImageContent<Placeholder: View>: View {
               key == targetKey
         else { return }
 
+        wasLoadedFromMemory = false
         withAnimation(.easeOut(duration: fadeDuration)) {
             loadedKey = targetKey
             decodedImage = image

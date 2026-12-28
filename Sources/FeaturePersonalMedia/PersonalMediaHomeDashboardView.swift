@@ -451,6 +451,7 @@ public struct PersonalMediaHomeDashboardView: View {
             fnOSIDs: f.map(\.id)
         )
         if c.isEmpty && l.isEmpty && f.isEmpty {
+            isScanningVideos = false
             discoveredVideos = []
             heroIndex = 0
             await HomeShowcaseSnapshotStore.shared.clear()
@@ -458,23 +459,29 @@ public struct PersonalMediaHomeDashboardView: View {
         }
 
         // PERF-07: Restore validated snapshot immediately so cold launch avoids blank hero.
-        if discoveredVideos.isEmpty,
-           let cachedRecords = await HomeShowcaseSnapshotStore.shared.load(expectedSignature: signature),
-           !Task.isCancelled,
-           scanGeneration == activeGeneration {
-            let restored = Self.restoreShowcaseItems(
-                from: cachedRecords,
-                clouds: c,
-                locals: l,
-                fnOS: f
-            )
-            if !restored.isEmpty {
-                discoveredVideos = restored
-                if heroIndex >= heroItems.count { heroIndex = 0 }
+        if discoveredVideos.isEmpty {
+            let cachedRecords = await HomeShowcaseSnapshotStore.shared.load(expectedSignature: signature)
+            guard !Task.isCancelled, scanGeneration == activeGeneration else { return }
+            if let cachedRecords {
+                let restored = Self.restoreShowcaseItems(
+                    from: cachedRecords,
+                    clouds: c,
+                    locals: l,
+                    fnOS: f
+                )
+                if !restored.isEmpty {
+                    discoveredVideos = restored
+                    if heroIndex >= heroItems.count { heroIndex = 0 }
+                }
             }
         }
 
         await scanShowcaseVideos(clouds: c, locals: l, fnOS: f, signature: signature, generation: activeGeneration)
+    }
+
+    private enum ScanSourceResult: Sendable {
+        case succeeded(sourceKey: String, sortKey: Int, items: [HomeShowcaseVideoItem])
+        case failed(sourceKey: String)
     }
 
     private func scanShowcaseVideos(
@@ -491,109 +498,161 @@ public struct PersonalMediaHomeDashboardView: View {
             }
         }
 
-        // PERF-02: Single bounded 4-way work queue across fnOS, local folders, cloud roots, and subdirs.
-        var initialWork: [BoundedWorkQueue.WorkItem<HomeShowcaseVideoItem>] = []
+        // PERF-02 + H-02 + H-06: Distinguish success vs failure per source and keep deterministic ordering.
+        var initialWork: [BoundedWorkQueue.WorkItem<ScanSourceResult>] = []
         var nextOrder = 0
 
-        for account in fnOS.prefix(2) {
+        for (idx, account) in fnOS.prefix(2).enumerated() {
             let order = nextOrder
             nextOrder += 1
-            initialWork.append(.catching(priority: 0, order: order) {
-                guard let token = await FnOSAccountStore.shared.token(for: account.id) else {
-                    return ([], [])
+            let sourceKey = "fnos::\(account.id)"
+            initialWork.append(BoundedWorkQueue.WorkItem(priority: 0, order: order) {
+                do {
+                    guard let token = await FnOSAccountStore.shared.token(for: account.id) else {
+                        return ([.failed(sourceKey: sourceKey)], [])
+                    }
+                    let items = try await FnOSClient().fetchLibraryItems(baseURL: account.baseURL, token: token)
+                    let mapped: [HomeShowcaseVideoItem] = items.prefix(16).map { item in
+                        let cat = Self.inferCategory(title: item.title, fileName: item.title, path: item.mediaType, mediaType: item.mediaType)
+                        return HomeShowcaseVideoItem(
+                            id: "fnos::\(account.id)::\(item.id)",
+                            title: item.title,
+                            fileName: "\(item.title).mp4",
+                            relativePath: item.title,
+                            sourceLabel: account.displayName,
+                            badgeText: item.mediaType.uppercased(),
+                            metaLine: "\(cat.rawValue) · \(account.displayName)",
+                            overview: nil,
+                            category: cat,
+                            byteSize: 0,
+                            posterURL: item.posterURL,
+                            backdropURL: nil,
+                            releaseDate: item.year.map(String.init),
+                            richOverview: nil,
+                            origin: .fnOS(account: account, item: item)
+                        )
+                    }
+                    return ([.succeeded(sourceKey: sourceKey, sortKey: idx, items: mapped)], [])
+                } catch {
+                    return ([.failed(sourceKey: sourceKey)], [])
                 }
-                let items = try await FnOSClient().fetchLibraryItems(baseURL: account.baseURL, token: token)
-                let mapped: [HomeShowcaseVideoItem] = items.prefix(16).map { item in
-                    let cat = Self.inferCategory(title: item.title, fileName: item.title, path: item.mediaType, mediaType: item.mediaType)
-                    return HomeShowcaseVideoItem(
-                        id: "fnos::\(account.id)::\(item.id)",
-                        title: item.title,
-                        fileName: "\(item.title).mp4",
-                        relativePath: item.title,
-                        sourceLabel: account.displayName,
-                        badgeText: item.mediaType.uppercased(),
-                        metaLine: "\(cat.rawValue) · \(account.displayName)",
-                        overview: nil,
-                        category: cat,
-                        byteSize: 0,
-                        posterURL: item.posterURL,
-                        backdropURL: nil,
-                        releaseDate: item.year.map(String.init),
-                        richOverview: nil,
-                        origin: .fnOS(account: account, item: item)
-                    )
-                }
-                return (mapped, [])
             })
         }
 
-        for source in locals.prefix(3) {
+        for (idx, source) in locals.prefix(3).enumerated() {
             let order = nextOrder
             nextOrder += 1
-            initialWork.append(.catching(priority: 1, order: order) {
-                let fs = LocalFolderMediaFileSystem(rootURL: source.resolveURL(), includeHiddenFiles: false)
-                let entries = try await fs.list(relativePath: "")
-                var mapped: [HomeShowcaseVideoItem] = []
-                for entry in entries where entry.kind == .file && Self.isVideoFileName(entry.name) {
-                    let displayTitle = Self.cleanDisplayTitle(from: entry.name, relativePath: entry.relativePath)
-                    let cat = Self.inferCategory(title: displayTitle, fileName: entry.name, path: entry.relativePath, mediaType: nil)
-                    mapped.append(HomeShowcaseVideoItem(
-                        id: "local::\(source.resolveURL().appendingPathComponent(entry.relativePath).path)",
-                        title: displayTitle,
-                        fileName: entry.name,
-                        relativePath: entry.relativePath,
-                        sourceLabel: source.displayName,
-                        badgeText: Self.badgeText(for: entry.name),
-                        metaLine: "\(cat.rawValue) · \(source.displayName)",
-                        overview: nil,
-                        category: cat,
-                        byteSize: entry.size ?? 0,
-                        posterURL: nil,
-                        backdropURL: nil,
-                        releaseDate: nil,
-                        richOverview: nil,
-                        origin: .local(source: source, entry: entry)
-                    ))
-                    if mapped.count >= 12 { break }
+            let sourceKey = "local::\(source.id)"
+            initialWork.append(BoundedWorkQueue.WorkItem(priority: 1, order: order) {
+                do {
+                    let fs = LocalFolderMediaFileSystem(rootURL: source.resolveURL(), includeHiddenFiles: false)
+                    let entries = try await fs.list(relativePath: "")
+                    var mapped: [HomeShowcaseVideoItem] = []
+                    for entry in entries where entry.kind == .file && Self.isVideoFileName(entry.name) {
+                        let displayTitle = Self.cleanDisplayTitle(from: entry.name, relativePath: entry.relativePath)
+                        let cat = Self.inferCategory(title: displayTitle, fileName: entry.name, path: entry.relativePath, mediaType: nil)
+                        mapped.append(HomeShowcaseVideoItem(
+                            id: "local::\(source.resolveURL().appendingPathComponent(entry.relativePath).path)",
+                            title: displayTitle,
+                            fileName: entry.name,
+                            relativePath: entry.relativePath,
+                            sourceLabel: source.displayName,
+                            badgeText: Self.badgeText(for: entry.name),
+                            metaLine: "\(cat.rawValue) · \(source.displayName)",
+                            overview: nil,
+                            category: cat,
+                            byteSize: entry.size ?? 0,
+                            posterURL: nil,
+                            backdropURL: nil,
+                            releaseDate: nil,
+                            richOverview: nil,
+                            origin: .local(source: source, entry: entry)
+                        ))
+                        if mapped.count >= 12 { break }
+                    }
+                    return ([.succeeded(sourceKey: sourceKey, sortKey: 100 + idx, items: mapped)], [])
+                } catch {
+                    return ([.failed(sourceKey: sourceKey)], [])
                 }
-                return (mapped, [])
             })
         }
 
         for (accountIdx, account) in clouds.prefix(4).enumerated() {
             let order = nextOrder
             nextOrder += 1
-            initialWork.append(.catching(priority: 2, order: order) {
-                let fs = CloudDriveMediaFileSystem(account: account, client: CloudDriveClientFactory.makeClient(for: account.provider))
-                let rootEntries = try await fs.list(relativePath: "")
-                var mapped: [HomeShowcaseVideoItem] = []
-                for entry in rootEntries where entry.kind == .file && Self.isVideoFileName(entry.name) {
-                    mapped.append(Self.makeCloudShowcaseItem(account: account, entry: entry))
-                    if mapped.count >= 12 { break }
-                }
-                let subDirs = rootEntries.filter { $0.kind == .directory }.prefix(6)
-                let followUps: [BoundedWorkQueue.WorkItem<HomeShowcaseVideoItem>] = subDirs.enumerated().map { dirIdx, dir in
-                    .catching(priority: 3, order: accountIdx * 100 + dirIdx) {
-                        let subEntries = try await fs.list(relativePath: dir.relativePath)
-                        var subItems: [HomeShowcaseVideoItem] = []
-                        for entry in subEntries where entry.kind == .file && Self.isVideoFileName(entry.name) {
-                            subItems.append(Self.makeCloudShowcaseItem(account: account, entry: entry))
-                            if subItems.count >= 8 { break }
-                        }
-                        return (subItems, [])
+            let sourceKey = "cloud::\(account.id)"
+            initialWork.append(BoundedWorkQueue.WorkItem(priority: 2, order: order) {
+                do {
+                    let fs = CloudDriveMediaFileSystem(account: account, client: CloudDriveClientFactory.makeClient(for: account.provider))
+                    let rootEntries = try await fs.list(relativePath: "")
+                    var mapped: [HomeShowcaseVideoItem] = []
+                    for entry in rootEntries where entry.kind == .file && Self.isVideoFileName(entry.name) {
+                        mapped.append(Self.makeCloudShowcaseItem(account: account, entry: entry))
+                        if mapped.count >= 12 { break }
                     }
+                    let subDirs = rootEntries.filter { $0.kind == .directory }.prefix(12)
+                    let followUps: [BoundedWorkQueue.WorkItem<ScanSourceResult>] = subDirs.enumerated().map { dirIdx, dir in
+                        BoundedWorkQueue.WorkItem(priority: 3, order: accountIdx * 100 + dirIdx) {
+                            do {
+                                let subEntries = try await fs.list(relativePath: dir.relativePath)
+                                var subItems: [HomeShowcaseVideoItem] = []
+                                for entry in subEntries where entry.kind == .file && Self.isVideoFileName(entry.name) {
+                                    subItems.append(Self.makeCloudShowcaseItem(account: account, entry: entry))
+                                    if subItems.count >= 8 { break }
+                                }
+                                return ([.succeeded(sourceKey: sourceKey, sortKey: 10_000 + accountIdx * 100 + dirIdx, items: subItems)], [])
+                            } catch {
+                                return ([.failed(sourceKey: sourceKey)], [])
+                            }
+                        }
+                    }
+                    return ([.succeeded(sourceKey: sourceKey, sortKey: 1_000 + accountIdx * 100, items: mapped)], followUps)
+                } catch {
+                    return ([.failed(sourceKey: sourceKey)], [])
                 }
-                return (mapped, followUps)
             })
         }
 
-        let rawCollected = await BoundedWorkQueue.run(maxConcurrency: 4, initial: initialWork)
+        let rawOutcomes = await BoundedWorkQueue.run(maxConcurrency: 4, initial: initialWork)
         guard !Task.isCancelled, scanGeneration == generation else { return }
+
+        var succeededBatches: [(sortKey: Int, items: [HomeShowcaseVideoItem])] = []
+        var failedSourceKeys: Set<String> = []
+        var anySourceSucceeded = false
+        for outcome in rawOutcomes {
+            switch outcome {
+            case .succeeded(_, let sortKey, let items):
+                anySourceSucceeded = true
+                succeededBatches.append((sortKey: sortKey, items: items))
+            case .failed(let sourceKey):
+                failedSourceKeys.insert(sourceKey)
+            }
+        }
+
+        // H-02: If every source failed (e.g., offline cold launch), keep restored snapshot untouched.
+        if !anySourceSucceeded && !discoveredVideos.isEmpty {
+            return
+        }
+
+        let sortedNewItems = succeededBatches
+            .sorted { $0.sortKey < $1.sortKey }
+            .flatMap(\.items)
+
+        // Preserve valid cached entries from sources that failed in this pass.
+        let preservedFromFailed = discoveredVideos.filter { item in
+            let key: String
+            switch item.origin {
+            case .fnOS(let account, _): key = "fnos::\(account.id)"
+            case .local(let source, _): key = "local::\(source.id)"
+            case .cloud(let account, _): key = "cloud::\(account.id)"
+            }
+            return failedSourceKeys.contains(key)
+        }
 
         var seenIDs: Set<String> = []
         var collected: [HomeShowcaseVideoItem] = []
-        collected.reserveCapacity(min(36, rawCollected.count))
-        for item in rawCollected {
+        collected.reserveCapacity(36)
+        for item in sortedNewItems + preservedFromFailed {
             guard seenIDs.insert(item.id).inserted else { continue }
             collected.append(item)
             if collected.count >= 36 { break }
@@ -616,10 +675,12 @@ public struct PersonalMediaHomeDashboardView: View {
         discoveredVideos = collected
         if heroIndex >= heroItems.count { heroIndex = 0 }
 
-        await HomeShowcaseSnapshotStore.shared.save(
-            records: Self.snapshotRecords(from: collected),
-            sourceSignature: signature
-        )
+        if anySourceSucceeded {
+            await HomeShowcaseSnapshotStore.shared.save(
+                records: Self.snapshotRecords(from: collected),
+                sourceSignature: signature
+            )
+        }
         await enrichPostersProgressively(for: collected, signature: signature, generation: generation)
     }
 
@@ -693,7 +754,8 @@ public struct PersonalMediaHomeDashboardView: View {
                 }
                 if let result = maybeResult {
                     pendingBatch.append(result)
-                    if pendingBatch.count >= 4 || Date().timeIntervalSince(lastFlushAt) >= 0.18 {
+                    // H-07: Flush first hit immediately so Hero artwork appears without waiting for slow lookups.
+                    if !anyCommitted || pendingBatch.count >= 4 || Date().timeIntervalSince(lastFlushAt) >= 0.18 {
                         flushBatch()
                     }
                 }

@@ -83,8 +83,18 @@ actor MediaPosterMetadataDiskCache {
             guard FileManager.default.fileExists(atPath: fileURL.path) else {
                 return
             }
+            if let values = try? fileURL.resourceValues(forKeys: [.fileSizeKey]),
+               let fileSize = values.fileSize,
+               fileSize > maxBytes {
+                try? FileManager.default.removeItem(at: fileURL)
+                return
+            }
 
             let data = try Data(contentsOf: fileURL)
+            guard data.count <= maxBytes else {
+                try? FileManager.default.removeItem(at: fileURL)
+                return
+            }
             let diskFile = try JSONDecoder().decode(DiskFile.self, from: data)
             guard diskFile.schemaVersion == Self.schemaVersion else {
                 try? FileManager.default.removeItem(at: fileURL)
@@ -197,8 +207,13 @@ actor MediaPosterMetadataDiskCache {
                 )
                 let data = try JSONEncoder().encode(diskFile)
 
-                if data.count <= maxBytes || entries.isEmpty {
+                if data.count <= maxBytes {
                     try data.write(to: fileURL, options: .atomic)
+                    isDirty = false
+                    return
+                }
+                if entries.isEmpty {
+                    try? FileManager.default.removeItem(at: fileURL)
                     isDirty = false
                     return
                 }
