@@ -480,7 +480,7 @@ public struct PersonalMediaHomeDashboardView: View {
     }
 
     private enum ScanSourceResult: Sendable {
-        case succeeded(sourceKey: String, sortKey: Int, items: [HomeShowcaseVideoItem])
+        case succeeded(sourceKey: String, rank: BoundedWorkQueue.WorkRank, items: [HomeShowcaseVideoItem])
         case failed(sourceKey: String)
     }
 
@@ -550,7 +550,7 @@ public struct PersonalMediaHomeDashboardView: View {
                             origin: .fnOS(account: account, item: item)
                         )
                     }
-                    return ([.succeeded(sourceKey: sourceKey, sortKey: idx, items: mapped)], [])
+                    return ([.succeeded(sourceKey: sourceKey, rank: .init(priority: 0, order: idx), items: mapped)], [])
                 } catch {
                     return ([.failed(sourceKey: sourceKey)], [])
                 }
@@ -586,7 +586,7 @@ public struct PersonalMediaHomeDashboardView: View {
                         ))
                         if mapped.count >= 12 { break }
                     }
-                    return ([.succeeded(sourceKey: sourceKey, sortKey: 100 + idx, items: mapped)], [])
+                    return ([.succeeded(sourceKey: sourceKey, rank: .init(priority: 1, order: idx), items: mapped)], [])
                 } catch {
                     return ([.failed(sourceKey: sourceKey)], [])
                 }
@@ -606,7 +606,8 @@ public struct PersonalMediaHomeDashboardView: View {
                     }
                     let subDirs = rootEntries.filter { $0.kind == .directory }
                     let followUps: [BoundedWorkQueue.WorkItem<ScanSourceResult>] = subDirs.enumerated().map { dirIdx, dir in
-                        BoundedWorkQueue.WorkItem(priority: 3, order: accountIdx * 10_000 + dirIdx) {
+                        let subRank = BoundedWorkQueue.WorkRank(priority: 3 + accountIdx, order: dirIdx)
+                        return BoundedWorkQueue.WorkItem(priority: subRank.priority, order: subRank.order) {
                             do {
                                 let subEntries = try await fs.list(relativePath: dir.relativePath)
                                 var subItems: [HomeShowcaseVideoItem] = []
@@ -614,13 +615,13 @@ public struct PersonalMediaHomeDashboardView: View {
                                     subItems.append(Self.makeCloudShowcaseItem(account: account, entry: entry))
                                     if subItems.count >= 8 { break }
                                 }
-                                return ([.succeeded(sourceKey: sourceKey, sortKey: 10_000 + accountIdx * 10_000 + dirIdx, items: subItems)], [])
+                                return ([.succeeded(sourceKey: sourceKey, rank: subRank, items: subItems)], [])
                             } catch {
                                 return ([.failed(sourceKey: sourceKey)], [])
                             }
                         }
                     }
-                    return ([.succeeded(sourceKey: sourceKey, sortKey: 1_000 + accountIdx, items: mapped)], followUps)
+                    return ([.succeeded(sourceKey: sourceKey, rank: .init(priority: 2, order: accountIdx), items: mapped)], followUps)
                 } catch {
                     return ([.failed(sourceKey: sourceKey)], [])
                 }
@@ -631,21 +632,13 @@ public struct PersonalMediaHomeDashboardView: View {
             maxConcurrency: 4,
             initial: initialWork
         ) { outcomes, earliestRemaining in
-            // Only count completed batches whose sortKey strictly precedes every in-flight/pending WorkRank.
-            let cutoffSortKey: Int
-            if let earliestRemaining {
-                switch earliestRemaining.priority {
-                case 0: cutoffSortKey = earliestRemaining.order
-                case 1: cutoffSortKey = 100 + earliestRemaining.order
-                case 2: cutoffSortKey = 1_000 + earliestRemaining.order
-                default: cutoffSortKey = 10_000 + earliestRemaining.order
-                }
-            } else {
-                cutoffSortKey = Int.max
-            }
+            // Only count completed batches whose WorkRank strictly precedes every in-flight/pending task.
             var uniqueIDs: Set<String> = []
             for outcome in outcomes {
-                if case .succeeded(_, let sortKey, let items) = outcome, sortKey < cutoffSortKey {
+                if case .succeeded(_, let rank, let items) = outcome {
+                    if let earliestRemaining, !(rank < earliestRemaining) {
+                        continue
+                    }
                     for item in items {
                         uniqueIDs.insert(item.id)
                         if uniqueIDs.count >= 36 { return true }
@@ -656,14 +649,14 @@ public struct PersonalMediaHomeDashboardView: View {
         }
         guard !Task.isCancelled, scanGeneration == generation else { return }
 
-        var succeededBatches: [(sortKey: Int, items: [HomeShowcaseVideoItem])] = []
+        var succeededBatches: [(rank: BoundedWorkQueue.WorkRank, items: [HomeShowcaseVideoItem])] = []
         var failedSourceKeys: Set<String> = []
         var anySourceSucceeded = false
         for outcome in rawOutcomes {
             switch outcome {
-            case .succeeded(_, let sortKey, let items):
+            case .succeeded(_, let rank, let items):
                 anySourceSucceeded = true
-                succeededBatches.append((sortKey: sortKey, items: items))
+                succeededBatches.append((rank: rank, items: items))
             case .failed(let sourceKey):
                 failedSourceKeys.insert(sourceKey)
             }
@@ -677,7 +670,7 @@ public struct PersonalMediaHomeDashboardView: View {
         }
 
         let sortedNewItems = succeededBatches
-            .sorted { $0.sortKey < $1.sortKey }
+            .sorted { $0.rank < $1.rank }
             .flatMap(\.items)
 
         // Preserve valid cached entries from active sources that failed in this pass.
