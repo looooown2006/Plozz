@@ -458,6 +458,29 @@ public final class PersonalMediaRecordsStore: ObservableObject {
         }
     }
 
+    /// Fills a missing thumbnail URL on an existing history entry without modifying playback progress or recency.
+    public func backfillThumbnailIfEmpty(id: String, thumbnailURLString: String) {
+        let trimmed = thumbnailURLString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let existingIndex = historyIndexByID[id] else { return }
+        let current = history[existingIndex]
+        if let existing = current.thumbnailURLString?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !existing.isEmpty {
+            return
+        }
+        var updated = current
+        updated.thumbnailURLString = trimmed
+        history[existingIndex] = updated
+        historyByID[id] = updated
+        for sectionIndex in cachedDaySections.indices {
+            if let itemIndex = cachedDaySections[sectionIndex].items.firstIndex(where: { $0.id == id }) {
+                cachedDaySections[sectionIndex].items[itemIndex] = updated
+                break
+            }
+        }
+        scheduleSave(history, key: Keys.history, fileName: "records_history.json")
+    }
+
     public func upsertHistory(_ entry: WatchHistoryEntry) {
         let now = Date()
         let todayStart = Calendar.current.startOfDay(for: now)

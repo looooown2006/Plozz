@@ -83,13 +83,15 @@ public struct PersonalMediaHomeDashboardView: View {
     @State private var reloadRevision = 0
     @State private var statusError: String?
     @State private var heroIndex = 0
+    @State private var heroAccentColors: [URL: Color] = [:]
+    @State private var scanGeneration = 0
     @State private var showingPanSearch = false
     @State private var showingLibrarySwitcher = false
     @State private var showingRecordsCenter = false
     @State private var activeCategorySheet: HomeMediaCategory?
     @State private var activePlaybackItem: DirectPlaybackItem?
 
-    private static let videoExtensions: Set<String> = [
+    nonisolated private static let videoExtensions: Set<String> = [
         "mp4", "mkv", "mov", "m4v", "avi", "flv", "ts", "m2ts", "webm", "wmv", "rmvb", "mpg", "mpeg", "3gp"
     ]
 
@@ -149,36 +151,77 @@ public struct PersonalMediaHomeDashboardView: View {
         return map
     }
 
+    private var currentHeroAccentColor: Color? {
+        let items = heroItems
+        guard !items.isEmpty else { return nil }
+        let safeIndex = min(max(0, heroIndex), items.count - 1)
+        guard let url = items[safeIndex].effectiveHeroURL else { return nil }
+        return heroAccentColors[url] ?? HeroDominantColorCache.color(for: url, variant: .heroBackdrop)
+    }
+
     public var body: some View {
-        ZStack(alignment: .topLeading) {
-            palette.backgroundBase.ignoresSafeArea()
+        GeometryReader { proxy in
+            let viewportHeight = max(proxy.size.height, 480)
+            let isLandscape = proxy.size.width > proxy.size.height
+            let heroHeight: CGFloat = isLandscape
+                ? min(max(viewportHeight * 0.72, 300), 420)
+                : min(max(viewportHeight * 0.64, 420), 620)
+            let heroTint = currentHeroAccentColor
 
-            ScrollView(.vertical, showsIndicators: false) {
-                VStack(alignment: .leading, spacing: 26) {
-                    heroStageSection
+            ZStack(alignment: .topLeading) {
+                palette.backgroundBase.ignoresSafeArea()
 
-                    if let statusError {
-                        Text(statusError)
-                            .font(.footnote)
-                            .foregroundStyle(palette.errorText)
-                            .padding(.horizontal, 16)
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 0) {
+                        VStack(alignment: .leading, spacing: 0) {
+                            heroStageSection(height: heroHeight, accentColor: heroTint)
+
+                            if let statusError {
+                                Text(statusError)
+                                    .font(.footnote)
+                                    .foregroundStyle(palette.errorText)
+                                    .padding(.horizontal, 16)
+                                    .padding(.top, 12)
+                            }
+
+                            if !continueWatchingVideos.isEmpty {
+                                continueWatchingSection(overTintedBackdrop: heroTint != nil)
+                                    .padding(.top, 18)
+                                    .padding(.bottom, 22)
+                            }
+                        }
+                        .background {
+                            if let heroTint {
+                                LinearGradient(
+                                    stops: [
+                                        .init(color: heroTint.opacity(0.0), location: 0.0),
+                                        .init(color: heroTint.opacity(0.86), location: 0.62),
+                                        .init(color: heroTint.opacity(0.55), location: 0.84),
+                                        .init(color: palette.backgroundBase, location: 1.0)
+                                    ],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                )
+                            } else {
+                                Color.clear
+                            }
+                        }
+
+                        categorizedPostersContent
+                            .padding(.top, continueWatchingVideos.isEmpty ? 20 : 6)
                     }
-
-                    if !continueWatchingVideos.isEmpty {
-                        continueWatchingSection
-                    }
-
-                    categorizedPostersContent
+                    .padding(.bottom, 116 + proxy.safeAreaInsets.bottom)
                 }
-                .padding(.bottom, 110)
-            }
-            .ignoresSafeArea(edges: .top)
-            .refreshable {
-                await reload()
-            }
+                .ignoresSafeArea(edges: .top)
+                .refreshable {
+                    await reload()
+                }
 
-            floatingLibraryButton
+                floatingLibraryButton
+                    .padding(.top, max(8, proxy.safeAreaInsets.top > 0 ? 4 : 10))
+            }
         }
+        .animation(.easeInOut(duration: 0.4), value: heroIndex)
         .sheet(isPresented: $showingPanSearch) {
             NavigationStack {
                 PanResourceSearchView()
@@ -272,19 +315,19 @@ public struct PersonalMediaHomeDashboardView: View {
         }
         .buttonStyle(.plain)
         .padding(.leading, 16)
-        .padding(.top, 8)
         .accessibilityLabel("打开媒体库切换")
     }
 
     // MARK: - Full-Bleed Hero Carousel
 
     @ViewBuilder
-    private var heroStageSection: some View {
+    private func heroStageSection(height: CGFloat, accentColor: Color?) -> some View {
         let items = heroItems
         if items.isEmpty {
             HomeEmptyHeroStage(
                 sourceCount: cloudAccounts.count + localSources.count + fnOSAccounts.count,
                 isScanning: isScanningVideos,
+                height: min(height, 460),
                 onPanSearch: { showingPanSearch = true },
                 onAddServer: onAddServer
             )
@@ -294,7 +337,16 @@ public struct PersonalMediaHomeDashboardView: View {
                     ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
                         HomeHeroSlideView(
                             item: item,
+                            height: height,
+                            accentColor: item.effectiveHeroURL.flatMap { heroAccentColors[$0] ?? HeroDominantColorCache.color(for: $0, variant: .heroBackdrop) } ?? accentColor,
                             isOpening: openingVideoID == item.id,
+                            onDominantColor: { url, color in
+                                guard heroAccentColors[url] == nil else { return }
+                                if heroAccentColors.count >= 64 {
+                                    heroAccentColors.removeAll(keepingCapacity: true)
+                                }
+                                heroAccentColors[url] = color
+                            },
                             onTap: { startPlaybackTask { await playShowcaseItem(item) } }
                         )
                         .tag(index)
@@ -303,20 +355,20 @@ public struct PersonalMediaHomeDashboardView: View {
                 #if os(iOS) || os(tvOS)
                 .tabViewStyle(.page(indexDisplayMode: .never))
                 #endif
-                .frame(height: 500)
+                .frame(height: height)
 
                 if items.count > 1 {
                     HomeHeroPageIndicator(count: items.count, currentIndex: min(heroIndex, items.count - 1))
-                        .padding(.bottom, 14)
+                        .padding(.bottom, 12)
                 }
             }
-            .frame(height: 500)
+            .frame(height: height)
         }
     }
 
     // MARK: - Continue Watching (16:9 Wide Cards)
 
-    private var continueWatchingSection: some View {
+    private func continueWatchingSection(overTintedBackdrop: Bool) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             Button {
                 showingRecordsCenter = true
@@ -324,11 +376,11 @@ public struct PersonalMediaHomeDashboardView: View {
                 HStack(spacing: 4) {
                     Text("最近观看")
                         .font(.title3.weight(.bold))
-                        .foregroundStyle(palette.primaryText)
+                        .foregroundStyle(overTintedBackdrop ? Color.white : palette.primaryText)
                     Spacer()
                     Image(systemName: "chevron.right")
                         .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(palette.secondaryText)
+                        .foregroundStyle(overTintedBackdrop ? Color.white.opacity(0.85) : palette.secondaryText)
                 }
                 .padding(.horizontal, 16)
             }
@@ -341,6 +393,7 @@ public struct PersonalMediaHomeDashboardView: View {
                             entry: entry,
                             thumbnailURL: entry.thumbnailURLString.flatMap(URL.init(string:)) ?? posterLookupByID[entry.id],
                             isOpening: openingVideoID == entry.id,
+                            overTintedBackdrop: overTintedBackdrop,
                             onTap: { startPlaybackTask { await playHistoryEntry(entry) } }
                         )
                         .disabled(openingVideoID == entry.id)
@@ -381,34 +434,78 @@ public struct PersonalMediaHomeDashboardView: View {
     // MARK: - Loading & Playback Actions
 
     private func reload() async {
+        scanGeneration &+= 1
+        let activeGeneration = scanGeneration
         async let clouds = CloudDriveAccountStore.shared.accounts()
         async let locals = LocalMediaSourceStore.shared.sources()
         async let fnos = FnOSAccountStore.shared.accounts()
         let (c, l, f) = await (clouds, locals, fnos)
+        guard !Task.isCancelled, scanGeneration == activeGeneration else { return }
         cloudAccounts = c
         localSources = l
         fnOSAccounts = f
-        await scanShowcaseVideos(clouds: c, locals: l, fnOS: f)
+
+        let signature = HomeShowcaseSnapshotStore.sourceSignature(
+            cloudIDs: c.map(\.id),
+            localIDs: l.map(\.id),
+            fnOSIDs: f.map(\.id)
+        )
+        if c.isEmpty && l.isEmpty && f.isEmpty {
+            discoveredVideos = []
+            heroIndex = 0
+            await HomeShowcaseSnapshotStore.shared.clear()
+            return
+        }
+
+        // PERF-07: Restore validated snapshot immediately so cold launch avoids blank hero.
+        if discoveredVideos.isEmpty,
+           let cachedRecords = await HomeShowcaseSnapshotStore.shared.load(expectedSignature: signature),
+           !Task.isCancelled,
+           scanGeneration == activeGeneration {
+            let restored = Self.restoreShowcaseItems(
+                from: cachedRecords,
+                clouds: c,
+                locals: l,
+                fnOS: f
+            )
+            if !restored.isEmpty {
+                discoveredVideos = restored
+                if heroIndex >= heroItems.count { heroIndex = 0 }
+            }
+        }
+
+        await scanShowcaseVideos(clouds: c, locals: l, fnOS: f, signature: signature, generation: activeGeneration)
     }
 
     private func scanShowcaseVideos(
         clouds: [CloudDriveAccount],
         locals: [LocalMediaSource],
-        fnOS: [FnOSServerAccount]
+        fnOS: [FnOSServerAccount],
+        signature: String,
+        generation: Int
     ) async {
         isScanningVideos = true
-        defer { isScanningVideos = false }
+        defer {
+            if scanGeneration == generation {
+                isScanningVideos = false
+            }
+        }
 
-        var collected: [HomeShowcaseVideoItem] = []
+        // PERF-02: Single bounded 4-way work queue across fnOS, local folders, cloud roots, and subdirs.
+        var initialWork: [BoundedWorkQueue.WorkItem<HomeShowcaseVideoItem>] = []
+        var nextOrder = 0
 
-        // 1. fnOS items (already include poster artwork + normalized titles).
         for account in fnOS.prefix(2) {
-            guard !Task.isCancelled else { return }
-            if let token = await FnOSAccountStore.shared.token(for: account.id),
-               let items = try? await FnOSClient().fetchLibraryItems(baseURL: account.baseURL, token: token) {
-                for item in items.prefix(16) {
+            let order = nextOrder
+            nextOrder += 1
+            initialWork.append(.catching(priority: 0, order: order) {
+                guard let token = await FnOSAccountStore.shared.token(for: account.id) else {
+                    return ([], [])
+                }
+                let items = try await FnOSClient().fetchLibraryItems(baseURL: account.baseURL, token: token)
+                let mapped: [HomeShowcaseVideoItem] = items.prefix(16).map { item in
                     let cat = Self.inferCategory(title: item.title, fileName: item.title, path: item.mediaType, mediaType: item.mediaType)
-                    collected.append(HomeShowcaseVideoItem(
+                    return HomeShowcaseVideoItem(
                         id: "fnos::\(account.id)::\(item.id)",
                         title: item.title,
                         fileName: "\(item.title).mp4",
@@ -424,122 +521,325 @@ public struct PersonalMediaHomeDashboardView: View {
                         releaseDate: item.year.map(String.init),
                         richOverview: nil,
                         origin: .fnOS(account: account, item: item)
-                    ))
-                }
-            }
-        }
-
-        // 2. Local folders.
-        for source in locals.prefix(3) {
-            guard !Task.isCancelled else { return }
-            let fs = LocalFolderMediaFileSystem(rootURL: source.resolveURL(), includeHiddenFiles: false)
-            if let entries = try? await fs.list(relativePath: "") {
-                appendVideoEntries(
-                    entries,
-                    limit: 12,
-                    to: &collected,
-                    makeItem: { entry in
-                        let displayTitle = cleanTitle(from: entry.name, relativePath: entry.relativePath)
-                        let cat = Self.inferCategory(title: displayTitle, fileName: entry.name, path: entry.relativePath, mediaType: nil)
-                        return HomeShowcaseVideoItem(
-                            id: "local::\(source.resolveURL().appendingPathComponent(entry.relativePath).path)",
-                            title: displayTitle,
-                            fileName: entry.name,
-                            relativePath: entry.relativePath,
-                            sourceLabel: source.displayName,
-                            badgeText: badgeLabel(for: entry.name),
-                            metaLine: "\(cat.rawValue) · \(source.displayName)",
-                            overview: nil,
-                            category: cat,
-                            byteSize: entry.size ?? 0,
-                            posterURL: nil,
-                            backdropURL: nil,
-                            releaseDate: nil,
-                            richOverview: nil,
-                            origin: .local(source: source, entry: entry)
-                        )
-                    }
-                )
-            }
-        }
-
-        // 3. Connected Cloud Drives (scan root + top folders up to 36 videos total).
-        for account in clouds.prefix(4) {
-            guard !Task.isCancelled, collected.count < 36 else { break }
-            let fs = CloudDriveMediaFileSystem(account: account, client: CloudDriveClientFactory.makeClient(for: account.provider))
-            guard let rootEntries = try? await fs.list(relativePath: "") else { continue }
-            appendVideoEntries(
-                rootEntries,
-                limit: 12,
-                to: &collected,
-                makeItem: { entry in makeCloudShowcaseItem(account: account, entry: entry) }
-            )
-            for dir in rootEntries where dir.kind == .directory {
-                guard !Task.isCancelled, collected.count < 36 else { break }
-                if let subEntries = try? await fs.list(relativePath: dir.relativePath) {
-                    appendVideoEntries(
-                        subEntries,
-                        limit: 8,
-                        to: &collected,
-                        makeItem: { entry in makeCloudShowcaseItem(account: account, entry: entry) }
                     )
                 }
+                return (mapped, [])
+            })
+        }
+
+        for source in locals.prefix(3) {
+            let order = nextOrder
+            nextOrder += 1
+            initialWork.append(.catching(priority: 1, order: order) {
+                let fs = LocalFolderMediaFileSystem(rootURL: source.resolveURL(), includeHiddenFiles: false)
+                let entries = try await fs.list(relativePath: "")
+                var mapped: [HomeShowcaseVideoItem] = []
+                for entry in entries where entry.kind == .file && Self.isVideoFileName(entry.name) {
+                    let displayTitle = Self.cleanDisplayTitle(from: entry.name, relativePath: entry.relativePath)
+                    let cat = Self.inferCategory(title: displayTitle, fileName: entry.name, path: entry.relativePath, mediaType: nil)
+                    mapped.append(HomeShowcaseVideoItem(
+                        id: "local::\(source.resolveURL().appendingPathComponent(entry.relativePath).path)",
+                        title: displayTitle,
+                        fileName: entry.name,
+                        relativePath: entry.relativePath,
+                        sourceLabel: source.displayName,
+                        badgeText: Self.badgeText(for: entry.name),
+                        metaLine: "\(cat.rawValue) · \(source.displayName)",
+                        overview: nil,
+                        category: cat,
+                        byteSize: entry.size ?? 0,
+                        posterURL: nil,
+                        backdropURL: nil,
+                        releaseDate: nil,
+                        richOverview: nil,
+                        origin: .local(source: source, entry: entry)
+                    ))
+                    if mapped.count >= 12 { break }
+                }
+                return (mapped, [])
+            })
+        }
+
+        for (accountIdx, account) in clouds.prefix(4).enumerated() {
+            let order = nextOrder
+            nextOrder += 1
+            initialWork.append(.catching(priority: 2, order: order) {
+                let fs = CloudDriveMediaFileSystem(account: account, client: CloudDriveClientFactory.makeClient(for: account.provider))
+                let rootEntries = try await fs.list(relativePath: "")
+                var mapped: [HomeShowcaseVideoItem] = []
+                for entry in rootEntries where entry.kind == .file && Self.isVideoFileName(entry.name) {
+                    mapped.append(Self.makeCloudShowcaseItem(account: account, entry: entry))
+                    if mapped.count >= 12 { break }
+                }
+                let subDirs = rootEntries.filter { $0.kind == .directory }.prefix(6)
+                let followUps: [BoundedWorkQueue.WorkItem<HomeShowcaseVideoItem>] = subDirs.enumerated().map { dirIdx, dir in
+                    .catching(priority: 3, order: accountIdx * 100 + dirIdx) {
+                        let subEntries = try await fs.list(relativePath: dir.relativePath)
+                        var subItems: [HomeShowcaseVideoItem] = []
+                        for entry in subEntries where entry.kind == .file && Self.isVideoFileName(entry.name) {
+                            subItems.append(Self.makeCloudShowcaseItem(account: account, entry: entry))
+                            if subItems.count >= 8 { break }
+                        }
+                        return (subItems, [])
+                    }
+                }
+                return (mapped, followUps)
+            })
+        }
+
+        let rawCollected = await BoundedWorkQueue.run(maxConcurrency: 4, initial: initialWork)
+        guard !Task.isCancelled, scanGeneration == generation else { return }
+
+        var seenIDs: Set<String> = []
+        var collected: [HomeShowcaseVideoItem] = []
+        collected.reserveCapacity(min(36, rawCollected.count))
+        for item in rawCollected {
+            guard seenIDs.insert(item.id).inserted else { continue }
+            collected.append(item)
+            if collected.count >= 36 { break }
+        }
+
+        // Preserve any already-resolved artwork from snapshot while re-scanning.
+        let existingMetaByID = Dictionary(
+            discoveredVideos.map { ($0.id, ($0.posterURL, $0.backdropURL, $0.releaseDate, $0.richOverview)) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        for idx in collected.indices {
+            if let existing = existingMetaByID[collected[idx].id] {
+                if collected[idx].posterURL == nil { collected[idx].posterURL = existing.0 }
+                if collected[idx].backdropURL == nil { collected[idx].backdropURL = existing.1 }
+                if collected[idx].releaseDate == nil { collected[idx].releaseDate = existing.2 }
+                if collected[idx].richOverview == nil { collected[idx].richOverview = existing.3 }
             }
         }
 
-        if !Task.isCancelled {
-            discoveredVideos = collected
-            if heroIndex >= heroItems.count { heroIndex = 0 }
-            await enrichPostersIfConfigured(for: collected)
-        }
+        discoveredVideos = collected
+        if heroIndex >= heroItems.count { heroIndex = 0 }
+
+        await HomeShowcaseSnapshotStore.shared.save(
+            records: Self.snapshotRecords(from: collected),
+            sourceSignature: signature
+        )
+        await enrichPostersProgressively(for: collected, signature: signature, generation: generation)
     }
 
-    private func enrichPostersIfConfigured(for snapshot: [HomeShowcaseVideoItem]) async {
-        var updated = snapshot
-        var anyChanged = false
-        for idx in updated.indices where updated[idx].posterURL == nil || updated[idx].backdropURL == nil {
-            guard !Task.isCancelled else { return }
-            let parsed = MediaFilenameParser.resolveDisplayTitle(fileName: updated[idx].fileName, relativePath: updated[idx].relativePath)
-            if let rich = await MediaPosterMetadataResolver.shared.resolveRichMetadata(for: parsed) {
-                if updated[idx].posterURL == nil { updated[idx].posterURL = rich.posterURL }
-                if updated[idx].backdropURL == nil { updated[idx].backdropURL = rich.backdropURL }
-                if updated[idx].richOverview == nil { updated[idx].richOverview = rich.overview }
-                if updated[idx].releaseDate == nil { updated[idx].releaseDate = rich.releaseDate }
-                anyChanged = true
+    private func enrichPostersProgressively(
+        for snapshot: [HomeShowcaseVideoItem],
+        signature: String,
+        generation: Int
+    ) async {
+        struct EnrichResult: Sendable {
+            let id: String
+            let metadata: HomeMediaMetadata
+        }
+
+        let targets = snapshot
+            .prefix(36)
+            .filter { $0.posterURL == nil || $0.backdropURL == nil }
+            .map { (id: $0.id, fileName: $0.fileName, relativePath: $0.relativePath) }
+        guard !targets.isEmpty else { return }
+
+        var working = discoveredVideos
+        var pendingBatch: [EnrichResult] = []
+        var anyCommitted = false
+        var lastFlushAt = Date()
+
+        func flushBatch() {
+            guard !pendingBatch.isEmpty, !Task.isCancelled, scanGeneration == generation else { return }
+            let byID = Dictionary(working.enumerated().map { ($0.element.id, $0.offset) }, uniquingKeysWith: { first, _ in first })
+            var updated = working
+            var changed = false
+            for hit in pendingBatch {
+                guard let idx = byID[hit.id] else { continue }
+                if updated[idx].posterURL == nil { updated[idx].posterURL = hit.metadata.posterURL; changed = true }
+                if updated[idx].backdropURL == nil { updated[idx].backdropURL = hit.metadata.backdropURL; changed = true }
+                if updated[idx].richOverview == nil { updated[idx].richOverview = hit.metadata.overview; changed = true }
+                if updated[idx].releaseDate == nil { updated[idx].releaseDate = hit.metadata.releaseDate; changed = true }
+                if let thumb = (hit.metadata.backdropURL ?? hit.metadata.posterURL)?.absoluteString {
+                    PersonalMediaRecordsStore.shared.backfillThumbnailIfEmpty(id: hit.id, thumbnailURLString: thumb)
+                }
+            }
+            pendingBatch.removeAll(keepingCapacity: true)
+            lastFlushAt = Date()
+            if changed {
+                working = updated
+                discoveredVideos = updated
+                anyCommitted = true
             }
         }
-        if anyChanged, !Task.isCancelled, discoveredVideos.map(\.id) == snapshot.map(\.id) {
-            discoveredVideos = updated
-        }
-    }
 
-    private func appendVideoEntries(
-        _ entries: [RemoteFileEntry],
-        limit: Int,
-        to target: inout [HomeShowcaseVideoItem],
-        makeItem: (RemoteFileEntry) -> HomeShowcaseVideoItem
-    ) {
-        var added = 0
-        for entry in entries where entry.kind == .file && isVideoFile(entry.name) {
-            let candidate = makeItem(entry)
-            if !target.contains(where: { $0.id == candidate.id }) {
-                target.append(candidate)
-                added += 1
-                if added >= limit { break }
+        // PERF-04: Bounded 4-way progressive enrichment; fast items paint without waiting for slow ones.
+        await withTaskGroup(of: EnrichResult?.self) { group in
+            var iterator = targets.makeIterator()
+            var inFlight = 0
+
+            while inFlight < 4, !Task.isCancelled, let target = iterator.next() {
+                inFlight += 1
+                group.addTask {
+                    guard !Task.isCancelled else { return nil }
+                    let parsed = MediaFilenameParser.resolveDisplayTitle(fileName: target.fileName, relativePath: target.relativePath)
+                    guard let meta = await MediaPosterMetadataResolver.shared.resolveRichMetadata(for: parsed) else {
+                        return nil
+                    }
+                    return EnrichResult(id: target.id, metadata: meta)
+                }
+            }
+
+            while let maybeResult = await group.next() {
+                inFlight -= 1
+                guard !Task.isCancelled, scanGeneration == generation else {
+                    group.cancelAll()
+                    break
+                }
+                if let result = maybeResult {
+                    pendingBatch.append(result)
+                    if pendingBatch.count >= 4 || Date().timeIntervalSince(lastFlushAt) >= 0.18 {
+                        flushBatch()
+                    }
+                }
+                if let next = iterator.next() {
+                    inFlight += 1
+                    group.addTask {
+                        guard !Task.isCancelled else { return nil }
+                        let parsed = MediaFilenameParser.resolveDisplayTitle(fileName: next.fileName, relativePath: next.relativePath)
+                        guard let meta = await MediaPosterMetadataResolver.shared.resolveRichMetadata(for: parsed) else {
+                            return nil
+                        }
+                        return EnrichResult(id: next.id, metadata: meta)
+                    }
+                }
             }
         }
+
+        flushBatch()
+        if anyCommitted, !Task.isCancelled, scanGeneration == generation {
+            await HomeShowcaseSnapshotStore.shared.save(
+                records: Self.snapshotRecords(from: discoveredVideos),
+                sourceSignature: signature
+            )
+        }
     }
 
-    private func makeCloudShowcaseItem(account: CloudDriveAccount, entry: RemoteFileEntry) -> HomeShowcaseVideoItem {
-        let title = cleanTitle(from: entry.name, relativePath: entry.relativePath)
-        let cat = Self.inferCategory(title: title, fileName: entry.name, path: entry.relativePath, mediaType: nil)
+    private static func snapshotRecords(from items: [HomeShowcaseVideoItem]) -> [HomeShowcaseSnapshotRecord] {
+        items.prefix(36).map { item in
+            let originKind: String
+            let originAccountID: String
+            let originFileID: String?
+            let originStablePath: String?
+            switch item.origin {
+            case .fnOS(let account, let media):
+                originKind = "fnos"
+                originAccountID = account.id
+                originFileID = media.id
+                originStablePath = nil
+            case .local(let source, let entry):
+                originKind = "local"
+                originAccountID = source.id
+                originFileID = nil
+                originStablePath = entry.relativePath
+            case .cloud(let account, let entry):
+                originKind = "cloud"
+                originAccountID = account.id
+                originFileID = entry.stableFileID
+                originStablePath = entry.relativePath
+            }
+            return HomeShowcaseSnapshotRecord(
+                id: item.id,
+                title: item.title,
+                fileName: item.fileName,
+                relativePath: item.relativePath,
+                sourceLabel: item.sourceLabel,
+                badgeText: item.badgeText,
+                metaLine: item.metaLine,
+                overview: item.overview,
+                categoryRawValue: item.category.rawValue,
+                byteSize: item.byteSize,
+                posterURLString: item.posterURL?.absoluteString,
+                backdropURLString: item.backdropURL?.absoluteString,
+                releaseDate: item.releaseDate,
+                richOverview: item.richOverview,
+                originKind: originKind,
+                originAccountID: originAccountID,
+                originFileID: originFileID,
+                originStablePath: originStablePath
+            )
+        }
+    }
+
+    private static func restoreShowcaseItems(
+        from records: [HomeShowcaseSnapshotRecord],
+        clouds: [CloudDriveAccount],
+        locals: [LocalMediaSource],
+        fnOS: [FnOSServerAccount]
+    ) -> [HomeShowcaseVideoItem] {
+        let cloudByID = Dictionary(clouds.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let localByID = Dictionary(locals.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let fnOSByID = Dictionary(fnOS.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+
+        return records.compactMap { rec in
+            let category = HomeMediaCategory(rawValue: rec.categoryRawValue) ?? .movie
+            let origin: HomeShowcaseVideoItem.SourceOrigin
+            switch rec.originKind {
+            case "cloud":
+                guard let account = cloudByID[rec.originAccountID],
+                      let entry = try? RemoteFileEntry(
+                          relativePath: rec.originStablePath ?? rec.relativePath,
+                          kind: .file,
+                          size: rec.byteSize > 0 ? rec.byteSize : nil,
+                          stableFileID: rec.originFileID
+                      ) else { return nil }
+                origin = .cloud(account: account, entry: entry)
+            case "local":
+                guard let source = localByID[rec.originAccountID],
+                      let entry = try? RemoteFileEntry(
+                          relativePath: rec.originStablePath ?? rec.relativePath,
+                          kind: .file,
+                          size: rec.byteSize > 0 ? rec.byteSize : nil
+                      ) else { return nil }
+                origin = .local(source: source, entry: entry)
+            case "fnos":
+                guard let account = fnOSByID[rec.originAccountID], let fileID = rec.originFileID else { return nil }
+                let item = FnOSMediaItem(
+                    id: fileID,
+                    title: rec.title,
+                    year: rec.releaseDate.flatMap { Int($0.prefix(4)) },
+                    mediaType: rec.badgeText.lowercased(),
+                    posterURL: rec.posterURLString.flatMap(URL.init(string:))
+                )
+                origin = .fnOS(account: account, item: item)
+            default:
+                return nil
+            }
+            return HomeShowcaseVideoItem(
+                id: rec.id,
+                title: rec.title,
+                fileName: rec.fileName,
+                relativePath: rec.relativePath,
+                sourceLabel: rec.sourceLabel,
+                badgeText: rec.badgeText,
+                metaLine: rec.metaLine,
+                overview: rec.overview,
+                category: category,
+                byteSize: rec.byteSize,
+                posterURL: rec.posterURLString.flatMap(URL.init(string:)),
+                backdropURL: rec.backdropURLString.flatMap(URL.init(string:)),
+                releaseDate: rec.releaseDate,
+                richOverview: rec.richOverview,
+                origin: origin
+            )
+        }
+    }
+
+    nonisolated private static func makeCloudShowcaseItem(account: CloudDriveAccount, entry: RemoteFileEntry) -> HomeShowcaseVideoItem {
+        let title = cleanDisplayTitle(from: entry.name, relativePath: entry.relativePath)
+        let cat = inferCategory(title: title, fileName: entry.name, path: entry.relativePath, mediaType: nil)
         return HomeShowcaseVideoItem(
             id: "\(account.id)::\(entry.relativePath)",
             title: title,
             fileName: entry.name,
             relativePath: entry.relativePath,
             sourceLabel: account.displayName,
-            badgeText: badgeLabel(for: entry.name),
+            badgeText: badgeText(for: entry.name),
             metaLine: "\(cat.rawValue) · \(account.displayName)",
             overview: nil,
             category: cat,
@@ -552,22 +852,60 @@ public struct PersonalMediaHomeDashboardView: View {
         )
     }
 
-    private static func inferCategory(title: String, fileName: String, path: String, mediaType: String?) -> HomeMediaCategory {
+    nonisolated private static func matchesWordBoundary(_ term: String, in haystack: String) -> Bool {
+        haystack.range(of: #"\b\#(term)\b"#, options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
+    nonisolated private static func inferCategory(title: String, fileName: String, path: String, mediaType: String?) -> HomeMediaCategory {
         let haystack = "\(title) \(fileName) \(path) \(mediaType ?? "")".lowercased()
-        let docKeywords = ["纪录片", "记录片", "documentary", "bbc", "nhk", "national geographic", "国家地理"]
-        if docKeywords.contains(where: { haystack.contains($0) }) {
+        let docCJK = ["纪录片", "记录片", "国家地理"]
+        let docEnglish = ["documentary", "bbc", "nhk"]
+        if docCJK.contains(where: { haystack.contains($0) })
+            || haystack.contains("national geographic")
+            || docEnglish.contains(where: { matchesWordBoundary($0, in: haystack) }) {
             return .documentary
         }
-        let animeKeywords = ["动漫", "动画", "番剧", "anime", "animation", "cartoon", "新番", "国漫", "日漫"]
-        if animeKeywords.contains(where: { haystack.contains($0) }) {
+        let animeCJK = ["动漫", "动画", "番剧", "新番", "国漫", "日漫"]
+        let animeEnglish = ["anime", "animation", "cartoon"]
+        if animeCJK.contains(where: { haystack.contains($0) })
+            || animeEnglish.contains(where: { matchesWordBoundary($0, in: haystack) }) {
             return .anime
         }
         let parsed = MediaFilenameParser.parse(fileName)
         let lowerType = (mediaType ?? "").lowercased()
-        if parsed.season != nil || parsed.episode != nil || lowerType.contains("tv") || lowerType.contains("series") || lowerType.contains("episode") || haystack.contains("电视剧") || haystack.contains("剧集") {
+        if parsed.season != nil
+            || parsed.episode != nil
+            || matchesWordBoundary("tv", in: lowerType)
+            || matchesWordBoundary("series", in: lowerType)
+            || matchesWordBoundary("episode", in: lowerType)
+            || haystack.contains("电视剧")
+            || haystack.contains("剧集") {
             return .series
         }
         return .movie
+    }
+
+    private static func resolvedCloudHeaders(
+        baseHeaders: [String: String],
+        account: CloudDriveAccount,
+        downloadURL: URL,
+        tokens: CloudDriveTokens
+    ) -> [String: String] {
+        var headers = baseHeaders
+        if account.provider == .quarkPan,
+           let quarkHeaders = try? QuarkPanClient.scopedDownloadHeaders(for: downloadURL, tokens: tokens) {
+            for (k, v) in quarkHeaders {
+                if k.caseInsensitiveCompare("Cookie") == .orderedSame {
+                    let existingCookie = headers[k] ?? headers["cookie"] ?? ""
+                    headers[k] = existingCookie.isEmpty ? v : QuarkPanClient.mergeCookieHeader(v, updated: CloudDriveCookieAuthHelper.parseCookieDictionary(existingCookie))
+                } else {
+                    headers[k] = v
+                }
+            }
+        } else if account.provider == .baiduPan, headers["User-Agent"] == nil {
+            headers["User-Agent"] = "pan.baidu.com"
+        }
+        return headers
     }
 
     private func startPlaybackTask(_ operation: @escaping @MainActor () async -> Void) {
@@ -604,20 +942,12 @@ public struct PersonalMediaHomeDashboardView: View {
                     let desc = try await fs.resolveDownload(relativePath: relativePath)
                     let latestTokens = (await CloudDriveAccountStore.shared.tokens(for: account.id)) ?? initialTokens
                     guard playbackRequestID == requestID, !Task.isCancelled else { return }
-                    var headers = desc.headers
-                    if account.provider == .quarkPan,
-                       let quarkHeaders = try? QuarkPanClient.scopedDownloadHeaders(for: desc.url, tokens: latestTokens) {
-                        for (k, v) in quarkHeaders {
-                            if k.caseInsensitiveCompare("Cookie") == .orderedSame {
-                                let existingCookie = headers[k] ?? headers["cookie"] ?? ""
-                                headers[k] = existingCookie.isEmpty ? v : QuarkPanClient.mergeCookieHeader(v, updated: CloudDriveCookieAuthHelper.parseCookieDictionary(existingCookie))
-                            } else {
-                                headers[k] = v
-                            }
-                        }
-                    } else if account.provider == .baiduPan, headers["User-Agent"] == nil {
-                        headers["User-Agent"] = "pan.baidu.com"
-                    }
+                    let headers = Self.resolvedCloudHeaders(
+                        baseHeaders: desc.headers,
+                        account: account,
+                        downloadURL: desc.url,
+                        tokens: latestTokens
+                    )
                     let matchingFileID = discoveredVideos.first(where: { $0.id == entry.id }).flatMap { item -> String? in
                         if case .cloud(_, let remoteEntry) = item.origin { return remoteEntry.stableFileID }
                         return nil
@@ -691,20 +1021,12 @@ public struct PersonalMediaHomeDashboardView: View {
                 let desc = try await fs.resolveDownload(relativePath: entry.relativePath)
                 let latestTokens = (await CloudDriveAccountStore.shared.tokens(for: account.id)) ?? initialTokens
                 guard playbackRequestID == requestID, !Task.isCancelled else { return }
-                var headers = desc.headers
-                if account.provider == .quarkPan,
-                   let quarkHeaders = try? QuarkPanClient.scopedDownloadHeaders(for: desc.url, tokens: latestTokens) {
-                    for (k, v) in quarkHeaders {
-                        if k.caseInsensitiveCompare("Cookie") == .orderedSame {
-                            let existingCookie = headers[k] ?? headers["cookie"] ?? ""
-                            headers[k] = existingCookie.isEmpty ? v : QuarkPanClient.mergeCookieHeader(v, updated: CloudDriveCookieAuthHelper.parseCookieDictionary(existingCookie))
-                        } else {
-                            headers[k] = v
-                        }
-                    }
-                } else if account.provider == .baiduPan, headers["User-Agent"] == nil {
-                    headers["User-Agent"] = "pan.baidu.com"
-                }
+                let headers = Self.resolvedCloudHeaders(
+                    baseHeaders: desc.headers,
+                    account: account,
+                    downloadURL: desc.url,
+                    tokens: latestTokens
+                )
                 activePlaybackItem = DirectPlaybackItem(
                     id: item.id,
                     title: item.title,
@@ -777,12 +1099,12 @@ public struct PersonalMediaHomeDashboardView: View {
         }
     }
 
-    private func isVideoFile(_ name: String) -> Bool {
+    nonisolated private static func isVideoFileName(_ name: String) -> Bool {
         let ext = URL(fileURLWithPath: name).pathExtension.lowercased()
-        return Self.videoExtensions.contains(ext)
+        return videoExtensions.contains(ext)
     }
 
-    private func cleanTitle(from fileName: String, relativePath: String = "") -> String {
+    nonisolated private static func cleanDisplayTitle(from fileName: String, relativePath: String = "") -> String {
         let parsed = relativePath.isEmpty
             ? MediaFilenameParser.parse(fileName)
             : MediaFilenameParser.resolveDisplayTitle(fileName: fileName, relativePath: relativePath)
@@ -792,7 +1114,7 @@ public struct PersonalMediaHomeDashboardView: View {
         return parsed.title
     }
 
-    private func badgeLabel(for fileName: String) -> String {
+    nonisolated private static func badgeText(for fileName: String) -> String {
         let parsed = MediaFilenameParser.parse(fileName)
         if !parsed.compactBadge.isEmpty {
             return parsed.compactBadge
@@ -830,6 +1152,7 @@ private func homeHeroAccentColor(for title: String) -> Color {
 private struct HomeEmptyHeroStage: View {
     let sourceCount: Int
     let isScanning: Bool
+    let height: CGFloat
     let onPanSearch: () -> Void
     let onAddServer: () -> Void
     @Environment(\.themePalette) private var palette
@@ -845,7 +1168,7 @@ private struct HomeEmptyHeroStage: View {
                 startPoint: .top,
                 endPoint: .bottom
             )
-            .frame(height: 440)
+            .frame(height: height)
 
             VStack(spacing: 12) {
                 if isScanning {
@@ -884,41 +1207,44 @@ private struct HomeEmptyHeroStage: View {
 
 private struct HomeHeroSlideView: View {
     let item: HomeShowcaseVideoItem
+    let height: CGFloat
+    let accentColor: Color?
     let isOpening: Bool
+    let onDominantColor: @MainActor (URL, Color) -> Void
     let onTap: () -> Void
-    @Environment(\.themePalette) private var palette
 
     var body: some View {
+        let washColor = accentColor ?? homeHeroAccentColor(for: item.title)
+
         Button(action: onTap) {
             ZStack(alignment: .bottom) {
                 Group {
                     if let artworkURL = item.effectiveHeroURL {
-                        AsyncImage(url: artworkURL) { phase in
-                            switch phase {
-                            case .success(let image):
-                                image
-                                    .resizable()
-                                    .scaledToFill()
-                            default:
-                                homePosterGradient(for: item.title)
+                        CachedPosterImage(
+                            url: artworkURL,
+                            variant: .heroBackdrop,
+                            contentMode: .fill,
+                            onDecodedColor: { color in
+                                onDominantColor(artworkURL, color)
                             }
+                        ) {
+                            homePosterGradient(for: item.title)
                         }
-                        .id(artworkURL)
                     } else {
                         homePosterGradient(for: item.title)
                     }
                 }
-                .frame(maxWidth: .infinity, minHeight: 500, maxHeight: 500)
+                .frame(maxWidth: .infinity, minHeight: height, maxHeight: height)
                 .clipped()
 
-                // Seamless multi-stop bottom wash matching the reference hero transition.
+                // Seamless bottom wash sampled from actual poster color with legibility veil for bright artwork.
                 LinearGradient(
                     stops: [
                         .init(color: .clear, location: 0.0),
-                        .init(color: .clear, location: 0.44),
-                        .init(color: homeHeroAccentColor(for: item.title).opacity(0.72), location: 0.72),
-                        .init(color: homeHeroAccentColor(for: item.title).opacity(0.92), location: 0.88),
-                        .init(color: palette.backgroundBase, location: 1.0)
+                        .init(color: .clear, location: 0.42),
+                        .init(color: Color.black.opacity(0.24), location: 0.62),
+                        .init(color: washColor.opacity(0.76), location: 0.80),
+                        .init(color: washColor.opacity(0.94), location: 1.0)
                     ],
                     startPoint: .top,
                     endPoint: .bottom
@@ -933,23 +1259,23 @@ private struct HomeHeroSlideView: View {
                         .foregroundStyle(.white)
                         .multilineTextAlignment(.center)
                         .lineLimit(2)
-                        .shadow(color: .black.opacity(0.35), radius: 8, y: 2)
+                        .shadow(color: .black.opacity(0.38), radius: 8, y: 2)
 
                     Text(item.effectiveMetaLine)
                         .font(.caption.weight(.medium))
-                        .foregroundStyle(.white.opacity(0.88))
+                        .foregroundStyle(.white.opacity(0.90))
                         .lineLimit(1)
 
                     Text(item.effectiveOverview)
                         .font(.caption)
-                        .foregroundStyle(.white.opacity(0.82))
+                        .foregroundStyle(.white.opacity(0.84))
                         .multilineTextAlignment(.center)
                         .lineLimit(2)
                         .padding(.horizontal, 28)
                 }
-                .padding(.bottom, 36)
+                .padding(.bottom, 34)
             }
-            .frame(maxWidth: .infinity, minHeight: 500, maxHeight: 500)
+            .frame(maxWidth: .infinity, minHeight: height, maxHeight: height)
             .clipped()
         }
         .buttonStyle(.plain)
@@ -981,6 +1307,7 @@ private struct HomeContinueWatchingCardView: View {
     let entry: WatchHistoryEntry
     let thumbnailURL: URL?
     let isOpening: Bool
+    var overTintedBackdrop: Bool = false
     let onTap: () -> Void
     @Environment(\.themePalette) private var palette
 
@@ -1002,14 +1329,8 @@ private struct HomeContinueWatchingCardView: View {
                 ZStack(alignment: .bottomLeading) {
                     Group {
                         if let thumbnailURL {
-                            AsyncImage(url: thumbnailURL) { phase in
-                                if case .success(let image) = phase {
-                                    image
-                                        .resizable()
-                                        .scaledToFill()
-                                } else {
-                                    homePosterGradient(for: entry.title)
-                                }
+                            CachedPosterImage(url: thumbnailURL, variant: .landscapeCard, contentMode: .fill) {
+                                homePosterGradient(for: entry.title)
                             }
                         } else {
                             homePosterGradient(for: entry.title)
@@ -1056,13 +1377,13 @@ private struct HomeContinueWatchingCardView: View {
 
                 Text(entry.title)
                     .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(palette.primaryText)
+                    .foregroundStyle(overTintedBackdrop ? Color.white : palette.primaryText)
                     .lineLimit(1)
                     .frame(width: 214, alignment: .leading)
 
                 Text("\(entry.sourceName) · \(entry.remainingLabel)")
                     .font(.caption2)
-                    .foregroundStyle(palette.secondaryText)
+                    .foregroundStyle(overTintedBackdrop ? Color.white.opacity(0.78) : palette.secondaryText)
                     .lineLimit(1)
                     .frame(width: 214, alignment: .leading)
             }
@@ -1119,8 +1440,8 @@ private struct HomePosterCategoryRailView: View {
 private struct HomePosterTileView: View {
     let item: HomeShowcaseVideoItem
     let isOpening: Bool
-    let width: CGFloat
-    let height: CGFloat
+    var width: CGFloat? = nil
+    var height: CGFloat? = nil
     let onTap: () -> Void
 
     var body: some View {
@@ -1128,21 +1449,14 @@ private struct HomePosterTileView: View {
             ZStack(alignment: .center) {
                 Group {
                     if let posterURL = item.posterURL {
-                        AsyncImage(url: posterURL) { phase in
-                            if case .success(let image) = phase {
-                                image
-                                    .resizable()
-                                    .scaledToFill()
-                            } else {
-                                fallbackPoster
-                            }
+                        CachedPosterImage(url: posterURL, variant: .posterCard, contentMode: .fill) {
+                            fallbackPoster
                         }
-                        .id(posterURL)
                     } else {
                         fallbackPoster
                     }
                 }
-                .frame(width: width, height: height)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .clipped()
 
                 if isOpening {
@@ -1150,7 +1464,7 @@ private struct HomePosterTileView: View {
                     ProgressView().tint(.white)
                 }
             }
-            .frame(width: width, height: height)
+            .modifier(PosterTileSizingModifier(width: width, height: height))
             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
         .buttonStyle(.plain)
@@ -1173,6 +1487,19 @@ private struct HomePosterTileView: View {
                     .lineLimit(3)
             }
             .padding(9)
+        }
+    }
+}
+
+private struct PosterTileSizingModifier: ViewModifier {
+    let width: CGFloat?
+    let height: CGFloat?
+
+    func body(content: Content) -> some View {
+        if let width, let height {
+            content.frame(width: width, height: height)
+        } else {
+            content.aspectRatio(2.0 / 3.0, contentMode: .fit)
         }
     }
 }
@@ -1260,14 +1587,12 @@ private struct HomeCategoryGridSheet: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 108), spacing: 12)], spacing: 14) {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 108, maximum: 160), spacing: 12)], spacing: 14) {
                     ForEach(items) { item in
-                        VStack(alignment: .leading, spacing: 4) {
+                        VStack(alignment: .leading, spacing: 6) {
                             HomePosterTileView(
                                 item: item,
                                 isOpening: openingVideoID == item.id,
-                                width: 108,
-                                height: 162,
                                 onTap: { onPlay(item) }
                             )
                             Text(item.title)
