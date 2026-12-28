@@ -40,10 +40,27 @@ public enum BoundedWorkQueue {
         }
     }
 
+    public struct WorkRank: Comparable, Sendable {
+        public let priority: Int
+        public let order: Int
+
+        public init(priority: Int, order: Int) {
+            self.priority = priority
+            self.order = order
+        }
+
+        public static func < (lhs: WorkRank, rhs: WorkRank) -> Bool {
+            if lhs.priority != rhs.priority {
+                return lhs.priority < rhs.priority
+            }
+            return lhs.order < rhs.order
+        }
+    }
+
     public static func run<Output: Sendable>(
         maxConcurrency: Int = 4,
         initial: [WorkItem<Output>],
-        shouldStop: (([Output]) -> Bool)? = nil
+        shouldStop: (([Output], WorkRank?) -> Bool)? = nil
     ) async -> [Output] {
         guard maxConcurrency > 0, !initial.isEmpty, !Task.isCancelled else {
             return []
@@ -59,12 +76,14 @@ public enum BoundedWorkQueue {
             }
 
             var inFlight = 0
+            var inFlightRanks: [Int: WorkRank] = [:]
             var resultsBySubmission: [[Output]] = []
 
             while true {
                 while inFlight < maxConcurrency, !Task.isCancelled,
                       let work = pending.removeFirst() {
                     let submissionIndex = resultsBySubmission.count
+                    let rank = WorkRank(priority: work.priority, order: work.order)
                     let added = group.addTaskUnlessCancelled {
                         guard !Task.isCancelled else {
                             return Completion<Output>(
@@ -86,6 +105,7 @@ public enum BoundedWorkQueue {
                         return []
                     }
 
+                    inFlightRanks[submissionIndex] = rank
                     resultsBySubmission.append([])
                     inFlight += 1
                 }
@@ -105,14 +125,26 @@ public enum BoundedWorkQueue {
                 }
 
                 inFlight -= 1
+                inFlightRanks.removeValue(forKey: completion.submissionIndex)
                 resultsBySubmission[completion.submissionIndex] = completion.items
-                if let shouldStop, shouldStop(resultsBySubmission.flatMap { $0 }) {
-                    // R3-01: Stop dispatching unneeded follow-ups once the caller's budget is satisfied.
-                    group.cancelAll()
-                    return resultsBySubmission.flatMap { $0 }
-                }
                 for work in completion.followUps {
                     pending.insert(work)
+                }
+                if let shouldStop {
+                    let minInFlight = inFlightRanks.values.min()
+                    let minPending = pending.peekRank()
+                    let earliestRemaining: WorkRank?
+                    switch (minInFlight, minPending) {
+                    case (let a?, let b?): earliestRemaining = min(a, b)
+                    case (let a?, nil): earliestRemaining = a
+                    case (nil, let b?): earliestRemaining = b
+                    case (nil, nil): earliestRemaining = nil
+                    }
+                    if shouldStop(resultsBySubmission.flatMap { $0 }, earliestRemaining) {
+                        // R4-01: Stop only when strictly higher-ranked completed items already fill the budget.
+                        group.cancelAll()
+                        return resultsBySubmission.flatMap { $0 }
+                    }
                 }
             }
         }
@@ -157,6 +189,11 @@ public enum BoundedWorkQueue {
 
         private var entries: [Entry] = []
         private var nextInsertionIndex = 0
+
+        func peekRank() -> WorkRank? {
+            guard let first = entries.first else { return nil }
+            return WorkRank(priority: first.work.priority, order: first.work.order)
+        }
 
         mutating func insert(_ work: WorkItem<Output>) {
             entries.append(Entry(work: work, insertionIndex: nextInsertionIndex))

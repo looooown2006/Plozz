@@ -521,13 +521,10 @@ public struct PersonalMediaHomeDashboardView: View {
         // PERF-02 + H-02 + H-06 + R2-01: Distinguish success vs failure per source, keep deterministic order,
         // and enqueue all subdirectories (bounded by 4-way concurrency) so videos in dir #13+ are never dropped.
         var initialWork: [BoundedWorkQueue.WorkItem<ScanSourceResult>] = []
-        var nextOrder = 0
 
         for (idx, account) in fnOS.prefix(2).enumerated() {
-            let order = nextOrder
-            nextOrder += 1
             let sourceKey = "fnos::\(account.id)"
-            initialWork.append(BoundedWorkQueue.WorkItem(priority: 0, order: order) {
+            initialWork.append(BoundedWorkQueue.WorkItem(priority: 0, order: idx) {
                 do {
                     guard let token = await FnOSAccountStore.shared.token(for: account.id) else {
                         return ([.failed(sourceKey: sourceKey)], [])
@@ -561,10 +558,8 @@ public struct PersonalMediaHomeDashboardView: View {
         }
 
         for (idx, source) in locals.prefix(3).enumerated() {
-            let order = nextOrder
-            nextOrder += 1
             let sourceKey = "local::\(source.id)"
-            initialWork.append(BoundedWorkQueue.WorkItem(priority: 1, order: order) {
+            initialWork.append(BoundedWorkQueue.WorkItem(priority: 1, order: idx) {
                 do {
                     let fs = LocalFolderMediaFileSystem(rootURL: source.resolveURL(), includeHiddenFiles: false)
                     let entries = try await fs.list(relativePath: "")
@@ -599,10 +594,8 @@ public struct PersonalMediaHomeDashboardView: View {
         }
 
         for (accountIdx, account) in clouds.prefix(4).enumerated() {
-            let order = nextOrder
-            nextOrder += 1
             let sourceKey = "cloud::\(account.id)"
-            initialWork.append(BoundedWorkQueue.WorkItem(priority: 2, order: order) {
+            initialWork.append(BoundedWorkQueue.WorkItem(priority: 2, order: accountIdx) {
                 do {
                     let fs = CloudDriveMediaFileSystem(account: account, client: CloudDriveClientFactory.makeClient(for: account.provider))
                     let rootEntries = try await fs.list(relativePath: "")
@@ -627,7 +620,7 @@ public struct PersonalMediaHomeDashboardView: View {
                             }
                         }
                     }
-                    return ([.succeeded(sourceKey: sourceKey, sortKey: 1_000 + accountIdx * 10_000, items: mapped)], followUps)
+                    return ([.succeeded(sourceKey: sourceKey, sortKey: 1_000 + accountIdx, items: mapped)], followUps)
                 } catch {
                     return ([.failed(sourceKey: sourceKey)], [])
                 }
@@ -637,10 +630,22 @@ public struct PersonalMediaHomeDashboardView: View {
         let rawOutcomes = await BoundedWorkQueue.run(
             maxConcurrency: 4,
             initial: initialWork
-        ) { outcomes in
+        ) { outcomes, earliestRemaining in
+            // Only count completed batches whose sortKey strictly precedes every in-flight/pending WorkRank.
+            let cutoffSortKey: Int
+            if let earliestRemaining {
+                switch earliestRemaining.priority {
+                case 0: cutoffSortKey = earliestRemaining.order
+                case 1: cutoffSortKey = 100 + earliestRemaining.order
+                case 2: cutoffSortKey = 1_000 + earliestRemaining.order
+                default: cutoffSortKey = 10_000 + earliestRemaining.order
+                }
+            } else {
+                cutoffSortKey = Int.max
+            }
             var uniqueIDs: Set<String> = []
             for outcome in outcomes {
-                if case .succeeded(_, _, let items) = outcome {
+                if case .succeeded(_, let sortKey, let items) = outcome, sortKey < cutoffSortKey {
                     for item in items {
                         uniqueIDs.insert(item.id)
                         if uniqueIDs.count >= 36 { return true }
