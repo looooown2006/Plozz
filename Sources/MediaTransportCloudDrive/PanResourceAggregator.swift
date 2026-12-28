@@ -492,6 +492,7 @@ public actor PanSearchConfigStore {
     public static let shared = PanSearchConfigStore()
 
     private let defaultsKey = "com.thatcube.plozz.panSearchPreferences.v3"
+    private let offeredDirectIDsKey = "com.thatcube.plozz.panSearchPreferences.v3.offeredDirectIDs"
     private let legacyV2Key = "com.thatcube.plozz.panSearchPreferences.v2"
     private let legacyV1Key = "com.thatcube.plozz.panSearchPreferences.v1"
     private let suiteName: String?
@@ -512,7 +513,31 @@ public actor PanSearchConfigStore {
         if let cached { return cached }
         let store = defaults()
         if let data = store.data(forKey: defaultsKey),
-           let decoded = try? JSONDecoder().decode(PanSearchPreferences.self, from: data) {
+           var decoded = try? JSONDecoder().decode(PanSearchPreferences.self, from: data) {
+            // A3: Idempotently offer newly added non-TG default direct sources once without
+            // restoring sources the user removed, altering ordering, or auto-enabling new TG channels.
+            var offeredDirectIDs = Set(store.stringArray(forKey: offeredDirectIDsKey) ?? [])
+            var existingIDs = Set(decoded.sources.map(\.id))
+            var existingEndpoints = Set(decoded.sources.map { $0.endpoint.lowercased() })
+            let newDirectDefaults = PanSearchPreferences.defaultSources.filter { source in
+                source.kind != .telegramChannel
+                    && !offeredDirectIDs.contains(source.id)
+                    && !existingIDs.contains(source.id)
+                    && !existingEndpoints.contains(source.endpoint.lowercased())
+            }
+            let allDirectDefaultIDs = Set(PanSearchPreferences.defaultSources.filter { $0.kind != .telegramChannel }.map(\.id))
+            if !newDirectDefaults.isEmpty {
+                for src in newDirectDefaults {
+                    existingIDs.insert(src.id)
+                    existingEndpoints.insert(src.endpoint.lowercased())
+                }
+                decoded.sources.append(contentsOf: newDirectDefaults)
+                save(decoded)
+            }
+            if !allDirectDefaultIDs.isSubset(of: offeredDirectIDs) {
+                offeredDirectIDs.formUnion(allDirectDefaultIDs)
+                store.set(Array(offeredDirectIDs).sorted(), forKey: offeredDirectIDsKey)
+            }
             cached = decoded
             return decoded
         }
@@ -941,6 +966,8 @@ public struct PanResourceSearchService: Sendable {
             }
             await withTaskGroup(of: ([PanSearchResultItem], PanSearchSourceStatus).self) { group in
                 var next = 0
+                var inFlightTG = 0
+                let maxConcurrentTG = 4
                 var tgSucceededCount = 0
                 var tgConsecutiveTimeoutOrFailure = 0
                 var skipRemainingTG = false
@@ -948,29 +975,39 @@ public struct PanResourceSearchService: Sendable {
                 func scheduleNextIfPossible() {
                     while next < passSources.count {
                         let source = passSources[next]
-                        next += 1
-                        if skipRemainingTG && source.kind == .telegramChannel {
-                            statuses.append(PanSearchSourceStatus(
-                                id: source.id,
-                                sourceName: source.name,
-                                kind: source.kind,
-                                resultCount: 0,
-                                elapsedMs: 0,
-                                errorMessage: "TG 不可达已跳过"
-                            ))
-                            continue
+                        if source.kind == .telegramChannel {
+                            if skipRemainingTG {
+                                next += 1
+                                statuses.append(PanSearchSourceStatus(
+                                    id: source.id,
+                                    sourceName: source.name,
+                                    kind: source.kind,
+                                    resultCount: 0,
+                                    elapsedMs: 0,
+                                    errorMessage: "TG 不可达已跳过"
+                                ))
+                                continue
+                            }
+                            if inFlightTG >= maxConcurrentTG {
+                                return
+                            }
+                            inFlightTG += 1
                         }
+                        next += 1
                         group.addTask { await querySingleSource(source: source, query: searchQuery, cloudFilter: cloudFilter) }
                         return
                     }
                 }
                 while next < min(12, passSources.count) {
+                    let prevNext = next
                     scheduleNextIfPossible()
+                    if next == prevNext { break }
                 }
                 for await (items, status) in group {
                     guard !Task.isCancelled else { group.cancelAll(); return }
                     await healthTracker.record(status)
                     if status.kind == .telegramChannel {
+                        inFlightTG = max(0, inFlightTG - 1)
                         if status.succeeded {
                             tgSucceededCount += 1
                             tgConsecutiveTimeoutOrFailure = 0
