@@ -803,6 +803,170 @@ final class CloudDriveBugfixRegressionTests: XCTestCase {
         let upgraded = MediaPosterMetadataResolver.upgradedITunesArtworkURL("http://is1-ssl.mzstatic.com/image/thumb/100x100bb.jpg")
         XCTAssertEqual(upgraded?.absoluteString, "https://is1-ssl.mzstatic.com/image/thumb/600x600bb.jpg")
     }
+
+    // MARK: - gptfix J4 / A3 / A4 Regression Tests
+
+    func testQuarkPlayProjectSupplementAndLowOnlyFallback() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [QuarkPlayFixtureURLProtocol.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+
+        let client = QuarkPanClient(session: session)
+        let tokens = CloudDriveCookieAuthHelper.buildCookieTokens(
+            provider: .quarkPan,
+            cookieString: "__pus=test_pus; __puus=test_puus"
+        )
+
+        // Case 1: primary returns low-only, project supplements 4k -> sorted [4k, low]
+        QuarkPlayFixtureURLProtocol.registry.setScenario(
+            id: "fid_supplement",
+            primaryJSON: #"{"status":200,"code":0,"data":{"video_list":[{"resolution":"low","format":"mp4","size":300,"video_info":{"url":"https://v.quark.cn/low.mp4"}}]}}"#,
+            projectJSON: #"{"status":200,"code":0,"data":{"video_list":[{"resolution":"4k","format":"mp4","size":4096,"video_info":{"url":"https://v.quark.cn/4k.mp4"}}]}}"#
+        )
+        let supplemented = try await client.resolveVideoPlayStreams(fid: "fid_supplement", tokens: tokens)
+        XCTAssertEqual(supplemented.map(\.resolution), ["4k", "low"])
+
+        // Case 2: primary returns low-only, project returns empty -> stays [low], never fabricates high quality
+        QuarkPlayFixtureURLProtocol.registry.setScenario(
+            id: "fid_low_only",
+            primaryJSON: #"{"status":200,"code":0,"data":{"video_list":[{"resolution":"low","format":"mp4","size":300,"video_info":{"url":"https://v.quark.cn/low.mp4"}}]}}"#,
+            projectJSON: #"{"status":200,"code":0,"data":{"video_list":[]}}"#
+        )
+        let lowOnly = try await client.resolveVideoPlayStreams(fid: "fid_low_only", tokens: tokens)
+        XCTAssertEqual(lowOnly.map(\.resolution), ["low"])
+
+        // Case 3: missing URL dropped, unknown resolution ranked after low
+        QuarkPlayFixtureURLProtocol.registry.setScenario(
+            id: "fid_unknown",
+            primaryJSON: #"{"status":200,"code":0,"data":{"video_list":[{"resolution":"4k","format":"mp4","size":4096,"video_info":{}},{"resolution":"low","format":"mp4","size":300,"video_info":{"url":"https://v.quark.cn/low.mp4"}},{"resolution":"weird","format":"mp4","size":500,"video_info":{"url":"https://v.quark.cn/weird.mp4"}}]}}"#,
+            projectJSON: #"{"status":200,"code":0,"data":{"video_list":[]}}"#
+        )
+        let filtered = try await client.resolveVideoPlayStreams(fid: "fid_unknown", tokens: tokens)
+        XCTAssertEqual(filtered.map(\.resolution), ["low", "weird"])
+
+        // Verify redirect cache isolation and expiry clear in LoopbackRouteStore (J3)
+        let routes = LoopbackRouteStore()
+        let originURL = URL(string: "https://pan.baidu.com/rest/2.0/xpan/file")!
+        let redirectURL = URL(string: "https://bjbgp01.baidupcs.com/file/movie.mkv?sign=1")!
+        let tokenA = routes.registerOrReuse(url: originURL, headers: ["User-Agent": "pan.baidu.com"], accountID: "acct-a")
+        let tokenB = routes.registerOrReuse(url: originURL, headers: ["User-Agent": "pan.baidu.com"], accountID: "acct-b")
+        routes.storeRedirectURL(redirectURL, for: tokenA)
+        XCTAssertEqual(routes.validRedirectURL(for: tokenA), redirectURL)
+        XCTAssertNil(routes.validRedirectURL(for: tokenB))
+        routes.clearRedirectURL(for: tokenA)
+        XCTAssertNil(routes.validRedirectURL(for: tokenA))
+    }
+
+    func testPanSearchV3DirectSourceOfferMigrationIsIdempotent() async throws {
+        let suiteName = "plozz.tests.pansearch.v3.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let oldCustomSource = PanSearchSourceConfig(
+            id: "tg-custom-keep",
+            name: "Custom TG",
+            kind: .telegramChannel,
+            endpoint: "custom_channel",
+            isEnabled: false,
+            priorityWeight: 50
+        )
+        let oldPrefs = PanSearchPreferences(sources: [oldCustomSource])
+        let encoded = try JSONEncoder().encode(oldPrefs)
+        defaults.set(encoded, forKey: "com.thatcube.plozz.panSearchPreferences.v3")
+
+        let store = PanSearchConfigStore(suiteName: suiteName)
+        let firstLoad = await store.load()
+        XCTAssertEqual(firstLoad.sources.first?.id, "tg-custom-keep")
+        XCTAssertEqual(firstLoad.sources.first?.isEnabled, false)
+        // New default non-TG direct sources are appended; new TG channels are NOT auto-added.
+        let addedTG = firstLoad.sources.filter { $0.kind == .telegramChannel && $0.id != "tg-custom-keep" }
+        XCTAssertTrue(addedTG.isEmpty)
+        XCTAssertTrue(firstLoad.sources.contains(where: { $0.id == "web-squark-api" }))
+
+        // Removing an offered direct source must NOT resurrect it on subsequent loads.
+        var edited = firstLoad
+        edited.sources.removeAll { $0.id == "web-squark-api" }
+        await store.save(edited)
+        let secondLoad = await store.load()
+        XCTAssertFalse(secondLoad.sources.contains(where: { $0.id == "web-squark-api" }))
+    }
+
+    func testDebugLogStoreBeforeSeqPaginationAndBounds() async {
+        let logStore = PlozzDebugLogStore()
+        for idx in 1...10 {
+            await logStore.record(category: "播放", message: "msg-\(idx)")
+        }
+        let bounds = await logStore.sequenceBounds()
+        XCTAssertEqual(bounds.earliest, 1)
+        XCTAssertEqual(bounds.latest, 10)
+        XCTAssertEqual(bounds.total, 10)
+
+        let page1 = await logStore.entries(limit: 4)
+        XCTAssertEqual(page1.map(\.seq), [7, 8, 9, 10])
+        let page2 = await logStore.entries(beforeSeq: 7, limit: 4)
+        XCTAssertEqual(page2.map(\.seq), [3, 4, 5, 6])
+    }
+}
+
+private final class QuarkPlayFixtureRegistry: @unchecked Sendable {
+    struct Scenario {
+        let primaryJSON: String
+        let projectJSON: String
+    }
+    private let lock = NSLock()
+    private var scenarios: [String: Scenario] = [:]
+
+    func setScenario(id: String, primaryJSON: String, projectJSON: String) {
+        lock.lock()
+        scenarios[id] = Scenario(primaryJSON: primaryJSON, projectJSON: projectJSON)
+        lock.unlock()
+    }
+
+    func scenario(for id: String) -> Scenario? {
+        lock.lock()
+        defer { lock.unlock() }
+        return scenarios[id]
+    }
+}
+
+private final class QuarkPlayFixtureURLProtocol: URLProtocol {
+    static let registry = QuarkPlayFixtureRegistry()
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        request.url?.host == "drive-pc.quark.cn"
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let url = request.url else { return }
+        var bodyData = request.httpBody ?? Data()
+        if bodyData.isEmpty, let stream = request.httpBodyStream {
+            stream.open()
+            defer { stream.close() }
+            var chunk = [UInt8](repeating: 0, count: 4096)
+            while stream.hasBytesAvailable {
+                let n = stream.read(&chunk, maxLength: chunk.count)
+                if n > 0 { bodyData.append(chunk, count: n) } else { break }
+            }
+        }
+        let jsonObj = (try? JSONSerialization.jsonObject(with: bodyData)) as? [String: Any]
+        let fid = (jsonObj?["fid"] as? String) ?? ""
+        let scenario = Self.registry.scenario(for: fid)
+        let responseText: String
+        if url.path.contains("/file/v2/play/project") {
+            responseText = scenario?.projectJSON ?? #"{"status":200,"code":0,"data":{"video_list":[]}}"#
+        } else {
+            responseText = scenario?.primaryJSON ?? #"{"status":200,"code":0,"data":{"video_list":[]}}"#
+        }
+        let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(responseText.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
 }
 
 private struct MockPartialFailureBackend: CloudDriveBackendClient {
