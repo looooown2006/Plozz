@@ -163,9 +163,7 @@ public final class CloudMediaLoopbackProxy {
             }
         }
         if usedCachedRedirect {
-            if let filtered = CloudDriveRedirectHeaderPolicy.apply(original: seedRequest, redirected: upstream) {
-                upstream = filtered
-            }
+            upstream = CloudDriveRedirectHeaderPolicy.apply(original: seedRequest, redirected: upstream)
         }
         if isPlaylistURL {
             // OSS/PDS pre-signed .m3u8 URLs often reject HEAD/Range with 403; always fetch playlist body via GET.
