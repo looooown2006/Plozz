@@ -42,7 +42,8 @@ public enum BoundedWorkQueue {
 
     public static func run<Output: Sendable>(
         maxConcurrency: Int = 4,
-        initial: [WorkItem<Output>]
+        initial: [WorkItem<Output>],
+        shouldStop: (([Output]) -> Bool)? = nil
     ) async -> [Output] {
         guard maxConcurrency > 0, !initial.isEmpty, !Task.isCancelled else {
             return []
@@ -105,6 +106,11 @@ public enum BoundedWorkQueue {
 
                 inFlight -= 1
                 resultsBySubmission[completion.submissionIndex] = completion.items
+                if let shouldStop, shouldStop(resultsBySubmission.flatMap { $0 }) {
+                    // R3-01: Stop dispatching unneeded follow-ups once the caller's budget is satisfied.
+                    group.cancelAll()
+                    return resultsBySubmission.flatMap { $0 }
+                }
                 for work in completion.followUps {
                     pending.insert(work)
                 }

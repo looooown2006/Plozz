@@ -634,7 +634,21 @@ public struct PersonalMediaHomeDashboardView: View {
             })
         }
 
-        let rawOutcomes = await BoundedWorkQueue.run(maxConcurrency: 4, initial: initialWork)
+        let rawOutcomes = await BoundedWorkQueue.run(
+            maxConcurrency: 4,
+            initial: initialWork
+        ) { outcomes in
+            var uniqueIDs: Set<String> = []
+            for outcome in outcomes {
+                if case .succeeded(_, _, let items) = outcome {
+                    for item in items {
+                        uniqueIDs.insert(item.id)
+                        if uniqueIDs.count >= 36 { return true }
+                    }
+                }
+            }
+            return false
+        }
         guard !Task.isCancelled, scanGeneration == generation else { return }
 
         var succeededBatches: [(sortKey: Int, items: [HomeShowcaseVideoItem])] = []
