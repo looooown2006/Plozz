@@ -687,23 +687,43 @@ public struct QuarkPanClient: CloudDriveMutableBackendClient, Sendable {
             fid: fid,
             tokens: tokens,
             allowProjectFallbackOnError: true
-        )
-        if let primaryStreams, !primaryStreams.isEmpty {
+        ) ?? []
+        let bestPrimaryRank = primaryStreams.map { Self.resolutionRank($0.resolution) }.min() ?? 99
+        if !primaryStreams.isEmpty, bestPrimaryRank <= 4 {
             plozzDebugLog("播放", "夸克转码流解析完成", meta: ["count": String(primaryStreams.count)])
             return primaryStreams
         }
 
-        // Fallback to `/file/v2/play/project` (OpenList pattern) with Dolby Vision & fmp4_av support.
-        let fallbackStreams = try await fetchVideoPlayStreams(
+        // Supplement or fallback via `/file/v2/play/project` (OpenList pattern) when primary is empty
+        // or only returned SD/LD (`normal`/`low`), keeping the highest-quality unique entries.
+        let projectStreams = (try? await fetchVideoPlayStreams(
             path: "/1/clouddrive/file/v2/play/project",
             supports: "fmp4_av,m3u8,dolby_vision",
             resolutions: "low,normal,high,super,2k,4k",
             fid: fid,
             tokens: tokens,
-            allowProjectFallbackOnError: false
-        ) ?? []
-        plozzDebugLog("播放", "夸克转码流解析完成", meta: ["count": String(fallbackStreams.count), "endpoint": "project"])
-        return fallbackStreams
+            allowProjectFallbackOnError: true
+        )) ?? []
+        var bestByResolution: [String: QuarkPanPlayableStream] = [:]
+        for stream in (primaryStreams + projectStreams) {
+            let key = stream.resolution.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if let existing = bestByResolution[key], existing.sizeBytes >= stream.sizeBytes {
+                continue
+            }
+            bestByResolution[key] = stream
+        }
+        let merged = bestByResolution.values.sorted { lhs, rhs in
+            let lr = Self.resolutionRank(lhs.resolution)
+            let rr = Self.resolutionRank(rhs.resolution)
+            if lr != rr { return lr < rr }
+            return lhs.sizeBytes > rhs.sizeBytes
+        }
+        plozzDebugLog("播放", "夸克转码流解析完成", meta: [
+            "count": String(merged.count),
+            "primaryCount": String(primaryStreams.count),
+            "projectCount": String(projectStreams.count)
+        ])
+        return merged
     }
 
     public static func resolutionRank(_ resolution: String) -> Int {
@@ -760,6 +780,16 @@ public struct QuarkPanClient: CloudDriveMutableBackendClient, Sendable {
         let refreshedTokens = Self.mergingSetCookies(from: response, into: tokens)
         let videoList = (json["data"] as? [String: Any])?["video_list"]
         let list = videoList as? [[String: Any]] ?? []
+        if !list.isEmpty {
+            let rawSummary = list.map { item -> String in
+                let info = item["video_info"] as? [String: Any]
+                let res = (item["resolution"] as? String) ?? (info?["resolution"] as? String) ?? "?"
+                let hasURL = ((info?["url"] as? String) ?? (item["url"] as? String)).map { !$0.isEmpty } ?? false
+                let right = (item["right"] as? String) ?? (info?["right"] as? String) ?? ""
+                return right.isEmpty ? "\(res)(url=\(hasURL ? 1 : 0))" : "\(res)(url=\(hasURL ? 1 : 0),r=\(right))"
+            }.joined(separator: ",")
+            plozzDebugLog("播放", "夸克转码原始响应", meta: ["path": path, "raw": rawSummary])
+        }
         let streams = try list.compactMap { (item: [String: Any]) throws -> QuarkPanPlayableStream? in
             let info = item["video_info"] as? [String: Any]
             guard let raw = (info?["url"] as? String) ?? (item["url"] as? String), !raw.isEmpty else { return nil }

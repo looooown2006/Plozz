@@ -137,6 +137,36 @@ private final class MainActorPlayerObserverBag {
     }
 }
 
+/// MainActor-isolated playback session backed by `AetherEngine` (`PlozzigenVideoEngine`)
+/// injected from `AppShelliOS` so `FeaturePersonalMedia` can play MKV/AVI/FLV/WebM/Atmos/TrueHD
+/// originals directly without circular module dependencies.
+@MainActor
+public protocol DirectRemuxPlaybackSession: AnyObject {
+    var currentTime: TimeInterval { get }
+    var duration: TimeInterval { get }
+    var isPaused: Bool { get }
+    var isBuffering: Bool { get }
+    var onProgress: (@MainActor () -> Void)? { get set }
+    var onEnded: (@MainActor () -> Void)? { get set }
+    var onFailure: (@MainActor (String) -> Void)? { get set }
+    var onReady: (@MainActor () -> Void)? { get set }
+    #if canImport(UIKit)
+    func makeVideoOutputView() -> UIView
+    #endif
+    func load(url: URL, title: String, id: String, startPosition: TimeInterval) async
+    func play()
+    func pause()
+    func seek(to seconds: TimeInterval) async
+    func setSpeed(_ speed: Double)
+    func setVolume(_ volume: Float)
+    func stop()
+}
+
+@MainActor
+public enum DirectRemuxPlayerBridge {
+    public static var makeSession: (@MainActor () -> (any DirectRemuxPlaybackSession)?)?
+}
+
 /// MainActor-isolated playback controller wrapping `AVPlayer` + `AVURLAsset` with:
 /// - Cloud headers use the loopback relay for Quark and Baidu playback
 /// - Clean reset of external subtitles & error state across episode switches (Codex #1)
@@ -164,7 +194,11 @@ public final class DirectMediaPlayerController: ObservableObject {
     @Published public private(set) var availableQuarkStreams: [QuarkPanPlayableStream] = []
     @Published public private(set) var selectedQuarkResolution: String?
     @Published public private(set) var isPlayingDirectOriginal: Bool = true
+    @Published public private(set) var isUsingRemuxEngine: Bool = false
+    @Published public private(set) var remuxSessionVersion: Int = 0
     @Published public var isPiPRequested: Bool = false
+
+    public private(set) var activeRemuxSession: (any DirectRemuxPlaybackSession)?
 
     public var isPiPSupported: Bool {
         #if canImport(AVKit)
@@ -190,9 +224,12 @@ public final class DirectMediaPlayerController: ObservableObject {
     private var transcodeSwitchTask: Task<Void, Never>?
     private var directRefreshTask: Task<Void, Never>?
     private var quarkQualityProbeTask: Task<Void, Never>?
+    private var remuxLoadTask: Task<Void, Never>?
+    private var remuxPollTask: Task<Void, Never>?
     private var originalDirectItem: DirectPlaybackItem?
     private var attemptedQuarkFallbackIDs: Set<String> = []
     private var attemptedDirectRefreshIDs: Set<String> = []
+    private var attemptedRemuxIDs: Set<String> = []
 
     private static let nonNativeAVPlayerExtensions: Set<String> = [
         "mkv", "avi", "flv", "wmv", "rmvb", "webm", "rm", "mpg", "mpeg", "vob", "divx", "asf"
@@ -216,7 +253,7 @@ public final class DirectMediaPlayerController: ObservableObject {
         forceReload: Bool = false,
         preserveQualityState: Bool = false
     ) {
-        if !forceReload, activeItem?.id == item.id, player != nil, loadErrorMessage == nil {
+        if !forceReload, activeItem?.id == item.id, (player != nil || activeRemuxSession != nil), loadErrorMessage == nil {
             return
         }
         let preservedHistoryItem: DirectPlaybackItem? = (item.url.host == "127.0.0.1" && persistentHistoryItem?.id == item.id)
@@ -258,14 +295,24 @@ public final class DirectMediaPlayerController: ObservableObject {
             guard let self else { return }
 
             var effectiveItem = item
-            // For non-native containers (e.g. MKV/FLV/AVI) on Quark Pan, proactively resolve the HLS/MP4
-            // transcode stream first so AVPlayer starts playing immediately instead of failing twice.
+            let isNonNative = Self.isNonNativeAVPlayerContainer(item.fileName)
             let isQuarkVideo = item.inferredCategory != .audio
                 && (item.cloudProvider == "quark_pan" || item.sourceKind == "quark_pan")
+            let isPlayingQuarkTranscode = preserveQualityState && !self.isPlayingDirectOriginal
+            let shouldUseRemuxEngine = item.inferredCategory != .audio
+                && !isPlayingQuarkTranscode
+                && isNonNative
+                && DirectRemuxPlayerBridge.makeSession != nil
+                && !self.attemptedRemuxIDs.contains(item.id)
+
+            // When AetherEngine is available, play MKV/AVI/FLV/WebM originals directly at full quality
+            // and probe Quark transcode options in the background as a fallback. Only pre-switch to
+            // Quark transcode if AetherEngine is unavailable on this build.
             if isQuarkVideo,
                !preserveQualityState,
                item.url.host != "127.0.0.1",
-               Self.isNonNativeAVPlayerContainer(item.fileName),
+               isNonNative,
+               !shouldUseRemuxEngine,
                let fileID = item.cloudFileID,
                let accountID = item.cloudAccountID,
                !self.attemptedQuarkFallbackIDs.contains(item.id),
@@ -294,7 +341,7 @@ public final class DirectMediaPlayerController: ObservableObject {
             }
             guard !Task.isCancelled, self.playbackGeneration == generation else { return }
 
-            self.bufferingStatusText = "正在缓冲…"
+            self.bufferingStatusText = shouldUseRemuxEngine ? "正在初始化原画解码…" : "正在缓冲…"
             var playbackURL = effectiveItem.url
             let lowerKind = effectiveItem.sourceKind.lowercased()
             let needsLoopback = !effectiveItem.normalizedStreamingHeaders.isEmpty
@@ -323,7 +370,11 @@ public final class DirectMediaPlayerController: ObservableObject {
             try? AVAudioSession.sharedInstance().setCategory(.playback, mode: sessionMode)
             try? AVAudioSession.sharedInstance().setActive(true)
 #endif
-            self.createPlayer(item: effectiveItem, playbackURL: playbackURL, defaultSpeed: defaultSpeed, generation: generation)
+            if shouldUseRemuxEngine {
+                self.startRemuxSession(item: effectiveItem, playbackURL: playbackURL, defaultSpeed: defaultSpeed, generation: generation)
+            } else {
+                self.createPlayer(item: effectiveItem, playbackURL: playbackURL, defaultSpeed: defaultSpeed, generation: generation)
+            }
             if let cachedSub = await cachedSubtitleTask,
                !Task.isCancelled,
                self.playbackGeneration == generation,
@@ -331,6 +382,91 @@ public final class DirectMediaPlayerController: ObservableObject {
                 self.externalSubtitles = cachedSub.cues
                 self.externalSubtitleName = cachedSub.subtitleName
                 self.updateActiveSubtitle(at: self.currentTime)
+            }
+        }
+    }
+
+    private func startRemuxSession(item: DirectPlaybackItem, playbackURL: URL, defaultSpeed: Double, generation: UInt64) {
+        guard let session = DirectRemuxPlayerBridge.makeSession?() else {
+            createPlayer(item: item, playbackURL: playbackURL, defaultSpeed: defaultSpeed, generation: generation)
+            return
+        }
+        attemptedRemuxIDs.insert(item.id)
+        isUsingRemuxEngine = true
+        activeRemuxSession = session
+        remuxSessionVersion &+= 1
+        isBuffering = true
+        bufferingStatusText = "正在解析原画流…"
+        isPaused = false
+        let clampedDefaultRate = max(0.25, min(4.0, defaultSpeed.isFinite ? defaultSpeed : 1.0))
+        playbackSpeed = clampedDefaultRate
+        plozzDebugLog("播放", "启用 AetherEngine 原画直解", meta: ["file": item.fileName, "host": item.url.host ?? ""])
+
+        session.onReady = { [weak self] in
+            guard let self, self.playbackGeneration == generation else { return }
+            self.loadErrorMessage = nil
+            self.isBuffering = false
+            let dur = session.duration
+            if dur.isFinite, dur > 0 { self.duration = dur }
+            session.setSpeed(self.playbackSpeed)
+            session.setVolume(self.userVolume * self.sleepTimerVolumeFactor)
+        }
+        session.onProgress = { [weak self] in
+            guard let self, self.playbackGeneration == generation else { return }
+            let sec = session.currentTime
+            if sec.isFinite {
+                let clamped = max(0, sec)
+                if abs(clamped - self.currentTime) >= 0.2 { self.currentTime = clamped }
+                self.updateActiveSubtitle(at: clamped)
+            }
+            let dur = session.duration
+            if dur.isFinite, dur > 0, abs(dur - self.duration) >= 0.5 { self.duration = dur }
+            self.isPaused = session.isPaused
+            self.isBuffering = session.isBuffering
+        }
+        session.onEnded = { [weak self] in
+            guard let self, self.playbackGeneration == generation else { return }
+            self.didReachEnd = true
+            self.isPaused = true
+        }
+        session.onFailure = { [weak self] message in
+            guard let self, self.playbackGeneration == generation else { return }
+            self.isBuffering = false
+            self.isPaused = true
+            plozzDebugLog("播放", level: "error", "AetherEngine 原画直解失败", meta: ["file": item.fileName, "error": message])
+            if let active = self.activeItem,
+               active.inferredCategory != .audio,
+               (active.cloudProvider == "quark_pan" || active.sourceKind == "quark_pan"),
+               active.cloudFileID != nil, active.cloudAccountID != nil,
+               !self.attemptedQuarkFallbackIDs.contains(active.id) {
+                self.triggerQuarkTranscodeSwitch(force: false)
+            } else {
+                self.loadErrorMessage = "原画解码失败：\(message)"
+            }
+        }
+
+        remuxLoadTask?.cancel()
+        remuxLoadTask = Task { @MainActor [weak self] in
+            await session.load(url: playbackURL, title: item.title, id: item.id, startPosition: item.startPosition)
+            guard !Task.isCancelled, let self, self.playbackGeneration == generation else { return }
+            session.setSpeed(self.playbackSpeed)
+            session.setVolume(self.userVolume * self.sleepTimerVolumeFactor)
+        }
+        remuxPollTask?.cancel()
+        remuxPollTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(250))
+                guard !Task.isCancelled, let self, self.playbackGeneration == generation, let s = self.activeRemuxSession else { break }
+                let sec = s.currentTime
+                if sec.isFinite {
+                    let clamped = max(0, sec)
+                    if abs(clamped - self.currentTime) >= 0.2 { self.currentTime = clamped }
+                    self.updateActiveSubtitle(at: clamped)
+                }
+                let dur = s.duration
+                if dur.isFinite, dur > 0, abs(dur - self.duration) >= 0.5 { self.duration = dur }
+                if self.isPaused != s.isPaused { self.isPaused = s.isPaused }
+                if self.isBuffering != s.isBuffering { self.isBuffering = s.isBuffering }
             }
         }
     }
@@ -389,6 +525,12 @@ public final class DirectMediaPlayerController: ObservableObject {
                     self.isPaused = true
                     plozzDebugLog("播放", level: "error", "播放器加载失败", meta: ["domain": errorDomain, "code": errorCode, "underlying": underlyingError, "description": errorDesc ?? "", "file": item.fileName])
                     if let active = self.activeItem,
+                       isFormatError,
+                       active.inferredCategory != .audio,
+                       DirectRemuxPlayerBridge.makeSession != nil,
+                       !self.attemptedRemuxIDs.contains(active.id) {
+                        self.load(item: active, recordsStore: self.recordsStore ?? .shared, defaultSpeed: self.playbackSpeed, forceReload: true, preserveQualityState: true)
+                    } else if let active = self.activeItem,
                        isFormatError,
                        active.inferredCategory != .audio,
                        (active.cloudProvider == "quark_pan" || active.sourceKind == "quark_pan"),
@@ -594,6 +736,7 @@ public final class DirectMediaPlayerController: ObservableObject {
 
     public func switchToOriginalDirectStream() {
         guard let original = originalDirectItem else { return }
+        attemptedRemuxIDs.remove(original.id)
         selectedQuarkResolution = nil
         isPlayingDirectOriginal = true
         let resumeOriginal = DirectPlaybackItem(
@@ -722,6 +865,7 @@ public final class DirectMediaPlayerController: ObservableObject {
         guard let item = activeItem else { return }
         attemptedDirectRefreshIDs.remove(item.id)
         attemptedQuarkFallbackIDs.remove(item.id)
+        attemptedRemuxIDs.remove(item.id)
         let resumeItem = currentTime > 0 ? DirectPlaybackItem(
             id: item.id,
             title: item.title,
@@ -745,6 +889,20 @@ public final class DirectMediaPlayerController: ObservableObject {
     }
 
     public func togglePlayPause() {
+        if let remux = activeRemuxSession {
+            if remux.isPaused {
+                if didReachEnd, duration > 0, currentTime >= duration - 1.0 {
+                    seek(to: 0)
+                }
+                remux.play()
+                remux.setSpeed(playbackSpeed)
+                isPaused = false
+            } else {
+                remux.pause()
+                isPaused = true
+            }
+            return
+        }
         guard let player else { return }
         if player.timeControlStatus == .paused {
             if didReachEnd, duration > 0, currentTime >= duration - 1.0 {
@@ -762,14 +920,23 @@ public final class DirectMediaPlayerController: ObservableObject {
     }
 
     public func pause() {
+        activeRemuxSession?.pause()
         player?.pause()
         isPaused = true
     }
 
     public func seek(to seconds: TimeInterval) {
-        guard let player, seconds.isFinite else { return }
+        guard seconds.isFinite else { return }
         let upper = duration > 0 ? duration : .greatestFiniteMagnitude
         let target = max(0, min(upper, seconds))
+        if let remux = activeRemuxSession {
+            currentTime = target
+            if duration > 0, target < duration - 1.0 { didReachEnd = false }
+            updateActiveSubtitle(at: target)
+            Task { @MainActor in await remux.seek(to: target) }
+            return
+        }
+        guard let player else { return }
         let cm = CMTime(seconds: target, preferredTimescale: 600)
         player.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero)
         currentTime = target
@@ -787,6 +954,10 @@ public final class DirectMediaPlayerController: ObservableObject {
         guard speed.isFinite else { return }
         let clampedRate = Float(max(0.25, min(4.0, speed)))
         playbackSpeed = Double(clampedRate)
+        if let remux = activeRemuxSession {
+            remux.setSpeed(Double(clampedRate))
+            return
+        }
         guard let player else { return }
         player.defaultRate = clampedRate
         if player.timeControlStatus != .paused {
@@ -796,12 +967,16 @@ public final class DirectMediaPlayerController: ObservableObject {
 
     public func setUserVolume(_ volume: Float) {
         userVolume = max(0, min(1, volume))
-        player?.volume = userVolume * sleepTimerVolumeFactor
+        let effective = userVolume * sleepTimerVolumeFactor
+        activeRemuxSession?.setVolume(effective)
+        player?.volume = effective
     }
 
     public func applySleepTimerVolumeFactor(_ factor: Float) {
         sleepTimerVolumeFactor = max(0, min(1, factor))
-        player?.volume = userVolume * sleepTimerVolumeFactor
+        let effective = userVolume * sleepTimerVolumeFactor
+        activeRemuxSession?.setVolume(effective)
+        player?.volume = effective
     }
 
     public func selectAudioTrack(at index: Int) {
@@ -897,18 +1072,28 @@ public final class DirectMediaPlayerController: ObservableObject {
         directRefreshTask = nil
         quarkQualityProbeTask?.cancel()
         quarkQualityProbeTask = nil
+        remuxLoadTask?.cancel()
+        remuxLoadTask = nil
+        remuxPollTask?.cancel()
+        remuxPollTask = nil
         trackLoaderTask?.cancel()
         trackLoaderTask = nil
         subtitleLoaderTask?.cancel()
         subtitleLoaderTask = nil
 
         let finalSeconds: TimeInterval = {
+            if let remux = activeRemuxSession, remux.currentTime.isFinite, remux.currentTime >= 0 {
+                return remux.currentTime
+            }
             if let live = player?.currentTime().seconds, live.isFinite, live >= 0 {
                 return live
             }
             return currentTime.isFinite ? max(0, currentTime) : (activeItem?.startPosition ?? 0)
         }()
         let finalDuration: TimeInterval = {
+            if let remux = activeRemuxSession, remux.duration.isFinite, remux.duration > 0 {
+                return remux.duration
+            }
             if let liveDur = player?.currentItem?.duration.seconds, liveDur.isFinite, liveDur > 0 {
                 return liveDur
             }
@@ -916,6 +1101,9 @@ public final class DirectMediaPlayerController: ObservableObject {
         }()
 
         observerBag.clear()
+        activeRemuxSession?.stop()
+        activeRemuxSession = nil
+        isUsingRemuxEngine = false
         player?.pause()
         player = nil
         isPiPRequested = false
@@ -1013,6 +1201,40 @@ private struct DirectAVPlayerContainerView: UIViewControllerRepresentable {
         }
     }
 }
+
+private struct DirectRemuxPlayerContainerView: UIViewRepresentable {
+    let session: any DirectRemuxPlaybackSession
+    let aspectRatioMode: PlayerAspectRatioMode
+
+    func makeUIView(context: Context) -> UIView {
+        let host = UIView()
+        host.backgroundColor = .black
+        let videoView = session.makeVideoOutputView()
+        videoView.translatesAutoresizingMaskIntoConstraints = false
+        videoView.contentMode = contentMode(for: aspectRatioMode)
+        host.addSubview(videoView)
+        NSLayoutConstraint.activate([
+            videoView.leadingAnchor.constraint(equalTo: host.leadingAnchor),
+            videoView.trailingAnchor.constraint(equalTo: host.trailingAnchor),
+            videoView.topAnchor.constraint(equalTo: host.topAnchor),
+            videoView.bottomAnchor.constraint(equalTo: host.bottomAnchor)
+        ])
+        return host
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        let targetMode = contentMode(for: aspectRatioMode)
+        uiView.subviews.first?.contentMode = targetMode
+    }
+
+    private func contentMode(for mode: PlayerAspectRatioMode) -> UIView.ContentMode {
+        switch mode {
+        case .fit: return .scaleAspectFit
+        case .fill: return .scaleAspectFill
+        case .ratio16x9, .ratio21x9: return .scaleToFill
+        }
+    }
+}
 #endif
 
 /// Built-in direct media player sheet (P15 / P071) with Quark/Baidu header forwarding,
@@ -1070,10 +1292,13 @@ public struct DirectMediaPlayerSheet: View {
             videoSurfaceLayer
             externalSubtitleLayer
             enhancementOverlayLayer
-            if (controller.player == nil || controller.isBuffering) && controller.loadErrorMessage == nil {
+            if ((controller.player == nil && !controller.isUsingRemuxEngine) || controller.isBuffering) && controller.loadErrorMessage == nil {
                 bufferingOverlay
             }
             topLeadingButtonsBar
+            if controller.isUsingRemuxEngine, controller.loadErrorMessage == nil {
+                remuxTransportBar
+            }
             if let errorMessage = controller.loadErrorMessage {
                 playbackErrorOverlay(message: errorMessage)
             }
@@ -1195,7 +1420,14 @@ public struct DirectMediaPlayerSheet: View {
     private var videoSurfaceLayer: some View {
         let adj = pictureStore.adjustments
         #if canImport(UIKit) && canImport(AVKit)
-        if let player = controller.player {
+        if controller.isUsingRemuxEngine, let session = controller.activeRemuxSession {
+            DirectRemuxPlayerContainerView(session: session, aspectRatioMode: aspectRatioMode)
+                .id(controller.remuxSessionVersion)
+                .brightness(adj.brightness)
+                .contrast(adj.contrast)
+                .saturation(adj.saturation)
+                .ignoresSafeArea()
+        } else if let player = controller.player {
             ZStack {
                 DirectAVPlayerContainerView(
                     player: player,
@@ -1503,6 +1735,78 @@ public struct DirectMediaPlayerSheet: View {
             .padding(.bottom, 26)
         }
         .transition(.move(edge: .bottom).combined(with: .opacity))
+    }
+
+    private var remuxTransportBar: some View {
+        VStack {
+            Spacer()
+            HStack(spacing: 12) {
+                Button {
+                    controller.togglePlayPause()
+                } label: {
+                    Image(systemName: controller.isPaused ? "play.fill" : "pause.fill")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 32, height: 32)
+                }
+                #if os(iOS)
+                .buttonStyle(.plain)
+                #endif
+
+                Button {
+                    controller.seek(by: -15)
+                } label: {
+                    Image(systemName: "gobackward.15")
+                        .font(.subheadline)
+                        .foregroundStyle(.white.opacity(0.9))
+                }
+                #if os(iOS)
+                .buttonStyle(.plain)
+                #endif
+
+                Text(Self.formatTime(controller.currentTime))
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.white.opacity(0.9))
+
+                Slider(
+                    value: Binding(
+                        get: { controller.duration > 0 ? min(controller.currentTime, controller.duration) : 0 },
+                        set: { controller.seek(to: $0) }
+                    ),
+                    in: 0...max(1, controller.duration)
+                )
+                .tint(.white)
+
+                Text(Self.formatTime(controller.duration))
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.white.opacity(0.75))
+
+                Button {
+                    controller.seek(by: 15)
+                } label: {
+                    Image(systemName: "goforward.15")
+                        .font(.subheadline)
+                        .foregroundStyle(.white.opacity(0.9))
+                }
+                #if os(iOS)
+                .buttonStyle(.plain)
+                #endif
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .background(.black.opacity(0.6), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .padding(.horizontal, 16)
+            .padding(.bottom, 16)
+        }
+    }
+
+    private static func formatTime(_ seconds: TimeInterval) -> String {
+        guard seconds.isFinite, seconds >= 0 else { return "0:00" }
+        let total = Int(seconds)
+        let h = total / 3600
+        let m = (total % 3600) / 60
+        let s = total % 60
+        return h > 0 ? String(format: "%d:%02d:%02d", h, m, s) : String(format: "%d:%02d", m, s)
     }
 
     private var bufferingOverlay: some View {

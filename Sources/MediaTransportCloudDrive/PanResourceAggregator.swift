@@ -941,14 +941,47 @@ public struct PanResourceSearchService: Sendable {
             }
             await withTaskGroup(of: ([PanSearchResultItem], PanSearchSourceStatus).self) { group in
                 var next = 0
+                var tgSucceededCount = 0
+                var tgConsecutiveTimeoutOrFailure = 0
+                var skipRemainingTG = false
+                let tgCircuitBreakThreshold = 4
+                func scheduleNextIfPossible() {
+                    while next < passSources.count {
+                        let source = passSources[next]
+                        next += 1
+                        if skipRemainingTG && source.kind == .telegramChannel {
+                            statuses.append(PanSearchSourceStatus(
+                                id: source.id,
+                                sourceName: source.name,
+                                kind: source.kind,
+                                resultCount: 0,
+                                elapsedMs: 0,
+                                errorMessage: "TG 不可达已跳过"
+                            ))
+                            continue
+                        }
+                        group.addTask { await querySingleSource(source: source, query: searchQuery, cloudFilter: cloudFilter) }
+                        return
+                    }
+                }
                 while next < min(12, passSources.count) {
-                    let source = passSources[next]
-                    group.addTask { await querySingleSource(source: source, query: searchQuery, cloudFilter: cloudFilter) }
-                    next += 1
+                    scheduleNextIfPossible()
                 }
                 for await (items, status) in group {
                     guard !Task.isCancelled else { group.cancelAll(); return }
                     await healthTracker.record(status)
+                    if status.kind == .telegramChannel {
+                        if status.succeeded {
+                            tgSucceededCount += 1
+                            tgConsecutiveTimeoutOrFailure = 0
+                        } else if tgSucceededCount == 0 {
+                            tgConsecutiveTimeoutOrFailure += 1
+                            if !skipRemainingTG && tgConsecutiveTimeoutOrFailure >= tgCircuitBreakThreshold {
+                                skipRemainingTG = true
+                                plozzDebugLog("搜盘", "TG 直连不可达，本次搜索跳过其余频道", meta: ["failedCount": String(tgConsecutiveTimeoutOrFailure)])
+                            }
+                        }
+                    }
                     plozzDebugLog("搜盘", level: status.succeeded ? "info" : "error", "来源检索完成", meta: ["source": status.sourceName, "hits": String(status.resultCount), "elapsedMs": String(status.elapsedMs), "error": status.errorMessage ?? ""])
                     let filtered = items.filter { cloudFilter.isEmpty || cloudFilter.contains($0.cloudKind) }
                     collected = Self.mergeItems(collected + filtered)
@@ -959,11 +992,7 @@ public struct PanResourceSearchService: Sendable {
                     )
                     statuses.append(reported)
                     emit(collected, statuses, total: total)
-                    if next < passSources.count {
-                        let source = passSources[next]
-                        group.addTask { await querySingleSource(source: source, query: searchQuery, cloudFilter: cloudFilter) }
-                        next += 1
-                    }
+                    scheduleNextIfPossible()
                 }
             }
             guard !Task.isCancelled else { return }

@@ -654,11 +654,12 @@ private final class CloudMediaStreamRelay: NSObject, URLSessionDataDelegate, @un
         let sent = hasSentResponse()
         var delayedCancel = false
         if let error {
-            let isExpectedHeadCancel = head && sent && (error as? URLError)?.code == .cancelled
-            if !isExpectedHeadCancel {
+            let nsError = error as NSError
+            let isCancelled = nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled
+            if !isCancelled {
                 plozzDebugLog("播放", level: "error", "loopback upstream failed", meta: [
                     "host": sourceURL?.host ?? "",
-                    "code": String((error as NSError).code),
+                    "code": String(nsError.code),
                     "error": error.localizedDescription
                 ])
             }
