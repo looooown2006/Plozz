@@ -659,6 +659,7 @@ private final class CloudMediaStreamRelay: @unchecked Sendable {
     private let lock = NSLock()
     private var responseSent = false
     private var handedOffToRetry = false
+    private var didRecordHTTPError = false
     private let isOriginRetry: Bool
     private var pendingBytes = 0
     private var connectionDead = false
@@ -835,6 +836,21 @@ private final class CloudMediaStreamRelay: @unchecked Sendable {
         }
         markResponseSent()
         if http.statusCode >= 400 {
+            if !routeToken.isEmpty {
+                lock.lock()
+                let firstHTTPError = !didRecordHTTPError
+                didRecordHTTPError = true
+                lock.unlock()
+                if firstHTTPError, let summary = routes.recordOutcome(for: routeToken, cancelled: false, failed: true) {
+                    plozzDebugLog("播放", "loopback 汇总", meta: [
+                        "host": sourceURL?.host ?? "",
+                        "requests": String(summary.requests),
+                        "redirectHits": String(summary.cacheHits),
+                        "cancelled": String(summary.cancelled),
+                        "errors": String(summary.errors)
+                    ])
+                }
+            }
             plozzDebugLog("播放", level: "error", "loopback upstream status", meta: ["host": sourceURL?.host ?? "", "status": String(http.statusCode)])
         } else if !routeToken.isEmpty {
             if let summary = routes.recordOutcome(for: routeToken, cancelled: false, failed: false) {
@@ -929,7 +945,12 @@ private final class CloudMediaStreamRelay: @unchecked Sendable {
             let nsError = error as NSError
             let isCancelled = nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled
             if !routeToken.isEmpty {
-                _ = routes.recordOutcome(for: routeToken, cancelled: isCancelled, failed: !isCancelled)
+                lock.lock()
+                let alreadyCountedError = didRecordHTTPError
+                lock.unlock()
+                if isCancelled || !alreadyCountedError {
+                    _ = routes.recordOutcome(for: routeToken, cancelled: isCancelled, failed: !isCancelled)
+                }
             }
             if !isCancelled {
                 plozzDebugLog("播放", level: "error", "loopback upstream failed", meta: [
