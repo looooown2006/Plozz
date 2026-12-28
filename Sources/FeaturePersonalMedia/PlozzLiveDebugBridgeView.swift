@@ -14,7 +14,9 @@ private struct PlozzDebugLogsResponse: Codable {
     let device: String
     let appVersion: String
     let count: Int
+    let earliestSeq: Int
     let latestSeq: Int
+    let hasGap: Bool
     let entries: [PlozzDebugLogEntry]
 }
 
@@ -181,7 +183,7 @@ public final class PlozzLiveDebugServer: ObservableObject {
                 let contentType: String
 
                 if path.hasPrefix("/health") {
-                    let count = await PlozzDebugLogStore.shared.entries(limit: 500).count
+                    let count = await PlozzDebugLogStore.shared.sequenceBounds().total
                     let accounts = await CloudDriveAccountStore.shared.accounts()
                     let providers = accounts.map { "\($0.provider.rawValue):\($0.displayName)" }
                     let health = PlozzDebugHealthResponse(
@@ -197,17 +199,26 @@ public final class PlozzLiveDebugServer: ObservableObject {
                     body = Data("{\"status\":\"cleared\"}".utf8)
                     contentType = "application/json; charset=utf-8"
                 } else if path.hasPrefix("/logs") {
+                    let since = Int(queryValue("since") ?? "0") ?? 0
+                    let beforeSeq = queryValue("beforeSeq").flatMap(Int.init)
+                    let limit = max(1, min(Int(queryValue("limit") ?? "200") ?? 200, 500))
+                    let bounds = await PlozzDebugLogStore.shared.sequenceBounds()
                     let entries = await PlozzDebugLogStore.shared.entries(
-                        since: Int(queryValue("since") ?? "0") ?? 0,
+                        since: since,
+                        beforeSeq: beforeSeq,
                         category: queryValue("category"),
-                        limit: Int(queryValue("limit") ?? "200") ?? 200
+                        limit: limit
                     )
+                    let hasGap = (since > 0 && bounds.earliest > since + 1)
+                        || (beforeSeq == nil && bounds.total > entries.count && entries.first.map { $0.seq > bounds.earliest } == true)
                     let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "unknown"
                     let payload = PlozzDebugLogsResponse(
                         device: Self.wifiAddress() ?? "iPhone",
                         appVersion: version,
                         count: entries.count,
-                        latestSeq: entries.last?.seq ?? 0,
+                        earliestSeq: bounds.earliest,
+                        latestSeq: entries.last?.seq ?? bounds.latest,
+                        hasGap: hasGap,
                         entries: entries
                     )
                     body = (try? encoder.encode(payload)) ?? Data("{}".utf8)

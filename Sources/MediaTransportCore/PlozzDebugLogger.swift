@@ -58,8 +58,8 @@ public actor PlozzDebugLogStore {
         )
         nextSequence += 1
         buffer.append(entry)
-        if buffer.count > 500 {
-            buffer.removeFirst(buffer.count - 500)
+        if buffer.count > 1000 {
+            buffer.removeFirst(buffer.count - 1000)
         }
         guard let target = pushTargetURL else { return }
         let body = Self.makeEncoder().encodeOrNil(entry)
@@ -73,12 +73,22 @@ public actor PlozzDebugLogStore {
         }
     }
 
-    public func entries(since: Int = 0, category: String? = nil, limit: Int = 200) -> [PlozzDebugLogEntry] {
-        Array(
+    public func entries(since: Int = 0, beforeSeq: Int? = nil, category: String? = nil, limit: Int = 200) -> [PlozzDebugLogEntry] {
+        let clampedLimit = max(0, min(limit, 500))
+        return Array(
             buffer
-                .filter { $0.seq > since && (category == nil || $0.category == category) }
-                .suffix(max(0, limit))
+                .filter { entry in
+                    guard entry.seq > since else { return false }
+                    if let beforeSeq, entry.seq >= beforeSeq { return false }
+                    if let category, entry.category != category { return false }
+                    return true
+                }
+                .suffix(clampedLimit)
         )
+    }
+
+    public func sequenceBounds() -> (earliest: Int, latest: Int, total: Int) {
+        (buffer.first?.seq ?? 0, buffer.last?.seq ?? 0, buffer.count)
     }
 
     public func clear() {
