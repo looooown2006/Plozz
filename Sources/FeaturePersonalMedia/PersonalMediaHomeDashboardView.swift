@@ -498,7 +498,28 @@ public struct PersonalMediaHomeDashboardView: View {
             }
         }
 
-        // PERF-02 + H-02 + H-06: Distinguish success vs failure per source and keep deterministic ordering.
+        // H-02: Compute active source keys first so removed sources are pruned even when remaining sources fail offline.
+        let activeSourceKeys: Set<String> = Set(
+            fnOS.prefix(2).map { "fnos::\($0.id)" }
+            + locals.prefix(3).map { "local::\($0.id)" }
+            + clouds.prefix(4).map { "cloud::\($0.id)" }
+        )
+        let activeOnlyExisting = discoveredVideos.filter { item in
+            let key: String
+            switch item.origin {
+            case .fnOS(let account, _): key = "fnos::\(account.id)"
+            case .local(let source, _): key = "local::\(source.id)"
+            case .cloud(let account, _): key = "cloud::\(account.id)"
+            }
+            return activeSourceKeys.contains(key)
+        }
+        if activeOnlyExisting.count != discoveredVideos.count {
+            discoveredVideos = activeOnlyExisting
+            if heroIndex >= heroItems.count { heroIndex = 0 }
+        }
+
+        // PERF-02 + H-02 + H-06 + R2-01: Distinguish success vs failure per source, keep deterministic order,
+        // and enqueue all subdirectories (bounded by 4-way concurrency) so videos in dir #13+ are never dropped.
         var initialWork: [BoundedWorkQueue.WorkItem<ScanSourceResult>] = []
         var nextOrder = 0
 
@@ -590,9 +611,9 @@ public struct PersonalMediaHomeDashboardView: View {
                         mapped.append(Self.makeCloudShowcaseItem(account: account, entry: entry))
                         if mapped.count >= 12 { break }
                     }
-                    let subDirs = rootEntries.filter { $0.kind == .directory }.prefix(12)
+                    let subDirs = rootEntries.filter { $0.kind == .directory }
                     let followUps: [BoundedWorkQueue.WorkItem<ScanSourceResult>] = subDirs.enumerated().map { dirIdx, dir in
-                        BoundedWorkQueue.WorkItem(priority: 3, order: accountIdx * 100 + dirIdx) {
+                        BoundedWorkQueue.WorkItem(priority: 3, order: accountIdx * 10_000 + dirIdx) {
                             do {
                                 let subEntries = try await fs.list(relativePath: dir.relativePath)
                                 var subItems: [HomeShowcaseVideoItem] = []
@@ -600,13 +621,13 @@ public struct PersonalMediaHomeDashboardView: View {
                                     subItems.append(Self.makeCloudShowcaseItem(account: account, entry: entry))
                                     if subItems.count >= 8 { break }
                                 }
-                                return ([.succeeded(sourceKey: sourceKey, sortKey: 10_000 + accountIdx * 100 + dirIdx, items: subItems)], [])
+                                return ([.succeeded(sourceKey: sourceKey, sortKey: 10_000 + accountIdx * 10_000 + dirIdx, items: subItems)], [])
                             } catch {
                                 return ([.failed(sourceKey: sourceKey)], [])
                             }
                         }
                     }
-                    return ([.succeeded(sourceKey: sourceKey, sortKey: 1_000 + accountIdx * 100, items: mapped)], followUps)
+                    return ([.succeeded(sourceKey: sourceKey, sortKey: 1_000 + accountIdx * 10_000, items: mapped)], followUps)
                 } catch {
                     return ([.failed(sourceKey: sourceKey)], [])
                 }
@@ -629,8 +650,10 @@ public struct PersonalMediaHomeDashboardView: View {
             }
         }
 
-        // H-02: If every source failed (e.g., offline cold launch), keep restored snapshot untouched.
-        if !anySourceSucceeded && !discoveredVideos.isEmpty {
+        // H-02: If every remaining source failed (e.g., offline), keep only active cached entries.
+        if !anySourceSucceeded && !activeOnlyExisting.isEmpty {
+            discoveredVideos = activeOnlyExisting
+            if heroIndex >= heroItems.count { heroIndex = 0 }
             return
         }
 
@@ -638,8 +661,8 @@ public struct PersonalMediaHomeDashboardView: View {
             .sorted { $0.sortKey < $1.sortKey }
             .flatMap(\.items)
 
-        // Preserve valid cached entries from sources that failed in this pass.
-        let preservedFromFailed = discoveredVideos.filter { item in
+        // Preserve valid cached entries from active sources that failed in this pass.
+        let preservedFromFailed = activeOnlyExisting.filter { item in
             let key: String
             switch item.origin {
             case .fnOS(let account, _): key = "fnos::\(account.id)"

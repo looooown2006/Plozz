@@ -453,6 +453,15 @@ public actor MediaPosterMetadataResolver {
             }
         }
 
+        // R2-02: Re-check cancellation and memory cache after the disk actor suspension point.
+        guard !Task.isCancelled else { return nil }
+        if let state = memoryEntry(for: cacheKey, now: Date().timeIntervalSince1970) {
+            switch state {
+            case .hit(let meta, _): return meta
+            case .negative, .transientFailure: return nil
+            }
+        }
+
         let sharedTask: Task<LookupOutcome, Never>
         if let existing = inFlightTasks[cacheKey] {
             sharedTask = existing
