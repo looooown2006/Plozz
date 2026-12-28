@@ -321,51 +321,272 @@ public struct HomeMediaMetadata: Equatable, Sendable {
 public actor MediaPosterMetadataResolver {
     public static let shared = MediaPosterMetadataResolver()
 
-    private let session: URLSession
-    private var memoryCache: [String: URL] = [:]
-    private var richCache: [String: HomeMediaMetadata] = [:]
-    private var missCache: Set<String> = []
-    private var missOrder: [String] = []
+    private enum LookupOutcome: Sendable {
+        case hit(HomeMediaMetadata)
+        case negative
+        case transientFailure
+    }
 
-    public init(session: URLSession = CloudDriveHTTPPool.shared.apiSession) {
+    private enum CacheState: Sendable {
+        case hit(HomeMediaMetadata, expiresAt: TimeInterval)
+        case negative(expiresAt: TimeInterval)
+        case transientFailure(expiresAt: TimeInterval)
+
+        var expiresAt: TimeInterval {
+            switch self {
+            case .hit(_, let ts), .negative(let ts), .transientFailure(let ts): return ts
+            }
+        }
+    }
+
+    private let session: URLSession
+    private let diskCache: MediaPosterMetadataDiskCache
+    private let hitTTL: TimeInterval
+    private let negativeTTL: TimeInterval
+    private let transientTTL: TimeInterval
+    private let maxEntries: Int
+
+    private var memoryEntries: [String: CacheState] = [:]
+    private var lruOrder: [String] = []
+    private var inFlightTasks: [String: Task<LookupOutcome, Never>] = [:]
+    private var inFlightWaiters: [String: Int] = [:]
+    private var customLoader: (@Sendable (ParsedMediaFilename, Bool, String?) async -> LookupOutcome)?
+
+    public init(
+        session: URLSession = CloudDriveHTTPPool.shared.apiSession,
+        diskCache: MediaPosterMetadataDiskCache = .shared,
+        hitTTL: TimeInterval = 7 * 24 * 3600,
+        negativeTTL: TimeInterval = 6 * 3600,
+        transientTTL: TimeInterval = 30,
+        maxEntries: Int = 512
+    ) {
         self.session = session
+        self.diskCache = diskCache
+        self.hitTTL = hitTTL
+        self.negativeTTL = negativeTTL
+        self.transientTTL = transientTTL
+        self.maxEntries = max(1, maxEntries)
+    }
+
+    /// Test-only initializer with injectable lookup closure and isolated disk cache.
+    init(
+        diskCache: MediaPosterMetadataDiskCache,
+        hitTTL: TimeInterval = 7 * 24 * 3600,
+        negativeTTL: TimeInterval = 6 * 3600,
+        transientTTL: TimeInterval = 30,
+        maxEntries: Int = 512,
+        loader: @escaping @Sendable (ParsedMediaFilename, Bool, String?) async -> HomeMediaMetadata?,
+        transientErrorLoader: (@Sendable (ParsedMediaFilename, Bool, String?) async -> Bool)? = nil
+    ) {
+        self.session = CloudDriveHTTPPool.shared.apiSession
+        self.diskCache = diskCache
+        self.hitTTL = hitTTL
+        self.negativeTTL = negativeTTL
+        self.transientTTL = transientTTL
+        self.maxEntries = max(1, maxEntries)
+        self.customLoader = { parsed, isSeries, explicitAPIKey in
+            if let meta = await loader(parsed, isSeries, explicitAPIKey) {
+                return .hit(meta)
+            }
+            if let transientErrorLoader, await transientErrorLoader(parsed, isSeries, explicitAPIKey) {
+                return .transientFailure
+            }
+            return .negative
+        }
     }
 
     /// Resolves rich poster, backdrop, overview, and release date.
-    /// Prefers bundled/user TMDB (`plozz.tmdb.api_key`, `TMDBAPIKey`, `TMDBBearerToken`, or `TMDBProxyBaseURL`)
-    /// and falls back to keyless HTTPS public endpoints (iTunes Search CN + TVmaze) so Home posters still load
-    /// without manual API key setup.
+    /// Uses in-flight request coalescing, 512-entry LRU memory cache, versioned atomic disk cache,
+    /// and separates permanent negative misses from short-TTL transient network failures.
     public func resolveRichMetadata(for parsed: ParsedMediaFilename, explicitAPIKey: String? = nil) async -> HomeMediaMetadata? {
-        let cacheKey = "\(parsed.title.lowercased())|\(parsed.year.map(String.init) ?? "")"
-        if let hit = richCache[cacheKey] { return hit }
-        if missCache.contains(cacheKey) { return nil }
-        guard !parsed.title.isEmpty else { return nil }
-
+        guard !parsed.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
         let isSeries = parsed.season != nil || parsed.episode != nil
+        let cacheKey = Self.makeCacheKey(parsed: parsed, isSeries: isSeries, explicitAPIKey: explicitAPIKey)
+        let now = Date().timeIntervalSince1970
 
-        if let tmdbMeta = await fetchTMDBMetadata(for: parsed, isSeries: isSeries, explicitAPIKey: explicitAPIKey) {
-            storeRich(tmdbMeta, for: cacheKey)
-            return tmdbMeta
+        if let state = memoryEntry(for: cacheKey, now: now) {
+            switch state {
+            case .hit(let meta, _): return meta
+            case .negative, .transientFailure: return nil
+            }
         }
 
-        if let itunesMeta = await fetchITunesMetadata(for: parsed, isSeries: isSeries) {
-            storeRich(itunesMeta, for: cacheKey)
-            return itunesMeta
+        if let diskRecord = await diskCache.entry(for: cacheKey, now: Date(timeIntervalSince1970: now)) {
+            switch diskRecord.status {
+            case .hit:
+                if let meta = diskRecord.toMetadata() {
+                    storeMemory(.hit(meta, expiresAt: diskRecord.expiresAt), for: cacheKey)
+                    return meta
+                }
+            case .negative:
+                storeMemory(.negative(expiresAt: diskRecord.expiresAt), for: cacheKey)
+                return nil
+            case .transientFailure:
+                storeMemory(.transientFailure(expiresAt: diskRecord.expiresAt), for: cacheKey)
+                return nil
+            }
         }
 
-        if isSeries, let tvmazeMeta = await fetchTVmazeMetadata(for: parsed) {
-            storeRich(tvmazeMeta, for: cacheKey)
-            return tvmazeMeta
+        let sharedTask: Task<LookupOutcome, Never>
+        if let existing = inFlightTasks[cacheKey] {
+            sharedTask = existing
+        } else {
+            let capturedSession = session
+            let capturedCustomLoader = customLoader
+            sharedTask = Task {
+                if let capturedCustomLoader {
+                    return await capturedCustomLoader(parsed, isSeries, explicitAPIKey)
+                }
+                return await Self.performLookupChain(
+                    parsed: parsed,
+                    isSeries: isSeries,
+                    explicitAPIKey: explicitAPIKey,
+                    session: capturedSession
+                )
+            }
+            inFlightTasks[cacheKey] = sharedTask
         }
 
-        recordMiss(cacheKey)
-        return nil
+        inFlightWaiters[cacheKey, default: 0] += 1
+        defer {
+            let remaining = max(0, (inFlightWaiters[cacheKey] ?? 1) - 1)
+            if remaining == 0 {
+                inFlightWaiters.removeValue(forKey: cacheKey)
+                inFlightTasks.removeValue(forKey: cacheKey)
+            } else {
+                inFlightWaiters[cacheKey] = remaining
+            }
+        }
+
+        let outcome = await sharedTask.value
+        guard !Task.isCancelled else { return nil }
+
+        let finishNow = Date().timeIntervalSince1970
+        switch outcome {
+        case .hit(let meta):
+            let expiresAt = finishNow + hitTTL
+            storeMemory(.hit(meta, expiresAt: expiresAt), for: cacheKey)
+            await diskCache.store(
+                CachedMetadataRecord(
+                    schemaVersion: MediaPosterMetadataDiskCache.schemaVersion,
+                    posterURLString: meta.posterURL?.absoluteString,
+                    backdropURLString: meta.backdropURL?.absoluteString,
+                    overview: meta.overview,
+                    releaseDate: meta.releaseDate,
+                    isSeries: meta.isSeries,
+                    status: .hit,
+                    expiresAt: expiresAt
+                ),
+                for: cacheKey,
+                now: Date(timeIntervalSince1970: finishNow)
+            )
+            return meta
+
+        case .negative:
+            let expiresAt = finishNow + negativeTTL
+            storeMemory(.negative(expiresAt: expiresAt), for: cacheKey)
+            await diskCache.store(
+                CachedMetadataRecord(
+                    schemaVersion: MediaPosterMetadataDiskCache.schemaVersion,
+                    posterURLString: nil,
+                    backdropURLString: nil,
+                    overview: nil,
+                    releaseDate: nil,
+                    isSeries: isSeries,
+                    status: .negative,
+                    expiresAt: expiresAt
+                ),
+                for: cacheKey,
+                now: Date(timeIntervalSince1970: finishNow)
+            )
+            return nil
+
+        case .transientFailure:
+            let expiresAt = finishNow + transientTTL
+            storeMemory(.transientFailure(expiresAt: expiresAt), for: cacheKey)
+            await diskCache.store(
+                CachedMetadataRecord(
+                    schemaVersion: MediaPosterMetadataDiskCache.schemaVersion,
+                    posterURLString: nil,
+                    backdropURLString: nil,
+                    overview: nil,
+                    releaseDate: nil,
+                    isSeries: isSeries,
+                    status: .transientFailure,
+                    expiresAt: expiresAt
+                ),
+                for: cacheKey,
+                now: Date(timeIntervalSince1970: finishNow)
+            )
+            return nil
+        }
     }
 
-    private func fetchTMDBMetadata(for parsed: ParsedMediaFilename, isSeries: Bool, explicitAPIKey: String?) async -> HomeMediaMetadata? {
-        let config = Self.resolvedTMDBConfig(explicitAPIKey: explicitAPIKey)
-        guard let config else { return nil }
+    private static func makeCacheKey(parsed: ParsedMediaFilename, isSeries: Bool, explicitAPIKey: String?) -> String {
+        let normalizedTitle = parsed.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let yearPart = parsed.year.map(String.init) ?? ""
+        let kindPart = isSeries ? "tv" : "movie"
+        let hasTMDB = resolvedTMDBConfig(explicitAPIKey: explicitAPIKey) != nil
+        return "\(kindPart)|\(normalizedTitle)|\(yearPart)|tmdb:\(hasTMDB ? 1 : 0)"
+    }
 
+    private static func performLookupChain(
+        parsed: ParsedMediaFilename,
+        isSeries: Bool,
+        explicitAPIKey: String?,
+        session: URLSession
+    ) async -> LookupOutcome {
+        var sawTransientFailure = false
+        let tmdbConfig = resolvedTMDBConfig(explicitAPIKey: explicitAPIKey)
+
+        if let tmdbConfig {
+            switch await fetchTMDBMetadata(for: parsed, isSeries: isSeries, config: tmdbConfig, session: session) {
+            case .hit(let meta): return .hit(meta)
+            case .transientFailure: sawTransientFailure = true
+            case .negative: break
+            }
+        }
+
+        switch await fetchITunesMetadata(for: parsed, isSeries: isSeries, session: session) {
+        case .hit(let meta): return .hit(meta)
+        case .transientFailure: sawTransientFailure = true
+        case .negative: break
+        }
+
+        if isSeries {
+            switch await fetchTVmazeMetadata(for: parsed, session: session) {
+            case .hit(let meta): return .hit(meta)
+            case .transientFailure: sawTransientFailure = true
+            case .negative: break
+            }
+        }
+
+        if tmdbConfig == nil && BangumiMetadataProvider.containsCJKOrAnimeHint(parsed.title) {
+            do {
+                if let bgmMeta = try await BangumiMetadataProvider.search(
+                    title: parsed.title,
+                    year: parsed.year,
+                    isSeries: isSeries,
+                    session: session
+                ) {
+                    return .hit(bgmMeta)
+                }
+            } catch is CancellationError {
+                return .transientFailure
+            } catch {
+                sawTransientFailure = true
+            }
+        }
+
+        return sawTransientFailure ? .transientFailure : .negative
+    }
+
+    private static func fetchTMDBMetadata(
+        for parsed: ParsedMediaFilename,
+        isSeries: Bool,
+        config: TMDBResolvedConfig,
+        session: URLSession
+    ) async -> LookupOutcome {
         let endpointPath = isSeries ? "/search/tv" : "/search/multi"
         let baseString: String
         switch config {
@@ -374,7 +595,7 @@ public actor MediaPosterMetadataResolver {
         case .apiKey, .bearer:
             baseString = "https://api.themoviedb.org/3" + endpointPath
         }
-        guard var comps = URLComponents(string: baseString) else { return nil }
+        guard var comps = URLComponents(string: baseString) else { return .negative }
         var items = [
             URLQueryItem(name: "query", value: parsed.title),
             URLQueryItem(name: "language", value: "zh-CN")
@@ -386,7 +607,7 @@ public actor MediaPosterMetadataResolver {
             items.append(URLQueryItem(name: "first_air_date_year", value: String(year)))
         }
         comps.queryItems = items
-        guard let url = comps.url else { return nil }
+        guard let url = comps.url else { return .negative }
 
         var request = URLRequest(url: url)
         request.timeoutInterval = 6
@@ -395,11 +616,16 @@ public actor MediaPosterMetadataResolver {
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
         guard let (data, response) = try? await session.data(for: request),
-              let http = response as? HTTPURLResponse,
-              (200...299).contains(http.statusCode),
+              let http = response as? HTTPURLResponse else {
+            return .transientFailure
+        }
+        if http.statusCode == 429 || (500...599).contains(http.statusCode) {
+            return .transientFailure
+        }
+        guard (200...299).contains(http.statusCode),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let results = json["results"] as? [[String: Any]] else {
-            return nil
+            return .negative
         }
 
         let yearPrefix = parsed.year.map { "\($0)-" }
@@ -418,7 +644,7 @@ public actor MediaPosterMetadataResolver {
                 return !poster.isEmpty
             }) ?? results.first
         }()
-        guard let item = matchedItem else { return nil }
+        guard let item = matchedItem else { return .negative }
 
         let posterPath = (item["poster_path"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         let backdropPath = (item["backdrop_path"] as? String).flatMap { $0.isEmpty ? nil : $0 }
@@ -431,19 +657,26 @@ public actor MediaPosterMetadataResolver {
         let mediaType = (item["media_type"] as? String)?.lowercased() ?? ""
         let resolvedIsSeries = isSeries || mediaType == "tv" || (item["first_air_date"] != nil)
 
-        guard posterURL != nil || backdropURL != nil else { return nil }
-        return HomeMediaMetadata(
+        guard posterURL != nil || backdropURL != nil else { return .negative }
+        return .hit(HomeMediaMetadata(
             posterURL: posterURL,
             backdropURL: backdropURL,
             overview: overview,
             releaseDate: releaseDate,
             isSeries: resolvedIsSeries
-        )
+        ))
     }
 
-    private func fetchITunesMetadata(for parsed: ParsedMediaFilename, isSeries: Bool) async -> HomeMediaMetadata? {
-        for country in ["cn", "us"] {
-            guard var comps = URLComponents(string: "https://itunes.apple.com/search") else { return nil }
+    private static func fetchITunesMetadata(
+        for parsed: ParsedMediaFilename,
+        isSeries: Bool,
+        session: URLSession
+    ) async -> LookupOutcome {
+        // Apple's CN storefront does not serve movies/TV shows via iTunes Search; query supported storefronts directly (PERF-05).
+        let storefronts = Self.iTunesStorefronts(for: parsed.title, isSeries: isSeries)
+        var sawTransient = false
+        for country in storefronts {
+            guard var comps = URLComponents(string: "https://itunes.apple.com/search") else { continue }
             comps.queryItems = [
                 URLQueryItem(name: "term", value: parsed.title),
                 URLQueryItem(name: "country", value: country),
@@ -455,8 +688,15 @@ public actor MediaPosterMetadataResolver {
             var request = URLRequest(url: url)
             request.timeoutInterval = 6
             guard let (data, response) = try? await session.data(for: request),
-                  let http = response as? HTTPURLResponse,
-                  (200...299).contains(http.statusCode),
+                  let http = response as? HTTPURLResponse else {
+                sawTransient = true
+                continue
+            }
+            if http.statusCode == 429 || (500...599).contains(http.statusCode) {
+                sawTransient = true
+                continue
+            }
+            guard (200...299).contains(http.statusCode),
                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let results = json["results"] as? [[String: Any]],
                   !results.isEmpty else {
@@ -472,51 +712,79 @@ public actor MediaPosterMetadataResolver {
             }
             let rawDesc = ((item["longDescription"] as? String) ?? (item["shortDescription"] as? String))?.trimmingCharacters(in: .whitespacesAndNewlines)
             let rawDate = (item["releaseDate"] as? String).map { String($0.prefix(10)) }
-            return HomeMediaMetadata(
+            return .hit(HomeMediaMetadata(
                 posterURL: posterURL,
                 backdropURL: posterURL,
                 overview: (rawDesc?.isEmpty == false) ? rawDesc : nil,
                 releaseDate: rawDate,
                 isSeries: isSeries
-            )
+            ))
         }
-        return nil
+        return sawTransient ? .transientFailure : .negative
     }
 
-    private func fetchTVmazeMetadata(for parsed: ParsedMediaFilename) async -> HomeMediaMetadata? {
-        guard var comps = URLComponents(string: "https://api.tvmaze.com/search/shows") else { return nil }
+    static func iTunesStorefronts(for title: String, isSeries: Bool) -> [String] {
+        // Use HK/TW for CJK movies/shows? Actually HK/US support movies while US supports both movies and TV shows reliably.
+        if !isSeries && BangumiMetadataProvider.containsCJKOrAnimeHint(title) {
+            return ["hk", "us"]
+        }
+        return ["us"]
+    }
+
+    private static func fetchTVmazeMetadata(for parsed: ParsedMediaFilename, session: URLSession) async -> LookupOutcome {
+        guard var comps = URLComponents(string: "https://api.tvmaze.com/search/shows") else { return .negative }
         comps.queryItems = [URLQueryItem(name: "q", value: parsed.title)]
-        guard let url = comps.url else { return nil }
+        guard let url = comps.url else { return .negative }
         var request = URLRequest(url: url)
         request.timeoutInterval = 6
         guard let (data, response) = try? await session.data(for: request),
-              let http = response as? HTTPURLResponse,
-              (200...299).contains(http.statusCode),
+              let http = response as? HTTPURLResponse else {
+            return .transientFailure
+        }
+        if http.statusCode == 429 || (500...599).contains(http.statusCode) {
+            return .transientFailure
+        }
+        guard (200...299).contains(http.statusCode),
               let results = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]],
               let show = results.first?["show"] as? [String: Any],
               let image = show["image"] as? [String: Any],
               let rawURL = (image["original"] as? String) ?? (image["medium"] as? String),
               let posterURL = URL(string: rawURL.replacingOccurrences(of: "http://", with: "https://")) else {
-            return nil
+            return .negative
         }
         let summary = (show["summary"] as? String)?
             .replacingOccurrences(of: #"<[^>]+>"#, with: "", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let premiered = show["premiered"] as? String
-        return HomeMediaMetadata(
+        return .hit(HomeMediaMetadata(
             posterURL: posterURL,
             backdropURL: posterURL,
             overview: (summary?.isEmpty == false) ? summary : nil,
             releaseDate: premiered,
             isSeries: true
-        )
+        ))
     }
 
-    private func storeRich(_ metadata: HomeMediaMetadata, for cacheKey: String) {
-        if richCache.count >= 512 { richCache.removeAll() }
-        if memoryCache.count >= 512 { memoryCache.removeAll() }
-        richCache[cacheKey] = metadata
-        if let posterURL = metadata.posterURL { memoryCache[cacheKey] = posterURL }
+    private func memoryEntry(for key: String, now: TimeInterval) -> CacheState? {
+        guard let state = memoryEntries[key] else { return nil }
+        guard state.expiresAt > now else {
+            memoryEntries.removeValue(forKey: key)
+            lruOrder.removeAll { $0 == key }
+            return nil
+        }
+        lruOrder.removeAll { $0 == key }
+        lruOrder.append(key)
+        return state
+    }
+
+    private func storeMemory(_ state: CacheState, for key: String) {
+        memoryEntries[key] = state
+        lruOrder.removeAll { $0 == key }
+        lruOrder.append(key)
+        while lruOrder.count > maxEntries {
+            let evicted = lruOrder.removeFirst()
+            memoryEntries.removeValue(forKey: evicted)
+        }
     }
 
     static func upgradedITunesArtworkURL(_ raw: String?) -> URL? {
@@ -559,23 +827,11 @@ public actor MediaPosterMetadataResolver {
         return nil
     }
 
-    /// Resolves a TMDB `w342` poster URL when a TMDB API key is configured in UserDefaults (`plozz.tmdb.api_key`)
-    /// or `Info.plist` (`TMDBAPIKey`). Safe no-op (`nil`) when unconfigured.
+    /// Resolves a poster URL using the shared coalesced LRU + disk metadata cache.
     public func resolvePosterURL(for parsed: ParsedMediaFilename, explicitAPIKey: String? = nil) async -> URL? {
-        let cacheKey = "\(parsed.title.lowercased())|\(parsed.year.map(String.init) ?? "")"
-        if let hit = memoryCache[cacheKey] { return hit }
         if let rich = await resolveRichMetadata(for: parsed, explicitAPIKey: explicitAPIKey), let posterURL = rich.posterURL {
             return posterURL
         }
         return nil
-    }
-
-    private func recordMiss(_ key: String) {
-        guard missCache.insert(key).inserted else { return }
-        missOrder.append(key)
-        while missOrder.count > 512 {
-            let evicted = missOrder.removeFirst()
-            missCache.remove(evicted)
-        }
     }
 }
