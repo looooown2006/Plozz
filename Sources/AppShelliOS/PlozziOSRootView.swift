@@ -3472,6 +3472,10 @@ private struct PlozziOSHomeLandingView: View {
     let onShowSettings: () -> Void
     @State private var showingReceive = false
     @State private var hasPersonalMediaContent = false
+    @State private var contentCheckTask: Task<Void, Never>?
+    @State private var contentCheckTaskID: UUID?
+    @State private var contentCheckNeedsRerun = false
+    @State private var contentCheckGeneration = 0
 
     init(
         appModel: PlozziOSAppModel, viewModel: HomeViewModel,
@@ -3481,6 +3485,40 @@ private struct PlozziOSHomeLandingView: View {
         self.viewModel = viewModel
         self.onAddServer = onAddServer
         self.onShowSettings = onShowSettings
+    }
+
+    private func schedulePersonalMediaContentCheck(debounced: Bool = true) {
+        contentCheckGeneration &+= 1
+        if contentCheckTask != nil {
+            contentCheckNeedsRerun = true
+            return
+        }
+        contentCheckNeedsRerun = false
+        let taskID = UUID()
+        contentCheckTaskID = taskID
+        contentCheckTask = Task { @MainActor in
+            defer {
+                if contentCheckTaskID == taskID {
+                    contentCheckTask = nil
+                    contentCheckTaskID = nil
+                }
+            }
+            var waitFirst = debounced
+            repeat {
+                contentCheckNeedsRerun = false
+                if waitFirst {
+                    try? await Task.sleep(for: .milliseconds(150))
+                    guard !Task.isCancelled else { return }
+                }
+                waitFirst = true
+                let generation = contentCheckGeneration
+                let result = await PersonalMediaHomeDashboardView.hasAnyContent()
+                guard !Task.isCancelled else { return }
+                if generation == contentCheckGeneration {
+                    hasPersonalMediaContent = result
+                }
+            } while contentCheckNeedsRerun && !Task.isCancelled
+        }
     }
 
     var body: some View {
@@ -3519,22 +3557,27 @@ private struct PlozziOSHomeLandingView: View {
             }
         }
         .task {
-            hasPersonalMediaContent = await PersonalMediaHomeDashboardView.hasAnyContent()
+            schedulePersonalMediaContentCheck(debounced: false)
         }
-        .onReceive(NotificationCenter.default.publisher(for: .plozzCloudAccountsDidChange)) { _ in
-            Task {
-                hasPersonalMediaContent = await PersonalMediaHomeDashboardView.hasAnyContent()
-            }
+        .onDisappear {
+            contentCheckTask?.cancel()
+            contentCheckTask = nil
+            contentCheckNeedsRerun = false
         }
-        .onReceive(NotificationCenter.default.publisher(for: .plozzPersonalMediaLibraryRefreshRequested)) { _ in
-            Task {
-                hasPersonalMediaContent = await PersonalMediaHomeDashboardView.hasAnyContent()
-            }
+        .onReceive(NotificationCenter.default.publisher(for: .plozzCloudAccountsDidChange).receive(on: DispatchQueue.main)) { _ in
+            schedulePersonalMediaContentCheck()
         }
-        .onReceive(PersonalMediaRecordsStore.shared.objectWillChange) { _ in
-            Task {
-                hasPersonalMediaContent = await PersonalMediaHomeDashboardView.hasAnyContent()
-            }
+        .onReceive(NotificationCenter.default.publisher(for: .plozzPersonalMediaLibraryRefreshRequested).receive(on: DispatchQueue.main)) { _ in
+            schedulePersonalMediaContentCheck()
+        }
+        .onReceive(
+            PersonalMediaRecordsStore.shared.$history
+                .map(\.isEmpty)
+                .removeDuplicates()
+                .dropFirst()
+                .receive(on: DispatchQueue.main)
+        ) { _ in
+            schedulePersonalMediaContentCheck()
         }
     }
 }
